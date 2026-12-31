@@ -140,6 +140,12 @@ fn links(root: str, out: str) !alloc !fs -> Result(unit) {
     .ok
 }
 
+/// What moves on the front page is a program of its own, for the browser.
+fn live_water(root: str, exe: str) !alloc !fs !proc -> Result(unit) {
+    let _ = compiler([exe, "build", "--target", "web", "-o", root + "/out/water.wasm", root + "/src/water.sq"])?
+    .ok(fs.remove(root + "/out/water.d.ts")?)
+}
+
 fn build(root: str) !alloc !io !fs !env !proc !panic -> Result(unit) {
     let exe = env.get("SQUIDC") ?? root + "/../zig-out/bin/squidc"
     let site = Site { root, exe, frame: fs.read_text(root + "/templates/doc.html")? }
@@ -149,6 +155,7 @@ fn build(root: str) !alloc !io !fs !env !proc !panic -> Result(unit) {
     if fs.exists(out) { fs.remove_all(out)? }
     fs.make_dir(out)?
     site.assets()?
+    live_water(root, exe)?
     let made = art.made(root)?
     art.write(root, out, made)?
     let modules = modules(exe)?

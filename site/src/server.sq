@@ -38,6 +38,8 @@ fn mime(file: str) -> str {
         "css" => "text/css; charset=utf-8"
         "txt" | "ts" | "sq" | "sh" => "text/plain; charset=utf-8"
         "json" | "map" => "application/json"
+        "js" => "text/javascript; charset=utf-8"
+        "wasm" => "application/wasm"
         "xml" => "application/xml"
         "ttf" => "font/ttf"
         "woff2" => "font/woff2"
@@ -206,12 +208,14 @@ fn route(site: Site, req: http.Incoming) !alloc !thread !time !fs !net !proc !ra
     reply(site.root, req, site.cache, site.board)
 }
 
-fn secure(r: http.Reply, dynamic: bool) !alloc -> http.Reply {
+/// Only the front page runs a script: the one that starts the water.
+fn secure(r: http.Reply, dynamic: bool, live: bool) !alloc -> http.Reply {
     let r = r
+    let scripts = if live { "'self' 'wasm-unsafe-eval'" } else { "'none'" }
     if !r.headers.any(|h| h.name == "Cache-Control") {
         r = r.with_header("Cache-Control", if dynamic { "no-store, no-transform" } else { "no-cache, no-transform" })
     }
-    r.with_header("Content-Security-Policy", "default-src 'self'; script-src 'none'; style-src 'self' 'unsafe-inline'; frame-ancestors 'self'; form-action 'self'; base-uri 'none'")
+    r.with_header("Content-Security-Policy", "default-src 'self'; script-src ${scripts}; style-src 'self' 'unsafe-inline'; frame-ancestors 'self'; form-action 'self'; base-uri 'none'")
         .with_header("X-Content-Type-Options", "nosniff").with_header("Referrer-Policy", "same-origin")
 }
 
@@ -227,7 +231,7 @@ pub fn serve(root: str, board: Option(hot.Board)) !alloc !net !env !proc !fs !io
     let proxy = env.get("TRUST_PROXY") == .some("1")
     let site = Site { board, root: root + "/out", cache: task.Mutex.new(Cache {}), room: live.new(proxy), desk, proxy }
     print("http://${host}:${service.port()}/")
-    .ok(service.run(|req| secure(route(site, req), req.path.starts_with("/live/") || req.path.starts_with("/try/")))?)
+    .ok(service.run(|req| secure(route(site, req), req.path.starts_with("/live/") || req.path.starts_with("/try/"), req.path == "/"))?)
 }
 
 test "paths and encodings" {
@@ -244,6 +248,14 @@ test "a piece of a film" {
     assert_eq(piece("-10", 100), .some([90, 100]))
     assert_eq(piece("5-9, 20-30", 100), .some([5, 10]))
     for bad in ["100-", "9-5", "-0", "", "a-b", "1-2-3", "--5"] { assert(piece(bad, 100).is_none()) }
+}
+
+test "only the front page runs a script" {
+    let rule = |live: bool| secure(http.empty(200), false, live).headers.filter(|h| h.name == "Content-Security-Policy")[0].value
+    assert(rule(true).contains("script-src 'self' 'wasm-unsafe-eval';"))
+    assert(rule(false).contains("script-src 'none';"))
+    assert_eq(mime("water.wasm"), "application/wasm")
+    assert(mime("live.js").starts_with("text/javascript"))
 }
 
 test "one address for every page" {
@@ -283,7 +295,7 @@ test "conditional retrieval, ranges and freshness use the selected file" {
     let versions = art.made(root)?
     let cache = task.Mutex.new(Cache {})
     let board = hot.new()
-    let fetch = |req: http.Incoming| secure(reply(dir, req, cache, .some(board)), false)
+    let fetch = |req: http.Incoming| secure(reply(dir, req, cache, .some(board)), false, false)
     let header = |r: http.Reply, name: str| r.headers.filter(|h| h.name == name)[0].value
     let long = "public, max-age=2592000, no-transform"
     let short = "no-cache, no-transform"

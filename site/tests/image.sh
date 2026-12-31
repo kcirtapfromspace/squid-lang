@@ -27,7 +27,8 @@ n=0
 for p in $pages; do
     [ "$(get -o /tmp/page -w '%{http_code}' "$site$p")" = 200 ] || bad "$p"
     [ "$(wc -c < /tmp/page)" -gt 1000 ] || bad "$p is short"
-    grep -qi '<script' /tmp/page && bad "$p has a script"
+    # Only the front page has a script, the one that starts the water.
+    [ "$(grep -oi '<script[^>]*>' /tmp/page || true)" = "$([ "$p" != / ] || echo '<script type="module" async src="/live.js">')" ] || bad "$p has another script"
     for a in $(grep -oE '(data=|src=|href=|url\()["'"'"']?/[^"'"'"' >#)]*\.(css|ttf|woff2|svg|png|txt|webp|webm)([?]v=[0-9a-f]+)?' /tmp/page | sed 's|^[^/]*||' | sort -u); do
         grep -qxF "$a" /tmp/seen 2>/dev/null && continue
         [ "$(get -D /tmp/headers -o /tmp/file -w '%{http_code}' "$site$a")" = 200 ] || bad "$p wants $a"
@@ -51,6 +52,13 @@ for p in $pages; do
 done
 [ $n -gt 120 ] || bad "only $n pages"
 [ "$(get -o /dev/null -w '%{http_code}' $site/nowhere)" = 404 ] || bad 404
+for f in live.js:text/javascript water.js:text/javascript water.wasm:application/wasm; do
+    get -f -D /tmp/headers -o /tmp/file "$site/${f%%:*}" || bad "$f"
+    grep -qi "^content-type: ${f#*:}" /tmp/headers || bad "the type of $f"
+done
+[ "$(head -c 4 /tmp/file | tail -c 3)" = asm ] || bad "water.wasm"
+get -D /tmp/headers -o /dev/null $site/ && grep -qi "script-src 'self' 'wasm-unsafe-eval'" /tmp/headers || bad "the front page may not start the water"
+get -D /tmp/headers -o /dev/null $site/guide/ && grep -qi "script-src 'none'" /tmp/headers || bad "scripts elsewhere"
 for file in sea.webm sea-small.webm sea.webp ring.webp splash.webp; do
     grep -qF "/$file?v=" /tmp/seen || bad "missing versioned $file"
 done

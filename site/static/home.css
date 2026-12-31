@@ -40,7 +40,11 @@ p{max-width:36em;margin:0 0 1em;text-wrap:pretty}
 .scene{z-index:0}
 .water{pointer-events:none}
 .sea{z-index:1}
-.scene:before{content:"";position:absolute;inset:0;z-index:1;background:linear-gradient(108deg,#f3faf6c4 10%,#f3faf69c 34%,#f3faf600 60%)}
+/* The live water: Squid draws it, and it lies over the still that everybody gets first. */
+.scene canvas{position:absolute;inset:0;width:100%;height:100%;outline-offset:-6px;cursor:pointer;touch-action:pan-y;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent;animation:.5s rise both}
+@keyframes rise{from{opacity:0}}
+.play,.alive .film{display:none}.alive .play{display:inline}
+.scene:before{content:"";position:absolute;inset:0;z-index:1;pointer-events:none;background:linear-gradient(108deg,#f3faf6c4 10%,#f3faf69c 34%,#f3faf600 60%)}
 .hint{z-index:2;position:absolute;right:var(--pad);bottom:20px;margin:0;font-weight:560;pointer-events:none;background:#effbf5d9;padding:7px 16px;border-radius:99px;font-size:15px}
 .hero{background:linear-gradient(140deg,#f4faf6,#cce7e6);padding-bottom:50px}
 .release{font-size:15px;color:var(--soft)}

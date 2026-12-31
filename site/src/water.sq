@@ -1,0 +1,449 @@
+//! The live water of the front page: `squidc build --target web`. A visitor stirs it, throws it about, and frightens the
+//! squid that lives in it. The browser tells where the pointer is and what time it is, and gets a list of drawing calls.
+import "std/task"
+import "./beast"
+import "./globs"
+import "./pond"
+import "./shaders"
+import "./space"
+import "./webgl"
+
+const TICK: f64 = 0.016666666666666666
+/// After so many seconds a finger that stays down begins to lift the water.
+const HOLD: f64 = 0.24
+
+/// Everything that the graphics card keeps.
+struct Kit {
+    light: webgl.Program, sea: webgl.Program, skin: webgl.Program, spots: webgl.Program, balls: webgl.Program, blur: webgl.Program, last: webgl.Program
+    swell: webgl.Made, ripple: webgl.Made, field: webgl.Made, lit: webgl.Made, beast: webgl.Made, scene: webgl.Made, raw: webgl.Made, half: webgl.Made, soft: webgl.Made
+    to_lit: webgl.Made, to_beast: webgl.Made, to_scene: webgl.Made, to_raw: webgl.Made, to_half: webgl.Made, to_soft: webgl.Made
+    corners: webgl.Made
+}
+
+/// How many points the picture has for one of the page, and what that is decided by.
+struct Sharp {
+    dense: f64 = 1.0
+    /// Seconds from one picture to the next, on average, seconds since something changed, and since the beginning.
+    pace: f64 = 0.0167, since: f64 = 0.0, age: f64 = 0.0
+    /// How it was before the last try with fewer points.
+    before: Option(Vec(f64)) = .none
+    /// Fewer points do not make it faster than this. A phone that saves power shows 30 pictures a second, whatever we do.
+    limit: f64 = 0.0
+    /// How long it has to run well before it gets more points again. Longer each time.
+    patience: f64 = 4.0
+    waits: i64 = 0
+}
+
+enum Next { same, other, never }
+
+/// Another picture came after `gone` seconds.
+fn Sharp.after(mut self: Sharp, gone: f64, best: f64) !alloc -> Next {
+    self.age += gone
+    let small = min(0.5, best)
+    if self.dense > best { self.dense = best }
+    // While the page still loads, or after a rest, the clock tells nothing. Several long waits in a row are no rest.
+    self.waits = if gone > 0.5 { self.waits + 1 } else { 0 }
+    if self.age < 1.5 || gone <= 0.0 || self.waits == 1 || self.waits == 2 { return .same }
+    self.pace += (gone - self.pace) * min(0.5, gone * 3.0)
+    self.since += gone
+    if self.since < 1.2 { return .same }
+    if let .some(was) = self.before {
+        self.before = .none
+        if self.pace > was[1] * 0.92 {
+            self.limit = self.pace * 1.12
+            self.dense = was[0]
+            self.since = 0.0
+            return .other
+        }
+    }
+    if self.pace > 0.045 && (self.dense <= small || self.limit > 0.0) && self.since > 2.5 { return .never }
+    if self.pace > max(0.0215, self.limit) && self.dense > small {
+        self.before = .some([self.dense, self.pace])
+        self.dense = max(small, self.dense * max(0.6, (0.0167 / self.pace).sqrt()))
+        self.since = 0.0
+        return .other
+    }
+    if self.pace < 0.0185 && self.dense < best && self.since > self.patience {
+        self.dense = min(best, self.dense * 1.25)
+        self.patience *= 2.0
+        self.since = 0.0
+        return .other
+    }
+    .same
+}
+
+struct Live {
+    gl: webgl.Gl, kit: Option(Kit) = .none
+    beast: beast.Beast, globs: globs.Globs
+    /// The window in points of the page, and the size of the picture.
+    wide: f64 = 0.0, tall: f64 = 0.0, w: i64 = 0, h: i64 = 0
+    time: f64 = 0.0, before: f64 = -1.0, left: f64 = 0.0
+    sharp: Sharp = Sharp {}
+    x: f64 = 0.0, y: f64 = 0.0, there: bool = false, down: bool = false, held: f64 = 0.0
+    /// The pointer on the water, and beside the squid.
+    hand: space.V, near: space.V
+    /// The graphics card has not seen the last of the visitor's waves.
+    wet: bool = true
+    /// How many squares the light is sent through, and the size of its picture.
+    rays: Vec(i64) = [], light: Vec(i64) = []
+}
+
+fn new() !alloc -> Live {
+    let far = space.V { x: 0.0, y: 7.0 }
+    Live { gl: webgl.Gl {}, beast: beast.new(), globs: globs.Globs { pond: pond.new() }, hand: far, near: far }
+}
+
+const LIVE: task.Mutex(Live) = task.Mutex.new(new())
+
+/// So many points of the page is a thousandth of the picture's half height. The picture covers the window, as the film does.
+fn Live.scale(self) -> f64 { max(self.wide / 3200.0, self.tall / 2000.0) }
+
+/// Where the pointer is on the water, in metres, for a place in the window.
+fn Live.water(self, x: f64, y: f64) -> space.V {
+    let k = self.scale() * 1000.0
+    let sx = (x - self.wide) / k + 1.6
+    let sy = (self.tall * 0.5 - y) / k
+    let dy = 0.696706709 * 2.24 + 0.717356091 * sy
+    let dz = -0.717356091 * 2.24 + 0.696706709 * sy
+    let far = 5.2 / max(0.05, -dz)
+    space.V { x: sx * far, y: dy * far }
+}
+
+/// The same place for the squid, whose measure is its own length.
+fn Live.beside(self, x: f64, y: f64) -> space.V {
+    let k = self.scale()
+    space.V { x: (3200.0 - (self.wide - x) / k) / 1200.0, y: (1000.0 + (y - self.tall * 0.5) / k) / 1200.0 }
+}
+
+/// The pointer: `kind` is 0 when it moves, 1 when it goes down, 2 when it comes up and 3 when it leaves.
+pub fn point(kind: i32, x: f64, y: f64) !alloc !thread {
+    LIVE.with(|mut s| {
+        let jumps = !s.there
+        s.x = x
+        s.y = y
+        s.there = kind != 3
+        if jumps || kind == 1 {
+            s.hand = s.water(x, y)
+            s.near = s.beside(x, y)
+        }
+        if kind == 1 {
+            s.down = true
+            s.held = 0.0
+            s.beast.touch(s.near)
+            s.globs.splash(s.hand.x, s.hand.y, 1.0)
+        }
+        if kind >= 2 {
+            s.down = false
+            s.held = 0.0
+            s.globs.drop()
+        }
+    })
+}
+
+/// Whether the pointer holds water now. Then a finger does not scroll the page.
+pub fn holds() !thread -> bool { LIVE.with(|mut s| s.down && s.held > HOLD) }
+
+/// Somebody presses a key: the squid takes fright.
+pub fn startle() !alloc !thread {
+    LIVE.with(|mut s| {
+        let k = s.scale()
+        let at = s.beast.s.at
+        let there = s.water(s.wide - (3200.0 - at.x * 1200.0) * k, s.tall * 0.5 + (at.y * 1200.0 - 1000.0) * k)
+        s.beast.touch(at)
+        s.globs.splash(there.x, there.y, 1.0)
+    })
+}
+
+fn Live.tick(mut self: Live) !alloc {
+    let to = self.water(self.x, self.y)
+    let near = self.beside(self.x, self.y)
+    let moved = to.minus(self.hand)
+    let far = moved.length()
+    if self.there && far > 0.0005 {
+        // A hand in the water heaps it up ahead and leaves a hollow behind.
+        let way = moved.times(1.0 / far)
+        let steps = min(6, (far / 0.12).to_i64() + 1)
+        let force = min(0.055, far * 0.30) / steps.to_f64().sqrt()
+        for i in 0..steps {
+            let p = self.hand.toward(to, (i + 1).to_f64() / steps.to_f64())
+            self.globs.pond.push(p.x + way.x * 0.11, p.y + way.y * 0.11, 0.13, force)
+            self.globs.pond.push(p.x - way.x * 0.09, p.y - way.y * 0.09, 0.15, -force * 0.92)
+        }
+    }
+    let drawn = near.minus(self.near)
+    self.hand = to
+    self.near = near
+    if self.down {
+        self.held += TICK
+        if self.held > HOLD { self.globs.lift(to, self.held - HOLD) }
+    }
+    self.beast.step(near, self.there)
+    self.beast.drift(near, if self.there { drawn.times(1.0 / TICK) } else { space.V { x: 0.0, y: 0.0 } })
+    self.globs.step(to, self.time)
+    self.globs.pond.step()
+    self.time += TICK
+}
+
+fn build(mut gl: webgl.Gl) !alloc -> Kit {
+    gl.call("getExtension", "\"EXT_color_buffer_float\"")
+    gl.call("getExtension", "\"EXT_color_buffer_half_float\"")
+    gl.call("pixelStorei", "3317,2")
+    let light = gl.program(shaders.light_corner(), shaders.light_point(), ["swell", "ripple", "field"])
+    let sea = gl.program(shaders.ALL, shaders.sea_point(), ["swell", "ripple", "field", "light", "beast"])
+    let skin = gl.program(shaders.skin_corner(), shaders.skin_point(), [])
+    let spots = gl.program(shaders.dot_corner(), shaders.dot_point(), [])
+    let balls = gl.program(shaders.glob_corner(), shaders.glob_point(), [])
+    let blur = gl.program(shaders.ALL, shaders.blur_point(), ["from"])
+    let last = gl.program(shaders.ALL, shaders.last_point(), ["globs", "scene"])
+    let swell = gl.texture(0, webgl.LINEAR, true)
+    gl.room(webgl.RGBA16F, pond.SIDE, pond.SIDE, webgl.RGBA, webgl.HALF)
+    let ripple = gl.texture(1, webgl.LINEAR, true)
+    gl.room(webgl.RGBA16F, pond.SIDE, pond.SIDE, webgl.RGBA, webgl.HALF)
+    let field = gl.texture(2, webgl.LINEAR, false)
+    gl.room(webgl.R16F, pond.COLS, pond.ROWS, webgl.RED, webgl.HALF)
+    let lit = gl.texture(3, webgl.MIPMAP, false)
+    gl.room(webgl.RGBA16F, 16, 16, webgl.RGBA, webgl.HALF)
+    let to_lit = gl.into(lit)
+    gl.must("checkFramebufferStatus", "${webgl.FRAME}", 36053)
+    let beast = gl.texture(4, webgl.MIPMAP, false)
+    let to_beast = gl.into(beast)
+    let scene = gl.texture(4, webgl.LINEAR, false)
+    let to_scene = gl.into(scene)
+    let raw = gl.texture(5, webgl.NEAREST, false)
+    let to_raw = gl.into(raw)
+    let half = gl.texture(5, webgl.NEAREST, false)
+    let to_half = gl.into(half)
+    let soft = gl.texture(5, webgl.LINEAR, false)
+    let to_soft = gl.into(soft)
+    let corners = gl.make("createBuffer", "")
+    gl.call("bindBuffer", "${webgl.CORNERS},${corners.js()}")
+    gl.call("enableVertexAttribArray", "0")
+    gl.call("vertexAttribPointer", "0,4,${webgl.SHORT},false,8,0")
+    Kit { light, sea, skin, spots, balls, blur, last, swell, ripple, field, lit, beast, scene, raw, half, soft, to_lit, to_beast, to_scene, to_raw, to_half, to_soft, corners }
+}
+
+/// New room for pictures that are as large as the window.
+fn Live.resize(mut self: Live, kit: Kit) !alloc {
+    self.w = max(16, (self.wide * self.sharp.dense).round().to_i64())
+    self.h = max(16, (self.tall * self.sharp.dense).round().to_i64())
+    self.gl.call("size", "${self.w},${self.h}")
+    // The light is as fine as the picture, up to a point.
+    let full = self.scale() * 3200.0 * self.sharp.dense
+    self.rays = [space.clamp(full * 0.36, 160.0, 560.0).to_i64(), space.clamp(full * 0.22, 100.0, 340.0).to_i64()]
+    self.light = [space.clamp(full * 1.12, 400.0, 1700.0).to_i64(), space.clamp(full * 0.70, 250.0, 1060.0).to_i64()]
+    self.gl.bind(3, kit.lit)
+    self.gl.room(webgl.RGBA16F, self.light[0], self.light[1], webgl.RGBA, webgl.HALF)
+    for t in [kit.beast, kit.scene] {
+        self.gl.bind(4, t)
+        self.gl.room(webgl.RGBA8, self.w, self.h, webgl.RGBA, webgl.BYTES)
+    }
+    for t in [kit.raw, kit.half, kit.soft] {
+        self.gl.bind(5, t)
+        self.gl.room(webgl.RGBA16F, (self.w + 1) / 2, (self.h + 1) / 2, webgl.RGBA, webgl.HALF)
+    }
+}
+
+fn Live.draw(mut self: Live, kit: Kit) !alloc {
+    let k = self.scale() * 1000.0 * self.sharp.dense
+    let w = self.w.to_f64()
+    let h = self.h.to_f64()
+    let view = [w - 1.6 * k, h * 0.5, k, 0.0]
+    let half = [view[0] * 0.5, view[1] * 0.5, k * 0.5, 0.0]
+    let hw = (self.w + 1) / 2
+    let hh = (self.h + 1) / 2
+
+    // The water as it is now.
+    let size = pond.SIDE * pond.SIDE * 8
+    let moved = self.globs.pond.busy || self.wet
+    self.wet = self.globs.pond.busy
+    self.gl.bytes = Vec.filled(2 * size + if moved { pond.COLS * pond.ROWS * 2 } else { 0 }, 0.to_u8())
+    self.globs.pond.squares(self.time, mut self.gl.bytes, 0)
+    self.gl.call("disable", "3042")
+    self.gl.bind(0, kit.swell)
+    self.gl.call("texSubImage2D", "${webgl.PICTURE},0,0,0,${pond.SIDE},${pond.SIDE},${webgl.RGBA},${webgl.HALF},{\"w\":[0,${size}]}")
+    self.gl.bind(1, kit.ripple)
+    self.gl.call("texSubImage2D", "${webgl.PICTURE},0,0,0,${pond.SIDE},${pond.SIDE},${webgl.RGBA},${webgl.HALF},{\"w\":[${size},${size}]}")
+    self.gl.bind(2, kit.field)
+    if moved {
+        self.globs.pond.field(mut self.gl.bytes, 2 * size)
+        self.gl.call("texSubImage2D", "${webgl.PICTURE},0,0,0,${pond.COLS},${pond.ROWS},${webgl.RED},${webgl.HALF},{\"w\":[${2 * size},${pond.COLS * pond.ROWS * 2}]}")
+    }
+
+    // Light on the ground.
+    self.gl.call("enable", "3042")
+    self.gl.call("blendEquation", "32774")
+    self.gl.call("blendFunc", "1,1")
+    self.gl.call("clearColor", "0,0,0,0")
+    self.gl.bind(3, kit.scene)
+    self.gl.frame(.some(kit.to_lit), self.light[0], self.light[1])
+    self.gl.call("clear", "16384")
+    self.gl.run(kit.light, [0.0, 0.0, 0.0, 0.0, self.rays[0].to_f64(), self.rays[1].to_f64(), 0.0, 0.0])
+    self.gl.call("drawArraysInstanced", "${webgl.STRIP},0,${2 * (self.rays[0] + 1)},${self.rays[1]}")
+    self.gl.bind(3, kit.lit)
+    self.gl.call("generateMipmap", "${webgl.PICTURE}")
+
+    // The squid.
+    let sheet = self.beast.draw()
+    let strips = self.gl.bytes.len()
+    for n in sheet.strips { self.gl.short(n) }
+    for n in sheet.dots { self.gl.short(n) }
+    let balls = self.gl.bytes.len()
+    for g in self.globs.all {
+        if g.wait > 0.0 { continue }
+        for n in [g.at.x * 2000.0, g.at.y * 2000.0, g.at.z * 8000.0, g.r * g.fat * 20000.0] { self.gl.short(space.clamp(n.round(), -32767.0, 32767.0).to_i64()) }
+    }
+    let count = (self.gl.bytes.len() - balls) / 8
+    self.gl.call("bufferData", "${webgl.CORNERS},${self.gl.since(strips, "b")},35040")
+    self.gl.call("blendFunc", "1,771")
+    self.gl.bind(4, kit.scene)
+    self.gl.frame(.some(kit.to_beast), self.w, self.h)
+    self.gl.call("clear", "16384")
+    let numbers = [view[0], view[1], view[2], 0.0, w, h, 0.0, 0.0]
+    let skin = true
+    for i in 0..sheet.order.len() / 3 {
+        let dots = sheet.order[i * 3] == 1
+        if i == 0 || dots == skin {
+            skin = !dots
+            self.gl.run(if dots { kit.spots } else { kit.skin }, numbers)
+            self.gl.call("vertexAttribPointer", "0,4,${webgl.SHORT},false,8,${if dots { sheet.strips.len() * 2 } else { 0 }}")
+        }
+        self.gl.call("drawArrays", "${if dots { webgl.POINTS } else { webgl.STRIP }},${sheet.order[i * 3 + 1]},${sheet.order[i * 3 + 2]}")
+    }
+    self.gl.call("disable", "3042")
+    self.gl.bind(4, kit.beast)
+    self.gl.call("generateMipmap", "${webgl.PICTURE}")
+
+    // The sea over all of that.
+    let held = self.globs.ball(self.hand)
+    self.gl.frame(if count > 0 { .some(kit.to_scene) } else { .none }, self.w, self.h)
+    self.gl.run(kit.sea, [view[0], view[1], view[2], 0.0, w, h, 0.0, 0.0, held[0], held[1], held[2], held[3], self.time, 0.0, 0.0, 0.0])
+    self.gl.call("drawArrays", "${webgl.TRIANGLES},0,3")
+    if count == 0 { return }
+
+    // What flies.
+    self.gl.bind(0, kit.swell)
+    self.gl.frame(.some(kit.to_raw), hw, hh)
+    self.gl.call("clear", "16384")
+    self.gl.call("enable", "3042")
+    self.gl.call("blendEquationSeparate", "32776,32774")
+    self.gl.call("blendFunc", "1,1")
+    self.gl.run(kit.balls, [half[0], half[1], half[2], 0.0, hw.to_f64(), hh.to_f64(), 0.0, 0.0])
+    self.gl.call("vertexAttribPointer", "0,4,${webgl.SHORT},false,8,${balls - strips}")
+    self.gl.call("drawArrays", "${webgl.POINTS},0,${count}")
+    self.gl.call("disable", "3042")
+    // Twice across and down: the second time it is already even enough to tell where it is thick.
+    let soft = max(0.8, half[2] * 0.0062)
+    for i, from in [kit.raw, kit.half, kit.soft, kit.half] {
+        let across = i % 2 == 0
+        self.gl.frame(.some(if across { kit.to_half } else { kit.to_soft }), hw, hh)
+        self.gl.bind(0, from)
+        self.gl.run(kit.blur, [half[0], half[1], half[2], 0.0, hw.to_f64(), hh.to_f64(), if across { 1.0 } else { 0.0 }, if across { 0.0 } else { 1.0 }, 0.0, 0.0, 0.0, 0.0, 0.0, soft, 0.0, 0.0])
+        self.gl.call("drawArrays", "${webgl.TRIANGLES},0,3")
+    }
+    self.gl.frame(.none, self.w, self.h)
+    self.gl.bind(0, kit.soft)
+    self.gl.bind(1, kit.scene)
+    self.gl.run(kit.last, [view[0], view[1], view[2], 0.0, w, h, 0.0, 0.0])
+    self.gl.call("drawArrays", "${webgl.TRIANGLES},0,3")
+}
+
+/// The next picture at `now` milliseconds, for a window that is `wide` and `tall` with `dense` points of the screen to one of the
+/// page. Nothing is drawn when nothing has happened yet.
+pub fn frame(now: f64, wide: f64, tall: f64, dense: f64) !alloc !thread -> Vec(u8) {
+    LIVE.with(|mut s| {
+        // A window without room shows nothing.
+        if !(wide >= 1.0 && tall >= 1.0 && dense > 0.0) { return s.gl.take() }
+        let first = s.kit.is_none()
+        if first { s.kit = .some(build(mut s.gl)) }
+        let .some(kit) = s.kit else { return s.gl.take() }
+        let gone = if s.before < 0.0 { TICK } else { (now - s.before) / 1000.0 }
+        s.before = now
+        let best = min(min(dense, 2.0), (3000000.0 / max(1.0, wide * tall)).sqrt())
+        let changed = first || wide != s.wide || tall != s.tall
+        if first { s.sharp.dense = best }
+        match s.sharp.after(gone, best) {
+            .same => {}
+            .other => changed = true
+            // Even small it does not run. Then the film is better.
+            .never => s.gl.call("stop", "")
+        }
+        if changed {
+            s.wide = wide
+            s.tall = tall
+            s.resize(kit)
+        }
+        s.left = min(s.left + gone, 5.0 * TICK)
+        let steps = max(0, (s.left / TICK + 0.25).floor().to_i64())
+        s.left -= steps.to_f64() * TICK
+        for _ in 0..steps { s.tick() }
+        if steps > 0 || changed { s.draw(kit) }
+        s.gl.take()
+    })
+}
+
+test "sharpness follows what the machine can do" {
+    // `cost` is how long a picture with one point for each of the page takes, `least` how fast the screen is.
+    let run = |mut s: Sharp, cost: f64, least: f64, seconds: f64| {
+        let t = 0.0
+        while t < seconds {
+            let gone = max(least, cost * s.dense * s.dense)
+            t += gone
+            if s.after(gone, 2.0) == .never { return false }
+        }
+        true
+    }
+    let fast = Sharp { dense: 2.0 }
+    assert(run(mut fast, 0.001, 0.0167, 20.0) && fast.dense == 2.0)
+    // Something else was busy for a while.
+    assert(run(mut fast, 0.012, 0.0167, 10.0) && fast.dense < 1.9)
+    assert(run(mut fast, 0.001, 0.0167, 60.0) && fast.dense == 2.0)
+    // Thirty pictures a second, however small they are.
+    let saving = Sharp { dense: 2.0 }
+    assert(run(mut saving, 0.001, 0.0333, 30.0) && saving.dense == 2.0)
+    let weak = Sharp { dense: 2.0 }
+    assert(run(mut weak, 0.040, 0.0167, 30.0) && weak.dense < 0.8)
+    let hopeless = Sharp { dense: 2.0 }
+    assert(!run(mut hopeless, 0.4, 0.0167, 30.0))
+}
+
+test "the hand is where the pointer is" {
+    let s = new()
+    s.wide = 1280.0
+    s.tall = 800.0
+    // The middle of the film looks at the water 5 m away.
+    let mid = s.water(640.0, 400.0)
+    assert(mid.x.abs() < 1e-9 && (mid.y - 5.2 * 0.696706709 / 0.717356091).abs() < 1e-6)
+    assert(s.water(640.0, 100.0).y > mid.y && s.water(900.0, 400.0).x > 0.5)
+    let home = s.beside(1280.0, 800.0)
+    assert((home.x - 3200.0 / 1200.0).abs() < 1e-9 && (home.y - 2000.0 / 1200.0).abs() < 1e-9)
+}
+
+test "a visitor stirs, clicks, holds and lets go" {
+    let size = |b: Vec(u8)| b[0].to_i64() + b[1].to_i64() * 256 + b[2].to_i64() * 65536
+    let now = 0.0
+    let first = frame(now, 1280.0, 800.0, 1.0)
+    assert(str.from_utf8_lossy(first[4..4 + size(first)]).contains("linkProgram"))
+    point(0, 300.0, 500.0)
+    for i in 0..30 {
+        point(0, 300.0 + i.to_f64() * 12.0, 500.0)
+        now += 16.7
+        let next = frame(now, 1280.0, 800.0, 1.0)
+        assert(!str.from_utf8_lossy(next[4..4 + size(next)]).contains("linkProgram"))
+    }
+    assert(LIVE.with(|mut s| s.globs.pond.busy))
+    point(1, 700.0, 500.0)
+    assert(!holds())
+    for _ in 0..60 {
+        now += 16.7
+        let _ = frame(now, 1280.0, 800.0, 1.0)
+    }
+    assert(holds())
+    assert(LIVE.with(|mut s| s.globs.all.count(|g| g.held)) > 300)
+    point(2, 700.0, 500.0)
+    assert(!holds())
+    startle()
+    assert(LIVE.with(|mut s| s.beast.fled >= 0.0))
+    assert_eq(frame(now, 0.0, 0.0, 1.0).len(), 8)
+    // Nothing is due yet.
+    assert_eq(frame(now + 1.0, 1280.0, 800.0, 1.0).len(), 8)
+}

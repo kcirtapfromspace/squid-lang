@@ -20390,3 +20390,23 @@ damped in the air, or the crown hangs there.
 The main thread of the browser is busy for 38 % of the time, before 48 %. The new film weighs 1,735,952 bytes, or 1,032,480 on a phone. With the still, ring and splash (661,372 bytes), the small film brings the total to
 1,766,064 bytes, plus about 593 kB for the compressed squid SVG before fonts, HTML and CSS. Each of the five files from `film/` has its own address with a version and may stay in the cache for a month. The
 server answers for pieces of a file, as Safari plays no film without. Seen in Chromium and WebKit; Firefox could not be started in the test.
+
+## Round 27 - 2026-12-31: water that answers
+
+The user, about round 26: "We need to be able to do the live browser calculation, interact freely." A film can only be played. So the water is now worked out in the browser, 60 times a second, by a Squid program that `squidc build --target web`
+makes: `site/src/water.sq`, with `pond.sq` (waves), `globs.sq` (water in the air), `beast.sq` (the squid), `shaders.sq` and `webgl.sq`.
+
+**The price is a script.** Browsers start WebAssembly only from JavaScript, and WebGL has no other door either. Until now the site had none, by the user's own wish; the new wish goes first. What is left of JavaScript is as small as we could make
+it: `static/live.js`, 65 lines, tells the module the time and where the pointer is, and makes the WebGL calls that the module lists. It knows nothing of water. `water.js`, the loader, is written by `squidc`. The shaders are GLSL, as texts in
+Squid. Only the front page may run scripts; the rule of all other pages is still `script-src 'none'`. Without a script, without WebGL 2, or when somebody asked for less motion, the page is that of round 26.
+
+- **The waves that are always there** are those of the film, at the same moment as the still that is shown first, so the change cannot be seen. A quarter of each square is enough, as half a square further on each wave is the same or upside down.
+- **The waves of the visitor** are a field of 448 x 256 heights. The light goes through all of them together: a grid of rays is drawn where they meet the ground, and is brighter where it has become smaller. That picture has the perspective of the
+  camera, or it would be coarse in front and wasted behind.
+- **Water in the air** is up to 1,500 balls that are drawn as heights, smoothed into one skin, and shaded as a lens. Half floats are too coarse for its slopes, so the rest goes along in a second channel.
+- **The squid** lies half a metre under the surface and is bent by it. It comes to look at the pointer, flees from a touch, and the ink gives way to a hand. It does not follow over the text.
+- **The number of points follows the machine**, both ways. When fewer points do not help, the limit is something else (a phone that saves power), and it goes back.
+
+What went wrong on the way: the first picture that looked right was the still, with the canvas behind it; the class `live` was already taken; a blur whose width jumped from point to point made noise; `cast` is a reserved word in GLSL.
+Measured on an M5 Max: 2.6 ms of the processor for a picture, 3.4 with water in the air, and 5 ms until the graphics card is done, at 2297 x 1306. The page before kept the main thread busy for 38 % of the time, this one for some 20 %. The
+module has 70 KB on the way, the bridge and the loader 5; the film, the splash and the drawn squid, which are not fetched any more, had 3 MB.

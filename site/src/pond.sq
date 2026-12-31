@@ -1,0 +1,205 @@
+//! Live water: waves that are always there, and those that a visitor makes. Lengths are in metres, x to the right, y away from the eye, z up.
+//! The waves that are always there are those of `film/src/water.sq`, so that the film can hand over to this.
+import "std/math"
+import "./space"
+
+/// Points along each side of the two squares with waves.
+pub const SIDE = 128
+/// The part of the water that a visitor can move, in cells.
+pub const COLS = 448
+pub const ROWS = 256
+pub const CELL: f64 = 0.05
+pub const LEFT: f64 = -11.2
+pub const NEAR: f64 = 1.4
+/// After so many seconds the waves that are always there are where they were.
+pub const LOOP: f64 = 8.0
+const TURN = 4096
+const CALM: f64 = 0.38
+
+struct Wave { i: i64, j: i64, turns: i64, high: f64, begin: f64, size: f64 }
+
+fn waves(seed: i64, size: f64, short: f64, long: f64, count: i64, slope: f64) !alloc -> Vec(Wave) {
+    let out: Vec(Wave) = []
+    let k = seed * 1000
+    while out.len() < count {
+        k += 1
+        let length = short * (long / short).pow(space.scatter(k))
+        let angle = (space.scatter(k + 311) - 0.5) * math.TAU
+        if space.scatter(k + 623) > 0.25 + 0.75 * (0.5 + 0.5 * angle.cos()).pow(1.5) { continue }
+        let i = (size / length * angle.cos()).round().to_i64()
+        let j = (size / length * angle.sin()).round().to_i64()
+        if i == 0 && j == 0 || out.any(|w| w.i == i && w.j == j) { continue }
+        let steps = math.TAU / size * math.hypot(i.to_f64(), j.to_f64())
+        let turns = max(1.0, ((9.81 * steps).sqrt() * CALM * LOOP / math.TAU).round()).to_i64()
+        let steep = slope * (2.0 / count.to_f64()).sqrt() * (0.6 + 0.8 * space.scatter(k + 941))
+        out.push(Wave { i: i, j: j, turns: turns, high: steep / steps, begin: space.scatter(k + 1277), size: size })
+    }
+    out
+}
+
+pub struct Pond { swell: Vec(Wave), ripple: Vec(Wave), sines: Vec(f64), high: Vec(f64), rise: Vec(f64), busy: bool = false }
+
+pub fn new() !alloc -> Pond {
+    let sines: Vec(f64) = []
+    for i in 0..TURN { sines.push((i.to_f64() / TURN.to_f64() * math.TAU).sin()) }
+    let still = Vec.filled(COLS * ROWS, 0.0)
+    Pond { swell: waves(3, 9.0, 1.1, 4.6, 24, 0.17), ripple: waves(8, 3.4, 0.38, 1.15, 24, 0.080), sines: sines, high: still, rise: still }
+}
+
+/// Writes a number as a half float, two bytes, the way a graphics card wants it.
+pub fn half(mut out: Vec(u8), at: i64, x: f64) !alloc {
+    let bits = x.to_bits()
+    let power = ((bits >> 52) & 2047).to_i64() - 1008
+    let sign = (bits >> 63).to_i64() << 15
+    let n = if power <= 0 { sign } else if power > 30 { sign + 31743 } else { sign + (power << 10) + ((bits >> 42) & 1023).to_i64() }
+    out[at] = (n & 255).to_u8()
+    out[at + 1] = (n >> 8).to_u8()
+}
+
+/// Height and slopes of one of the squares at `t` from 0 to 1, for each point four half floats.
+fn square(ws: Vec(Wave), sines: Vec(f64), t: f64, mut out: Vec(u8), at: i64) !alloc {
+    // Half a square further on, a wave that fits in an even number of times is the same, and any other is upside down.
+    // So a quarter is enough, with four sums: even or odd across, even or odd along.
+    let half_side = SIDE / 2
+    let part = half_side * half_side * 3
+    let scale = TURN / SIDE
+    let sum = Vec.filled(part * 4, 0.0)
+    for w in ws {
+        let from = ((w.begin - w.turns.to_f64() * t) * TURN.to_f64()).round().to_i64()
+        let kx = math.TAU / w.size * w.i.to_f64() * w.high
+        let ky = math.TAU / w.size * w.j.to_f64() * w.high
+        let o = ((w.i & 1) + 2 * (w.j & 1)) * part
+        for y in 0..half_side {
+            let q = from + w.j * y * scale
+            for _ in 0..half_side {
+                let c = sines[(q + TURN / 4) & (TURN - 1)]
+                sum[o] += w.high * sines[q & (TURN - 1)]
+                sum[o + 1] += kx * c
+                sum[o + 2] += ky * c
+                q += w.i * scale
+                o += 3
+            }
+        }
+    }
+    for y in 0..half_side {
+        for x in 0..half_side {
+            let p = at + (y * SIDE + x) * 8
+            for k in 0..3 {
+                let o = (y * half_side + x) * 3 + k
+                let a = sum[o] + sum[o + 2 * part]
+                let b = sum[o + part] + sum[o + 3 * part]
+                let c = sum[o] - sum[o + 2 * part]
+                let d = sum[o + part] - sum[o + 3 * part]
+                half(mut out, p + k * 2, a + b)
+                half(mut out, p + half_side * 8 + k * 2, a - b)
+                half(mut out, p + half_side * SIDE * 8 + k * 2, c + d)
+                half(mut out, p + half_side * (SIDE + 1) * 8 + k * 2, c - d)
+            }
+        }
+    }
+}
+
+/// The waves that are always there, as the graphics card wants them: two squares.
+pub fn Pond.squares(self, time: f64, mut out: Vec(u8), at: i64) !alloc {
+    let t = time / LOOP - (time / LOOP).floor()
+    square(self.swell, self.sines, t, mut out, at)
+    square(self.ripple, self.sines, t, mut out, at + SIDE * SIDE * 8)
+}
+
+/// The water of the visitor.
+pub fn Pond.field(self, mut out: Vec(u8), at: i64) !alloc {
+    for i, h in self.high { half(mut out, at + i * 2, h) }
+}
+
+/// Pushes the water up (or down) around a place, `wide` metres across.
+pub fn Pond.push(mut self: Pond, x: f64, y: f64, wide: f64, force: f64) !alloc {
+    let cx = (x - LEFT) / CELL
+    let cy = (y - NEAR) / CELL
+    let r = wide / CELL
+    let reach = (r * 2.2).ceil()
+    if cx < -reach || cy < -reach || cx > COLS.to_f64() + reach || cy > ROWS.to_f64() + reach { return }
+    self.busy = true
+    for j in max(2, (cy - reach).to_i64())..min(ROWS - 2, (cy + reach).to_i64() + 1) {
+        for i in max(2, (cx - reach).to_i64())..min(COLS - 2, (cx + reach).to_i64() + 1) {
+            let dx = (i.to_f64() - cx) / r
+            let dy = (j.to_f64() - cy) / r
+            self.rise[j * COLS + i] += force * (-(dx * dx + dy * dy) * 1.4).exp()
+        }
+    }
+}
+
+/// How high the water of the visitor stands at a place.
+pub fn Pond.at(self, x: f64, y: f64) -> f64 {
+    let i = ((x - LEFT) / CELL).to_i64()
+    let j = ((y - NEAR) / CELL).to_i64()
+    if i < 0 || j < 0 || i >= COLS || j >= ROWS { 0.0 } else { self.high[j * COLS + i] }
+}
+
+/// A sixtieth of a second passes.
+pub fn Pond.step(mut self: Pond) !alloc {
+    if !self.busy { return }
+    // Waves of 1.5 m/s, and what is steep evens out first.
+    let most = 0.0
+    for j in 1..ROWS - 1 {
+        let o = j * COLS
+        // At the rim they run out.
+        let rim = min(min(j, ROWS - 1 - j), 24).to_f64() / 24.0
+        let keep = 0.90 + 0.0935 * rim.sqrt()
+        for i in o + 1..o + COLS - 1 {
+            let h = self.high[i]
+            let bend = self.high[i - 1] + self.high[i + 1] + self.high[i - COLS] + self.high[i + COLS] - 4.0 * h
+            self.rise[i] = (self.rise[i] + 0.25 * bend) * keep
+        }
+        for i in 1..24 {
+            self.rise[o + i] *= 0.9 + 0.1 * i.to_f64() / 24.0
+            self.rise[o + COLS - i] *= 0.9 + 0.1 * i.to_f64() / 24.0
+        }
+    }
+    for i in 0..self.high.len() {
+        let h = (self.high[i] + self.rise[i]) * 0.9992
+        self.high[i] = h
+        most = max(most, h.abs())
+    }
+    if most < 0.0002 { self.busy = false }
+}
+
+test "a push runs away in rings and leaves still water" {
+    let p = new()
+    p.push(0.0, 7.0, 0.3, -0.1)
+    p.step()
+    assert(p.at(0.0, 7.0) < -0.05 && p.at(2.0, 7.0).abs() < 1e-9)
+    for _ in 0..80 { p.step() }
+    assert(p.at(1.8, 7.0).abs() > 0.001)
+    for _ in 0..1500 { p.step() }
+    assert(!p.busy)
+}
+
+test "a quarter of a square tells the rest" {
+    let p = new()
+    let out = Vec.filled(SIDE * SIDE * 16, 0.to_u8())
+    p.squares(2.3, mut out, 0)
+    for place in [[3, 5], [70, 9], [20, 100], [127, 127]] {
+        let x = place[0]
+        let y = place[1]
+        let want = 0.0
+        for w in p.swell {
+            let turn = (w.i * x + w.j * y).to_f64() / SIDE.to_f64() + w.begin - w.turns.to_f64() * 2.3 / LOOP
+            want += w.high * (turn * math.TAU).sin()
+        }
+        let two: Vec(u8) = [0, 0]
+        half(mut two, 0, want)
+        let at = (y * SIDE + x) * 8
+        let got = out[at].to_i64() + out[at + 1].to_i64() * 256
+        // The sines come from a table, so the last places differ.
+        assert((got - two[0].to_i64() - two[1].to_i64() * 256).abs() < 24)
+    }
+}
+
+test "half floats" {
+    let out: Vec(u8) = [0, 0, 0, 0, 0, 0, 0, 0]
+    half(mut out, 0, 1.0)
+    half(mut out, 2, -2.0)
+    half(mut out, 4, 0.333251953125)
+    half(mut out, 6, 0.0)
+    assert_eq(out, [0, 60, 0, 192, 85, 53, 0, 0])
+}

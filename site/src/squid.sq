@@ -70,7 +70,7 @@ pub struct Water { home: space.V, angle: f64 }
 /// A wave that fits `n` times into the loop.
 fn wave(t: f64, n: i64, later: f64) -> f64 { (t / LOOP * math.TAU * n.to_f64() - later).sin() }
 
-fn born(water: Water) !alloc -> Squid {
+pub fn born(water: Water) !alloc -> Squid {
     let s = Squid { at: water.home, angle: water.angle }
     let b = s.frame()
     for arm in 0..ARMS {
@@ -90,7 +90,7 @@ fn hover(mut s: Squid, water: Water, dt: f64) !alloc {
 }
 
 /// Every joint follows the one before it, the tip last.
-fn swing(mut s: Squid, dt: f64) !alloc {
+pub fn swing(mut s: Squid, dt: f64) !alloc {
     let b = s.frame()
     for arm in 0..ARMS {
         let out = around(b, arm)

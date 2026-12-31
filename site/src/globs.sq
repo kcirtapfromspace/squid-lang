@@ -1,0 +1,156 @@
+//! Water in the air: what a splash throws up, and what a visitor lifts out and lets go. Lengths are in metres, as in `pond.sq`.
+import "std/math"
+import "./pond"
+import "./space"
+
+pub const MOST = 1500
+const TICK: f64 = 0.016666666666666666
+const FALL: f64 = 4.6
+
+struct Glob { at: space.V, speed: space.V, r: f64, held: bool, wait: f64, own: i64
+    /// How much larger it is drawn than it is, so that many together have no gaps. Alone it gets smaller again.
+    fat: f64 }
+
+/// The pond, and what has left it for a moment.
+pub struct Globs { pond: pond.Pond, all: Vec(Glob) = [], count: i64 = 0, lifted: f64 = 0.0 }
+
+fn ball(k: i64) -> space.V {
+    let z = 2.0 * space.scatter(k) - 1.0
+    let a = space.scatter(k + 4001) * math.TAU
+    let r = max(0.0, 1.0 - z * z).sqrt()
+    space.V { x: r * a.cos(), y: r * a.sin(), z: z }.times(space.scatter(k + 8003).pow(1.0 / 3.0))
+}
+
+fn Globs.add(mut self: Globs, at: space.V, speed: space.V, r: f64, wait: f64) !alloc {
+    if self.all.len() < MOST {
+        self.count += 1
+        self.all.push(Glob { at: at, speed: speed, r: r, held: false, wait: wait, own: self.count, fat: 2.7 })
+    }
+}
+
+/// Something falls in: a crown, and a moment later the water that shoots back up.
+pub fn Globs.splash(mut self: Globs, x: f64, y: f64, strong: f64) !alloc {
+    self.pond.push(x, y, 0.30, -0.16 * strong)
+    self.pond.push(x, y, 0.62, 0.026 * strong)
+    let base = self.count
+    for i in 0..(520.0 * strong).to_i64() {
+        let k = base + i
+        // The rim of the crown has points, and what flies off there flies furthest.
+        let a = space.scatter(k) * math.TAU
+        let point = 0.5 + 0.5 * (a * 13.0 + base.to_f64()).cos()
+        let first = space.scatter(k + 77)
+        let up = (0.9 + 1.55 * first * (0.5 + 0.5 * point)) * strong.sqrt()
+        let out = (0.50 + 0.36 * first + 0.10 * space.scatter(k + 177)) * strong.sqrt()
+        let side = space.V { x: a.cos(), y: a.sin() }
+        self.add(side.times(0.22).plus(space.V { x: x, y: y, z: 0.01 }), side.times(out).plus(space.V { x: 0.0, y: 0.0, z: up }), 0.013 + 0.018 * space.scatter(k + 277).pow(2.0), 0.03 * (1.0 - first))
+    }
+    for i in 0..(150.0 * strong).to_i64() {
+        let k = base + 5000 + i
+        let v = i.to_f64() / 150.0
+        let side = ball(k).times(0.05)
+        self.add(space.V { x: x + side.x, y: y + side.y, z: 0.0 }, space.V { x: side.x * 0.8, y: side.y * 0.8, z: (2.75 - 2.0 * v) * strong.sqrt() }, 0.022 + 0.022 * v, 0.34 + 0.12 * v)
+    }
+}
+
+/// Lifts water out of the pond while somebody holds on to it. `hand` is where on the surface.
+pub fn Globs.lift(mut self: Globs, hand: space.V, long: f64) !alloc {
+    self.lifted = long
+    let held = self.all.count(|g| g.held)
+    if held < 640 {
+        for i in 0..10 {
+            let k = self.count + i
+            let from = ball(k).times(0.16)
+            self.add(space.V { x: hand.x + from.x, y: hand.y + from.y, z: 0.02 }, space.V { x: 0.0, y: 0.0, z: 0.5 }, 0.022 + 0.018 * space.scatter(k + 77), 0.0)
+            self.all[self.all.len() - 1].held = true
+        }
+        // Where water is taken, the rest is drawn up with it and then sinks.
+        self.pond.push(hand.x, hand.y, 0.22, 0.0075)
+        self.pond.push(hand.x, hand.y, 0.55, -0.0016)
+    }
+}
+
+/// The ball that somebody holds: its middle and how large it is, or nothing.
+pub fn Globs.ball(self, hand: space.V) !alloc -> Vec(f64) {
+    let held = self.all.count(|g| g.held)
+    if held < 20 { return [0.0, 0.0, 0.0, 0.0] }
+    let r = 0.055 * (held.to_f64() + 1.0).pow(1.0 / 3.0)
+    [hand.x, hand.y, 0.42 + r, r]
+}
+
+/// Lets go. What was held keeps its speed, so it can be thrown.
+pub fn Globs.drop(mut self: Globs) !alloc {
+    self.lifted = 0.0
+    for i in 0..self.all.len() { self.all[i].held = false }
+}
+
+/// A sixtieth of a second. Whatever falls into the pond makes a ring there.
+pub fn Globs.step(mut self: Globs, hand: space.V, time: f64) !alloc {
+    if self.all.is_empty() { return }
+    let held = self.all.count(|g| g.held).to_f64()
+    let round = 0.055 * (held + 1.0).pow(1.0 / 3.0)
+    let middle = space.V { x: hand.x, y: hand.y, z: 0.42 + round + 0.05 * (time * 2.1).sin() }
+    let kept: Vec(Glob) = []
+    for was in self.all {
+        let g = was
+        if g.wait > 0.0 {
+            g.wait -= TICK
+            kept.push(g)
+            continue
+        }
+        if g.held {
+            // Each has its own place in a ball that wobbles, and some are slower than others, so it stretches when it is moved.
+            let own = ball(g.own + 31)
+            let k = g.own.to_f64()
+            let swell = 1.0 + 0.16 * (time * 3.1 + own.x * 3.0).sin() + 0.12 * (time * 4.3 + own.y * 4.0).cos()
+            let slot = middle.plus(space.V { x: own.x * swell, y: own.y * (2.0 - swell), z: own.z * (1.0 + 0.14 * (time * 3.7 + own.x * 2.0).sin()) }.times(round))
+            let stiff = 26.0 + 58.0 * space.scatter(g.own + 991)
+            g.speed = g.speed.plus(slot.minus(g.at).times(stiff * TICK)).times(1.0 - (5.0 + 4.0 * space.scatter(g.own + 57)) * TICK)
+            g.speed = g.speed.plus(space.V { x: (time * 5.0 + k).sin(), y: (time * 4.0 + k * 1.7).cos() }.times(0.25 * TICK))
+        } else {
+            g.speed = g.speed.times(1.0 - 0.25 * TICK)
+            g.speed.z -= FALL * TICK
+        }
+        g.fat += ((if g.held { 3.1 } else { 1.3 }) - g.fat) * TICK * (if g.held { 6.0 } else { 3.2 })
+        g.at = g.at.plus(g.speed.times(TICK))
+        if !g.held && g.speed.z < 0.0 && g.at.z < self.pond.at(g.at.x, g.at.y) {
+            let hit = min(1.0, -g.speed.z * 0.45) * g.r * g.r * 1100.0
+            self.pond.push(g.at.x, g.at.y, 0.07 + g.r * 1.5, -0.0085 * hit)
+            continue
+        }
+        kept.push(g)
+    }
+    self.all = kept
+}
+
+test "what goes up comes down, and makes rings" {
+    let g = Globs { pond: pond.new() }
+    g.splash(0.0, 7.0, 1.0)
+    assert(g.all.len() > 300)
+    let high = 0.0
+    for i in 0..300 {
+        g.step(space.V { x: 0.0, y: 7.0 }, i.to_f64() * TICK)
+        g.pond.step()
+        for x in g.all { high = max(high, x.at.z) }
+    }
+    assert(g.all.is_empty() && high > 0.4 && high < 1.3)
+    assert(g.pond.busy)
+}
+
+test "water that is held stays up, and falls when it is let go" {
+    let g = Globs { pond: pond.new() }
+    let hand = space.V { x: 1.0, y: 6.0 }
+    for i in 0..120 {
+        g.lift(hand, i.to_f64() * TICK)
+        g.step(hand, i.to_f64() * TICK)
+        g.pond.step()
+    }
+    assert(g.all.len() >= 600)
+    let mean = g.all.fold(0.0, |sum, x| sum + x.at.z) / g.all.len().to_f64()
+    assert(mean > 0.4 && mean < 1.6)
+    g.drop()
+    for i in 0..180 {
+        g.step(hand, i.to_f64() * TICK)
+        g.pond.step()
+    }
+    assert(g.all.is_empty())
+}

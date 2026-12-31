@@ -1,0 +1,141 @@
+//! Drawing with WebGL 2 from Squid. WebAssembly cannot speak to the browser, so a list of calls goes out as JSON with
+//! the bytes behind it, and `static/live.js` makes the calls in that order.
+
+pub const FLOAT = 5126
+pub const SHORT = 5122
+pub const BYTES = 5121
+pub const HALF = 5131
+pub const RED = 6403
+pub const RGBA = 6408
+pub const R16F = 33325
+pub const RGBA16F = 34842
+pub const RGBA8 = 32856
+pub const PICTURE = 3553
+pub const FRAME = 36160
+pub const CORNERS = 34962
+pub const POINTS = 0
+pub const TRIANGLES = 4
+pub const STRIP = 5
+pub const NEAREST = 9728
+pub const LINEAR = 9729
+pub const MIPMAP = 9985
+const EDGE = 33071
+const AROUND = 10497
+
+/// Something that WebGL has made, by its number.
+pub struct Made { id: i64 }
+
+pub struct Gl { calls: str = "", bytes: Vec(u8) = [], count: i64 = 0 }
+
+pub fn Gl.call(mut self: Gl, name: str, args: str) !alloc {
+    self.calls += "[\"${name}\",0${if args == "" { "" } else { "," }}${args}],"
+}
+
+/// A call whose answer is kept under a number.
+pub fn Gl.make(mut self: Gl, name: str, args: str) !alloc -> Made {
+    self.count += 1
+    self.calls += "[\"${name}\",${self.count}${if args == "" { "" } else { "," }}${args}],"
+    Made { id: self.count }
+}
+
+/// A call that has to answer with this number, or the page goes back to the film.
+pub fn Gl.must(mut self: Gl, name: str, args: str, answer: i64) !alloc { self.calls += "[\"${name}\",${-answer},${args}]," }
+
+pub fn Made.js(self) !alloc -> str { "{\"m\":${self.id}}" }
+
+/// A text as JSON. The shaders hold nothing but plain characters and ends of lines.
+fn quoted(text: str) !alloc -> str { "\"" + text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n") + "\"" }
+
+/// Bytes that go along: from there to the end of what has been written so far. `kind` is b for bytes and w for pairs of them.
+pub fn Gl.since(self, from: i64, kind: str) !alloc -> str { "{\"${kind}\":[${from},${self.bytes.len() - from}]}" }
+
+pub fn Gl.short(mut self: Gl, n: i64) !alloc {
+    self.bytes.push((n & 255).to_u8())
+    self.bytes.push(((n >> 8) & 255).to_u8())
+}
+
+/// Everything since the last time: how long the calls are, the calls, room up to an even place, the bytes.
+pub fn Gl.take(mut self: Gl) !alloc -> Vec(u8) {
+    let text = "[" + (self.calls.strip_suffix(",") ?? "") + "]"
+    while text.len() % 4 != 0 { text += " " }
+    let out: Vec(u8) = []
+    for k in 0..4 { out.push(((text.len() >> (8 * k)) & 255).to_u8()) }
+    out.extend(text.bytes())
+    out.extend(self.bytes)
+    self.calls = ""
+    self.bytes = []
+    out
+}
+
+pub struct Program { made: Made, u: Made }
+
+/// `textures` are the names of its pictures: the first is unit 0, and so on. All have `uniform vec4 u[]` for numbers.
+pub fn Gl.program(mut self: Gl, corner: str, point: str, textures: Vec(str)) !alloc -> Program {
+    let p = self.make("createProgram", "")
+    for kind, text in [corner, point] {
+        let s = self.make("createShader", "${35633 - kind}")
+        self.call("shaderSource", "${s.js()},${quoted("#version 300 es\n" + text)}")
+        self.call("compileShader", s.js())
+        self.call("attachShader", "${p.js()},${s.js()}")
+    }
+    self.call("bindAttribLocation", "${p.js()},0,\"a\"")
+    self.call("linkProgram", p.js())
+    self.must("getProgramParameter", "${p.js()},35714", 1)
+    self.call("useProgram", p.js())
+    for unit, name in textures {
+        let at = self.make("getUniformLocation", "${p.js()},\"${name}\"")
+        self.call("uniform1i", "${at.js()},${unit}")
+    }
+    Program { made: p, u: self.make("getUniformLocation", "${p.js()},\"u\"") }
+}
+
+pub fn Gl.run(mut self: Gl, p: Program, numbers: Vec(f64)) !alloc {
+    self.call("useProgram", p.made.js())
+    self.call("uniform4fv", "${p.u.js()},[${numbers.map(|x| x.to_fixed(5)).join(",")}]")
+}
+
+pub fn Gl.texture(mut self: Gl, unit: i64, near: i64, around: bool) !alloc -> Made {
+    let t = self.make("createTexture", "")
+    self.bind(unit, t)
+    self.call("texParameteri", "${PICTURE},10241,${near}")
+    self.call("texParameteri", "${PICTURE},10240,${if near == NEAREST { NEAREST } else { LINEAR }}")
+    for side in [10242, 10243] { self.call("texParameteri", "${PICTURE},${side},${if around { AROUND } else { EDGE }}") }
+    t
+}
+
+pub fn Gl.bind(mut self: Gl, unit: i64, t: Made) !alloc {
+    self.call("activeTexture", "${33984 + unit}")
+    self.call("bindTexture", "${PICTURE},${t.js()}")
+}
+
+/// Room for a picture without anything in it.
+pub fn Gl.room(mut self: Gl, inner: i64, w: i64, h: i64, outer: i64, kind: i64) !alloc {
+    self.call("texImage2D", "${PICTURE},0,${inner},${w},${h},0,${outer},${kind},null")
+}
+
+/// A frame that draws into a texture.
+pub fn Gl.into(mut self: Gl, t: Made) !alloc -> Made {
+    let f = self.make("createFramebuffer", "")
+    self.call("bindFramebuffer", "${FRAME},${f.js()}")
+    self.call("framebufferTexture2D", "${FRAME},36064,${PICTURE},${t.js()},0")
+    f
+}
+
+pub fn Gl.frame(mut self: Gl, f: Option(Made), w: i64, h: i64) !alloc {
+    self.call("bindFramebuffer", "${FRAME},${if let .some(made) = f { made.js() } else { "null" }}")
+    self.call("viewport", "0,0,${w},${h}")
+}
+
+test "calls go out with their bytes" {
+    let gl = Gl {}
+    let t = gl.make("createTexture", "")
+    gl.call("bindTexture", "${PICTURE},${t.js()}")
+    gl.short(-2)
+    gl.call("bufferData", gl.since(0, "b"))
+    let out = gl.take()
+    let n = out[0].to_i64()
+    assert_eq(n % 4, 0)
+    assert_eq(str.from_utf8_lossy(out[4..4 + n]).trim(), "[[\"createTexture\",1],[\"bindTexture\",0,3553,{\"m\":1}],[\"bufferData\",0,{\"b\":[0,2]}]]")
+    assert_eq(out[4 + n..], [254, 255])
+    assert_eq(gl.take().len(), 8)
+}

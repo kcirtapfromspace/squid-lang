@@ -1,0 +1,262 @@
+//! What the graphics card does for each point of the live picture, in its own language, GLSL. The look is that of the
+//! film: `film/src/water.sq` says the same in Squid.
+import "./pond"
+
+/// Numbers in `u`: 0 where the middle of the picture is and its scale, 1 the size of the target and one step of it,
+/// 2 the ball of water that somebody holds, 3 the time and how much a blur looks around.
+const HEAD: str = """
+    precision highp float;
+    precision highp sampler2D;
+    uniform vec4 u[4];
+    const vec3 SUN=vec3(.299940018,.519896031,.799840048),AHEAD=vec3(0.,.696706709,-.717356091),UP=vec3(0.,.717356091,.696706709),EYE=vec3(0.,0.,5.2);
+    vec3 ray(vec2 s){return normalize(AHEAD*2.24+vec3(s.x,0.,0.)+UP*s.y);}
+    vec2 seen_at(vec3 p){p-=EYE;return vec2(p.x,dot(p,UP))*2.24/dot(p,AHEAD);}
+    vec3 into(vec3 d,vec3 n){float c=-dot(d,n);return d/1.333+n*(c/1.333-sqrt(1.-(1.-c*c)/1.776889));}
+    vec3 sky(vec3 d){
+      float up=clamp(d.z,0.,1.);
+      vec3 c=mix(vec3(.93,.99,.97),vec3(.03,.38,.46),smoothstep(.10,.95,up));
+      float a=d.x*2.1+d.y*.7,b=d.y*2.4-d.x*.8;
+      float cloud=smoothstep(.15,.85,.5+.5*sin(a*2.3+.8*sin(b*1.7))*cos(b*2.9+.6*sin(a*1.3)));
+      c=mix(c,vec3(1.25,1.27,1.24),.85*cloud);
+      float n=clamp(dot(d,SUN),0.,1.);
+      return c+vec3(1.,.97,.88)*(.9*pow(n,30.)+4.*pow(n,500.)+40.*smoothstep(.9990,.9998,n));
+    }
+    vec3 press(vec3 x){return mix(x,1.-.28*exp(-(x-.72)/.28),step(.72,x));}
+    vec3 shade(vec3 x){x=clamp(press(x),0.,1.);return mix(x*12.92,1.055*pow(x,vec3(1./2.4))-.055,step(.0031308,x));}
+    vec3 back(vec3 x){return pow(x,vec3(2.2));}
+
+    """
+
+/// The surface: two turned squares of waves, and the part that visitors move.
+const WATER: str = """
+    uniform sampler2D swell,ripple,field;
+    const vec2 GRID=vec2(${pond.COLS},${pond.ROWS});
+    const float CELL=${pond.CELL};
+    vec2 turned(vec2 p,float c,float s,float size){return vec2(p.x*c+p.y*s,p.y*c-p.x*s)/size+.5/${pond.SIDE}.;}
+    vec2 own(vec2 p){return ((p-vec2(${pond.LEFT},${pond.NEAR}))/CELL+.5)/GRID;}
+    float high(vec2 p,float fine){
+      return textureLod(swell,turned(p,.939372713,.342897807,9.),0.).x+fine*textureLod(ripple,turned(p,.813878456,-.581035160,3.4),0.).x+textureLod(field,own(p),0.).x;
+    }
+    vec3 lie(vec2 p,float fine){
+      vec3 a=textureLod(swell,turned(p,.939372713,.342897807,9.),0.).xyz,b=textureLod(ripple,turned(p,.813878456,-.581035160,3.4),0.).xyz*fine;
+      vec2 q=own(p),e=1.5/GRID;
+      float h=textureLod(field,q,0.).x;
+      vec2 f=vec2(textureLod(field,q+vec2(e.x,0.),0.).x-textureLod(field,q-vec2(e.x,0.),0.).x,textureLod(field,q+vec2(0.,e.y),0.).x-textureLod(field,q-vec2(0.,e.y),0.).x)/(3.*CELL);
+      return vec3(a.x+b.x+h,
+        a.y*.939372713-a.z*.342897807+b.y*.813878456+b.z*.581035160+f.x,
+        a.y*.342897807+a.z*.939372713-b.y*.581035160+b.z*.813878456+f.y);
+    }
+    float deep(vec2 p){return .70+3.3*smoothstep(-3.4,5.2,p.x-.30*(p.y-5.))+.10*sin(p.x*.9+.6*sin(p.y*.7));}
+    vec2 ground(vec2 p,float h,vec3 r){
+      float way=(deep(p)+h)/-r.z;
+      way=mix(way,(deep(p+r.xy*way)+h)/-r.z,.7);
+      way=mix(way,(deep(p+r.xy*way)+h)/-r.z,.7);
+      return p+r.xy*way;
+    }
+    // The light on the ground is kept as it would be seen if the ground were flat and there were no waves, a little beyond the rim.
+    vec2 kept(vec2 g){return seen_at(vec3(g,-1.6))*vec2(.268,.42)+vec2(.5,.5);}
+
+    """
+
+pub const ALL: str = "void main(){gl_Position=vec4(vec2(gl_VertexID&1,gl_VertexID>>1)*4.-1.,0.,1.);}"
+
+/// Sends the light through as many squares as `u[1]` says.
+
+pub fn light_corner() !alloc -> str { HEAD + WATER + """
+    out vec2 from,to;
+    void main(){
+      vec3 d=ray(mix(vec2(-1.95,-1.25),vec2(2.25,1.36),vec2(gl_VertexID>>1,gl_InstanceID+(gl_VertexID&1))/u[1].xy));
+      from=d.xy*EYE.z/-d.z;
+      vec3 l=lie(from,1.);
+      to=ground(from,l.x,into(-SUN,normalize(vec3(-l.yz,1.))));
+      gl_Position=vec4(kept(to)*2.-1.,0.,1.);
+    }""" }
+
+/// Where a square of light has become smaller, it is brighter.
+pub fn light_point() !alloc -> str { HEAD + """
+    in vec2 from,to;
+    out vec4 o;
+    void main(){
+      vec2 a=dFdx(from),b=dFdy(from),c=dFdx(to),d=dFdy(to);
+      o=vec4(min(abs(a.x*b.y-a.y*b.x)/max(abs(c.x*d.y-c.y*d.x),1e-9),8.),0.,0.,1.);
+    }""" }
+
+pub fn sea_point() !alloc -> str { HEAD + WATER + """
+    uniform sampler2D light,beast;
+    out vec4 o;
+    void main(){
+      vec2 s=(gl_FragCoord.xy-u[0].xy)/u[0].z;
+      vec3 d=ray(s);
+      float far=EYE.z/-d.z,fine=1./(1.+far*far/256.);
+      vec2 p=d.xy*far,flat_=p;
+      for(int i=0;i<4;i++){far=(EYE.z-high(p,fine))/-d.z;p=d.xy*far;}
+      vec3 l=lie(p,fine),n=normalize(vec3(-l.yz,1.));
+      float c=clamp(-dot(d,n),.02,1.);
+      vec3 up=d+n*2.*c;
+      float mirror=.05+.95*pow(1.-c,4.);
+      vec3 r=into(d,n);
+      vec2 g=ground(p,l.x,r);
+      float way=length(vec3(g-p,deep(g)+l.x));
+
+      // The squid swims half a metre below. The waves above it bend what we see of it.
+      vec3 r0=into(d,vec3(0.,0.,1.));
+      vec2 at=p+r.xy*(.5+l.x)/-r.z,at0=flat_+r0.xy*.5/-r0.z;
+      vec2 q=(s+seen_at(vec3(at,-.5))-seen_at(vec3(at0,-.5)))*u[0].z+u[0].xy;
+      vec4 b=textureLod(beast,q/u[1].xy,0.);
+      float dark=textureLod(beast,(q+vec2(.25,.33)*u[0].z)/u[1].xy,4.6).a;
+
+      float grain=.96+.04*sin(g.x*5.1+1.3*sin(g.y*2.3))*sin(g.y*6.7+1.7*sin(g.x*1.9));
+      // The sun is not a point, so the net is a little soft.
+      vec2 k=kept(g),t=vec2(1.3)/vec2(textureSize(light,0));
+      float net=.2*textureLod(light,k,0.).x;
+      for(int i=0;i<4;i++){float a=float(i)*1.5708+.4;vec2 c=vec2(cos(a),sin(a))*t;net+=.13*textureLod(light,k+c,0.).x+.07*textureLod(light,k+c.yx*2.1,0.).x;}
+      // Water in the air throws a shadow with a bright spot in it, as a lens does.
+      vec2 low=(g-(u[2].xy-SUN.xy/SUN.z*(u[2].z+deep(g)*.7)))/(u[2].w+.001);
+      float ball=dot(low,low),held=step(.01,u[2].w);
+      float lit=.34+.74*net*(1.-.62*dark)*(1.-held*.42*exp(-ball*.7))+held*.9*exp(-ball*9.);
+      vec3 sand=vec3(.98,.93,.86)*grain*lit;
+      float path=way+deep(g)*.6;
+      vec3 left=exp(-path*vec3(.44,.125,.165)),glow=vec3(0.,.335,.37);
+      vec3 body=sand*left+glow*(1.-exp(-.30*path));
+      float net2=textureLod(light,kept(at),2.).x;
+      body=body*(1.-b.a)+back(b.rgb/max(b.a,.001))*b.a*vec3(.95,1.,1.)*(.86+.16*min(net2,2.5));
+      mirror*=1.-.72*b.a;
+      vec3 seen=body*(1.-mirror)+sky(vec3(up.xy,abs(up.z)))*mirror;
+      o=vec4(shade(mix(seen,vec3(.955,.985,.972),(1.-exp(-far*far/441.))*(1.-.93*b.a))),1.);
+    }""" }
+
+// ---- the squid. Its places are quarters of a unit of the picture, which is 3200 wide.
+
+const PLACE: str = """
+    layout(location=0) in vec4 a;
+    vec2 place(vec2 p){
+      vec2 v=vec2(p.x-1600.,1000.-p.y)/1000.;
+      return (v*u[0].z+u[0].xy)/u[1].xy*2.-1.;
+    }
+
+    """
+
+pub fn skin_corner() !alloc -> str { HEAD + PLACE + """
+    out vec2 v;
+    void main(){
+      v=vec2(a.z/16384.,a.w/16.);
+      gl_Position=vec4(place(a.xy/4.),0.,1.);
+    }""" }
+
+/// White skin with a fine line around it, rounded by a little shade.
+pub fn skin_point() !alloc -> str { HEAD + """
+    in vec2 v;
+    out vec4 o;
+    void main(){
+      float in_=(1.-abs(v.x))*v.y,one=1000./u[0].z;
+      float cover=clamp(in_/one+.5,0.,1.);
+      vec3 c=mix(vec3(.624,.690,.722),vec3(.965,.973,.965)-vec3(.13,.10,.07)*v.x*v.x*v.x*v.x,smoothstep(2.2,2.2+1.5*one,in_));
+      o=vec4(c*cover,cover);
+    }""" }
+
+pub fn dot_corner() !alloc -> str { HEAD + PLACE + """
+    flat out vec2 v;
+    void main(){
+      float r=a.z/32.*u[0].z/1000.;
+      v=vec2(r+.7,a.w);
+      gl_PointSize=2.*r+1.4;
+      gl_Position=vec4(place(a.xy/4.),0.,1.);
+    }""" }
+
+pub fn dot_point() !alloc -> str { HEAD + """
+    flat in vec2 v;
+    out vec4 o;
+    void main(){
+      float d=length(gl_PointCoord*2.-1.)*v.x,cover=clamp(v.x-.2-d,0.,1.);
+      vec3 c=v.y<.5?vec3(.765,.090,.310):v.y<1.5?vec3(.918,.639,.110):v.y<2.5?vec3(.141,.071,.227):v.y<3.5?vec3(.969,.973,.953):v.y<4.5?vec3(.122,.647,.604):vec3(.150,.050,.290);
+      if(v.y>4.5){float e=max(0.,1.-d*d/(v.x*v.x));cover=.78*smoothstep(0.,.75,e);}
+      o=vec4(c*cover,cover);
+    }""" }
+
+// ---- water in the air. Each glob is drawn as a ball, all of them together are smoothed into one skin.
+
+pub fn glob_corner() !alloc -> str { HEAD + """
+    layout(location=0) in vec4 a;
+    out vec4 v;
+    void main(){
+      vec3 p=vec3(a.xy/2000.,a.z/8000.);
+      float r=a.w/20000.;
+      vec2 s=seen_at(p);
+      float size=r*2.24/dot(p-EYE,AHEAD)*u[0].z;
+      v=vec4(p.z,r,0.,0.);
+      gl_PointSize=max(2.*size,1.);
+      gl_Position=vec4((s*u[0].z+u[0].xy)/u[1].xy*2.-1.,0.,1.);
+    }""" }
+
+/// Red is how high its near side is, green that there is something, and what is thick adds up in alpha.
+pub fn glob_point() !alloc -> str { HEAD + """
+    in vec4 v;
+    out vec4 o;
+    void main(){
+      vec2 q=gl_PointCoord*2.-1.;
+      float r=dot(q,q);
+      if(r>1.)discard;
+      float out_=sqrt(1.-r);
+      o=vec4(max(v.x+v.y*(out_*.717356-q.y*.696707),.001),1.,0.,out_*v.y*2.);
+    }""" }
+
+pub fn blur_point() !alloc -> str { HEAD + """
+    uniform sampler2D from;
+    out vec4 o;
+    void main(){
+      ivec2 at=ivec2(gl_FragCoord.xy),step_=ivec2(u[1].zw),top=ivec2(u[1].xy)-1;
+      vec4 c=texelFetch(from,at,0);
+      float all=0.,near=0.,high=0.,there=0.,thick=0.,wide=u[3].y;
+      // Where there is much of it, it is one body. A drop alone keeps its shape.
+      float body=smoothstep(.06,.50,c.a),far_=wide*mix(1.2,5.,body);
+      int n=int(min(ceil(max(far_,wide)*2.2),24.));
+      for(int i=-n;i<=n;i++){
+        vec4 t=texelFetch(from,clamp(at+step_*i,ivec2(0),top),0);
+        float w=exp(-float(i*i)/(2.*wide*wide)),far=t.r+t.b-c.r-c.b;
+        all+=w;there+=w*t.g;thick+=w*t.a;
+        w=exp(-float(i*i)/(2.*far_*far_));
+        w*=t.g*(c.g>.01?exp(-far*far*mix(90.,9.,body)):1.);
+        near+=w;high+=w*(t.r+t.b);
+      }
+      // Half floats are too coarse for the slopes, so what they leave out goes along in blue.
+      float z=near>0.?high/near:0.,most=unpackHalf2x16(packHalf2x16(vec2(z,0.))).x;
+      o=vec4(most,there/all,z-most,thick/all);
+    }""" }
+
+pub fn last_point() !alloc -> str { HEAD + """
+    uniform sampler2D globs,scene;
+    out vec4 o;
+    vec3 where(vec2 at,float z){
+      vec3 d=ray((at-u[0].xy)/u[0].z);
+      return EYE+d*(EYE.z-z)/-d.z;
+    }
+    float high(vec2 at,float z){vec4 t=textureLod(globs,at/u[1].xy,0.);return t.g>.12?t.r+t.b:z;}
+    void main(){
+      vec2 at=gl_FragCoord.xy,uv=at/u[1].xy;
+      vec3 behind=textureLod(scene,uv,0.).rgb;
+      vec4 g=textureLod(globs,uv,0.);
+      float a=smoothstep(.20,.42,g.g);
+      if(a<=0.){o=vec4(behind,1.);return;}
+      float e=2.+2.*smoothstep(.10,.45,g.a);
+      float z=g.r+g.b;
+      vec3 px=where(at+vec2(e,0.),high(at+vec2(e,0.),z))-where(at-vec2(e,0.),high(at-vec2(e,0.),z));
+      vec3 py=where(at+vec2(0.,e),high(at+vec2(0.,e),z))-where(at-vec2(0.,e),high(at-vec2(0.,e),z));
+      vec3 d=ray((at-u[0].xy)/u[0].z),n=normalize(cross(px,py));
+      float c=clamp(-dot(d,n),.03,1.);
+      // At its edge a drop turns away from us.
+      float edge=1.-smoothstep(.20,.75,g.g);
+      c=mix(c,.3,edge*.5);
+      vec3 up=d+n*2.*c;
+      float mirror=.05+.95*pow(1.-c,3.4);
+      float thick=min(g.a,.8);
+      vec2 bend=vec2(n.x,dot(n,UP))*(.05+.13*thick)*u[0].z;
+      vec3 through=back(textureLod(scene,clamp((at-bend)/u[1].xy,.002,.998),0.).rgb);
+      vec2 side=SUN.xy;
+      float turn=-dot(n.xy,side);
+      through*=exp(-thick*vec3(1.5,.32,.30));
+      through=through*mix(1.,.62,smoothstep(.0,.55,-turn))+vec3(.20,.34,.32)*smoothstep(.0,.55,turn)*min(1.,thick*9.);
+      vec3 seen=through*(1.-mirror)+sky(vec3(up.xy,abs(up.z)))*mirror;
+      vec3 half_=normalize(SUN-d);
+      seen+=vec3(1.,.98,.92)*2.4*pow(max(dot(n,half_),0.),180.);
+      o=vec4(mix(behind,shade(seen),a),1.);
+    }""" }

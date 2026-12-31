@@ -1,0 +1,285 @@
+//! The squid when it is free. It drifts at home, comes to look at the pointer with its arms ahead, and shoots away in a cloud of ink when it
+//! is touched. Lengths are those of `squid.sq`: 1 is its mantle.
+import "std/math"
+import "./picture"
+import "./space"
+import "./squid"
+
+const HOME: space.V = space.V { x: 2.0, y: 0.72 }
+const ANGLE: f64 = 2.4
+pub const TICK: f64 = 0.016666666666666666
+/// How long it is gone.
+const GONE: f64 = 2.4
+const PUFFS = 936
+
+struct Puff { at: space.V, push: space.V, drift: space.V, born: f64, size: f64, last: f64 }
+
+/// A part of the body with its cells, so that these are laid out only once.
+struct Piece { part: picture.Part, cells: Vec(picture.Cell) }
+
+pub struct Beast {
+    s: squid.Squid, spin: f64 = 0.0, look: space.V = space.V { x: 0.0, y: 0.0 }
+    /// Seconds since it took fright, or less than nothing.
+    fled: f64 = -1.0
+    /// How much it cares for the pointer, from 0 to 1.
+    keen: f64 = 0.0
+    puffs: Vec(Puff) = [], pieces: Vec(Piece) = []
+}
+
+pub fn new() !alloc -> Beast {
+    let b = Beast { s: squid.born(squid.Water { home: HOME, angle: ANGLE }) }
+    for _ in 0..240 { b.step(HOME, false) }
+    let parts: Vec(picture.Part) = [.mantle, .head, .fin(-1.0), .fin(1.0)]
+    for arm in 0..squid.ARMS { parts.push(.arm(arm)) }
+    b.pieces = parts.map(|p| Piece { part: p, cells: picture.skin(p) })
+    b
+}
+
+/// The pointer has come down here. Whoever touches the squid does not see it for a while.
+pub fn Beast.touch(mut self: Beast, at: space.V) !alloc {
+    let b = self.s.frame()
+    let near = min(at.minus(self.s.at).length(), at.minus(self.s.at.plus(b.along.times(0.7))).length())
+    if near < 0.62 && self.fled < 0.0 {
+        self.fled = 0.0
+        let from = self.s.at
+        for i in 0..PUFFS {
+            let group = i / 26
+            let born = 0.02 + 0.3 * group.to_f64() / 36.0
+            let a = space.scatter(i) * math.TAU
+            let far = space.scatter(i + 5000)
+            let side = space.V { x: a.cos(), y: a.sin() }
+            self.puffs.push(Puff {
+                at: from.plus(b.along.times(0.5 - 1.1 * born)).plus(side.times(0.09 * far.sqrt()))
+                push: b.along.times(0.25 + 1.5 * space.scatter(i + 9000)).plus(side.times(0.75 * far)), drift: side.times(0.03 + 0.07 * far)
+                born: -born, size: space.mix(0.013, 0.034, space.scatter(group + 77)), last: 4.0 + 2.2 * space.scatter(group)
+            })
+        }
+    }
+}
+
+/// A sixtieth of a second. `hand` is where the pointer is, if it is there.
+pub fn Beast.step(mut self: Beast, hand: space.V, there: bool) !alloc {
+    let dt = TICK
+    let s = self.s
+    s.time += dt
+    let t = s.time
+    let b = s.frame()
+    if self.fled >= 0.0 && self.fled < GONE {
+        self.fled += dt
+        if self.fled < 0.17 {
+            // It draws breath and pushes.
+            s.squeeze = space.smooth(0.0, 0.12, self.fled)
+            s.speed = s.speed.plus(b.along.times(-38.0 * dt))
+        } else {
+            s.squeeze *= (-1.3 * dt).exp()
+            s.speed = s.speed.times((-0.9 * dt).exp())
+            s.angle += 0.22 * dt
+        }
+        s.fright = space.smooth(0.0, 0.1, self.fled)
+        if self.fled >= GONE {
+            // It comes back from below, tail first.
+            let along = space.V { x: ANGLE.cos(), y: ANGLE.sin() }
+            s = squid.born(squid.Water { home: HOME.plus(along.times(2.3)).plus(space.V { x: 0.35, y: 0.0 }), angle: ANGLE + 0.2 })
+            s.time = t
+            s.fright = 1.0
+            s.speed = along.times(-1.4)
+            self.spin = 0.0
+            self.keen = 0.0
+        }
+    } else {
+        if self.fled >= GONE {
+            self.fled += dt
+            if self.fled > GONE + 1.6 { self.fled = -1.0 }
+        }
+        self.keen = space.clamp(self.keen + (if there && self.fled < 0.0 { 1.1 } else { -0.5 }) * dt, 0.0, 1.0)
+        let wave = |n: f64, later: f64| (t / squid.LOOP * math.TAU * n - later).sin()
+        let rest = HOME.plus(space.V { x: 0.035 * wave(1.0, 0.0), y: 0.04 * wave(1.0, 1.1) + 0.012 * wave(2.0, 0.4) })
+        let to = hand.minus(s.at)
+        let far = to.length()
+        // It keeps the pointer at the length of its arms.
+        let goal = rest.toward(hand.minus(to.times(0.98 / (far + 0.001))), self.keen * space.smooth(0.0, 0.25, far))
+        // Not over the text, and not out of the picture.
+        goal = space.V { x: space.clamp(goal.x, 1.6, 2.5), y: space.clamp(goal.y, 0.35, 1.35) }
+        let pull = goal.minus(s.at).times(2.6).minus(s.speed.times(2.1))
+        let strong = pull.length()
+        s.speed = s.speed.plus(pull.times(dt * min(1.0, 2.6 / (strong + 0.001))))
+        let wanted = space.mix(0.0, space.wrap(to.y.atan2(to.x) - ANGLE), self.keen * space.smooth(0.12, 0.45, far)) + ANGLE + 0.05 * wave(1.0, 0.5)
+        self.spin += (space.clamp(space.wrap(wanted - s.angle) * 5.0, -3.4, 3.4) - self.spin * 2.9) * dt
+        s.angle += self.spin * dt
+        // Its back stays above: when it has turned over on the screen, it rolls.
+        let roll = if s.angle.cos() > 0.12 { math.PI - 0.9 } else if s.angle.cos() < -0.12 { 0.9 } else { s.roll }
+        s.roll += (roll - s.roll) * min(1.0, dt * 2.6)
+        // To swim it takes breaths of water.
+        let effort = space.smooth(0.15, 1.1, s.speed.length())
+        s.squeeze = 0.42 * effort * space.smooth(0.1, 0.95, (t * 7.0).sin())
+        s.fright = max(0.0, s.fright - 0.8 * dt)
+    }
+    s.at = s.at.plus(s.speed.times(dt))
+    squid.swing(mut s, dt)
+    self.s = s
+    let look = hand.minus(picture.eye_place(s))
+    let gaze = if there { look.unit().times(0.019 * space.smooth(0.0, 0.4, look.length())) } else { space.V { x: -0.006, y: 0.004 } }
+    self.look = self.look.toward(gaze, min(1.0, dt * 9.0))
+}
+
+/// The ink drifts, and gives way to a hand that moves through it.
+pub fn Beast.drift(mut self: Beast, hand: space.V, moved: space.V) !alloc {
+    if self.puffs.is_empty() { return }
+    let kept: Vec(Puff) = []
+    for p in self.puffs {
+        let q = p
+        q.born += TICK
+        if q.born > q.last + 0.6 { continue }
+        if q.born > 0.0 {
+            let d = q.at.minus(hand)
+            let near = (-d.dot(d) * 14.0).exp()
+            q.push = q.push.times(1.0 - 2.4 * TICK).plus(moved.times(near * 0.34)).plus(space.V { x: -d.y, y: d.x }.times(near * moved.length() * 1.4))
+            q.at = q.at.plus(q.push.plus(picture.current(q.at, q.born).times(0.055)).plus(q.drift).times(TICK))
+        }
+        kept.push(q)
+    }
+    self.puffs = kept
+}
+
+/// What the graphics card gets: corners of strips, dots, and in which order to draw them.
+pub struct Sheet { strips: Vec(i64) = [], dots: Vec(i64) = [], order: Vec(i64) = [] }
+
+const UNIT: f64 = 1200.0
+
+fn whole(x: f64) -> i64 { space.clamp(x.round(), -32767.0, 32767.0).to_i64() }
+
+/// A corner: where it is (four steps for each unit of the picture), how far across the strip from -1 to 1, and how wide that is.
+fn Sheet.corner(mut self: Sheet, p: space.V, across: f64, wide: f64) !alloc {
+    self.strips.extend([whole(p.x * UNIT * 4.0), whole(p.y * UNIT * 4.0), whole(across * 16384.0), whole(wide * UNIT * 16.0)])
+}
+
+fn Sheet.dot(mut self: Sheet, p: space.V, r: f64, colour: i64) !alloc {
+    self.dots.extend([whole(p.x * UNIT * 4.0), whole(p.y * UNIT * 4.0), whole(r * UNIT * 32.0), colour])
+}
+
+/// Draws the last strip, and then the last dots.
+fn Sheet.close(mut self: Sheet, strips: i64, dots: i64) !alloc {
+    if self.strips.len() / 4 > strips { self.order.extend([0, strips, self.strips.len() / 4 - strips]) }
+    if self.dots.len() / 4 > dots { self.order.extend([1, dots, self.dots.len() / 4 - dots]) }
+}
+
+fn Beast.part(self: Beast, b: squid.Frame, piece: Piece, mut sheet: Sheet) !alloc {
+    let s = self.s
+    let strips = sheet.strips.len() / 4
+    let dots = sheet.dots.len() / 4
+    let tip = s.at.minus(b.along.times(0.5))
+    match piece.part {
+        .mantle | .head => {
+            let breath = 1.0 + 0.03 * (s.time / squid.LOOP * math.TAU * 3.0).sin() - 0.3 * s.squeeze
+            let left = space.V { x: b.along.x, y: b.along.y }.unit().left()
+            let mantle = piece.part == .mantle
+            // The mantle is open in front, and from here that is a hollow line.
+            let last = if mantle { 0.9 } else { 1.0 }
+            for i in 0..33 {
+                let u = i.to_f64() / 32.0 * last
+                let r = 0.006 + if mantle { squid.girth(u) * space.mix(1.0, breath, space.smooth(0.0, 0.6, u)) } else { squid.head(u) }
+                let at = tip.plus(b.along.times(if mantle { u } else { 0.93 + 0.3 * u }))
+                sheet.corner(at.plus(left.times(r)), 1.0, r)
+                sheet.corner(at.minus(left.times(r)), -1.0, r)
+            }
+            if mantle {
+                sheet.close(strips, dots)
+                strips = sheet.strips.len() / 4
+                let near = b.side.times(b.side.z).plus(b.up.times(b.up.z)).unit()
+                let from = squid.girth(0.9) * space.mix(1.0, breath, 1.0) + 0.006
+                let to = squid.girth(1.0) * breath + 0.006
+                for i in 0..17 {
+                    let w = 1.0 - i.to_f64() / 8.0
+                    let arch = near.times(to * max(0.0, 1.0 - w * w).sqrt())
+                    sheet.corner(tip.plus(b.along.times(0.9)).plus(left.times(from * w)), w, from)
+                    sheet.corner(tip.plus(b.along).plus(left.times(to * w)).plus(space.V { x: arch.x, y: arch.y }), w, to)
+                }
+            }
+        }
+        .fin(side) => for i in 0..25 {
+            let u = i.to_f64() / 24.0
+            // Both ends of a fin run out into the mantle.
+            let open = 1.0 - (2.0 * u - 1.0).abs().pow(7.0)
+            let edge = picture.fin_at(s, b, side, u, 0.03 + open)
+            let root = picture.fin_at(s, b, side, u, 0.03)
+            let wide = edge.minus(root).length()
+            sheet.corner(edge, 1.0, wide)
+            sheet.corner(root, 0.0, wide)
+        }
+        .arm(arm) => for i in 0..29 {
+            let u = i.to_f64() / 28.0
+            let ahead = picture.joint(s, arm, min(u + 0.04, 1.0)).minus(picture.joint(s, arm, max(u - 0.04, 0.0)))
+            let left = space.V { x: ahead.x, y: ahead.y }.unit().left()
+            let r = squid.thickness(arm, u) + 0.004
+            let at = picture.joint(s, arm, u)
+            sheet.corner(at.plus(left.times(r)), 1.0, r)
+            sheet.corner(at.minus(left.times(r)), -1.0, r)
+        }
+    }
+    for c in piece.cells {
+        let d = picture.place(s, b, piece.part, c, picture.GAP)
+        let colour = match c.colour { .red => 0, .yellow => 1, .plum => 2 }
+        sheet.dot(d.at, d.r, colour)
+    }
+    sheet.close(strips, dots)
+}
+
+pub fn Beast.draw(self: Beast) !alloc -> Sheet {
+    let sheet = Sheet {}
+    let s = self.s
+    let b = s.frame()
+    if self.fled < 0.0 || self.fled < 1.4 || self.fled >= GONE {
+        let behind: Vec(i64) = []
+        let front: Vec(i64) = []
+        for arm in 0..squid.ARMS {
+            let root = s.joints[arm * squid.JOINTS + 2].minus(s.at)
+            if root.minus(b.along.times(root.dot(b.along))).z < 0.0 { behind.push(arm) } else { front.push(arm) }
+        }
+        let far = if b.side.z > 0.0 { 2 } else { 3 }
+        let order = [far]
+        for arm in behind { order.push(4 + arm) }
+        order.extend([1, 0, 5 - far])
+        for arm in front { order.push(4 + arm) }
+        for i in order {
+            self.part(b, self.pieces[i], mut sheet)
+            if i == 1 {
+                let dots = sheet.dots.len() / 4
+                let at = picture.eye_place(s)
+                let glint = at.plus(space.V { x: -0.012, y: -0.014 }).plus(self.look)
+                sheet.dot(at, 79.0 / UNIT, 2)
+                sheet.dot(at, 68.5 / UNIT, 3)
+                sheet.dot(at, 60.0 / UNIT, 4)
+                sheet.dot(at.plus(self.look), 39.5 / UNIT, 2)
+                sheet.dot(glint, 11.0 / UNIT, 3)
+                sheet.close(sheet.strips.len() / 4, dots)
+            }
+        }
+    }
+    let dots = sheet.dots.len() / 4
+    for p in self.puffs {
+        if p.born <= 0.0 { continue }
+        // Over the text it is thin.
+        let size = p.size * (0.2 + 0.8 * space.smooth(0.95, 1.6, p.at.x)) * space.smooth(0.0, 0.25, p.born) * (1.0 - space.smooth(p.last * 0.35, p.last, p.born))
+        if size > 0.0004 { sheet.dot(p.at, size * 1.25, 5) }
+    }
+    sheet.close(sheet.strips.len() / 4, dots)
+    sheet
+}
+
+test "it comes to the pointer, flees from a touch, and returns" {
+    let b = new()
+    let hand = space.V { x: 1.0, y: 1.1 }
+    let before = hand.minus(b.s.at).length()
+    for _ in 0..240 { b.step(hand, true) }
+    let near = hand.minus(b.s.at).length()
+    assert(near < before && near > 0.6)
+    b.touch(b.s.at)
+    assert_eq(b.puffs.len(), PUFFS)
+    for _ in 0..60 { b.step(hand, true) }
+    assert(hand.minus(b.s.at).length() > 2.0)
+    for _ in 0..600 { b.step(hand, false) }
+    assert(b.s.at.minus(HOME).length() < 0.3)
+    for _ in 0..900 { b.drift(hand, space.V { x: 0.0, y: 0.0 }) }
+    assert(b.puffs.is_empty())
+    assert(b.draw().order.len() > 60)
+}

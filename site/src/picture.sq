@@ -5,17 +5,19 @@ import "./space"
 import "./squid"
 
 /// One cell of the skin: where it is on its part of the body, and what it is like.
-struct Cell { u: f64, round: f64, own: f64, colour: squid.Colour, group: i64 }
+pub struct Cell { u: f64, round: f64, own: f64, colour: squid.Colour, group: i64 }
 
-enum Part { mantle, head, fin(f64), arm(i64) }
+pub enum Part { mantle, head, fin(f64), arm(i64) }
 
 struct Spot { x: i64, y: i64, r: f64 }
+/// The same in lengths of the mantle, not yet rounded for a path.
+pub struct Dot { at: space.V, r: f64 }
 
 const GOLDEN: f64 = 2.399963229728653
 
 /// `n` cells over a part, evenly: each one is a golden angle further round than the last. `width` tells how wide the
 /// part is along its length.
-fn lay(n: i64, seed: i64, along: i64, across: i64, width: fn(f64) -> f64) !alloc -> Vec(Cell) {
+pub fn lay(n: i64, seed: i64, along: i64, across: i64, width: fn(f64) -> f64) !alloc -> Vec(Cell) {
     let total = 0.0
     for i in 0..400 { total += width((i.to_f64() + 0.5) / 400.0) }
     let cells: Vec(Cell) = []
@@ -47,7 +49,7 @@ fn band(x: f64, n: i64) -> i64 { space.clamp((x * n.to_f64()).floor(), 0.0, (n -
 const LIGHT: space.V = space.V { x: -0.42, y: -0.78, z: 0.46 }
 
 /// Where a cell is on the screen, and how wide it is open, in lengths of the mantle.
-fn place(s: squid.Squid, b: squid.Frame, part: Part, c: Cell, gap: f64) -> Spot {
+pub fn place(s: squid.Squid, b: squid.Frame, part: Part, c: Cell, gap: f64) -> Dot {
     let tip = s.at.minus(b.along.times(0.5))
     let breath = 1.0 + 0.03 * (s.time / squid.LOOP * math.TAU * 3.0).sin() - 0.3 * s.squeeze
     let at = tip
@@ -68,7 +70,7 @@ fn place(s: squid.Squid, b: squid.Frame, part: Part, c: Cell, gap: f64) -> Spot 
                 at = tip.plus(b.along.times(c.u)).plus(ring.times(r * space.mix(1.0, breath, space.smooth(0.0, 0.6, c.u))))
             } else {
                 normal = ring
-                at = tip.plus(b.along.times(0.96 + 0.27 * c.u)).plus(ring.times(squid.head(c.u)))
+                at = tip.plus(b.along.times(0.945 + 0.285 * c.u)).plus(ring.times(squid.head(c.u)))
                 along = 1.0 + 0.27 * c.u
             }
         }
@@ -94,7 +96,7 @@ fn place(s: squid.Squid, b: squid.Frame, part: Part, c: Cell, gap: f64) -> Spot 
     let open = squid.shown(s, along, back, c.own)
     let most = match c.colour { .red => 0.62, .yellow => 0.5, .plum => 0.68 }
     let r = 0.12 + most * space.clamp(open * (0.55 + 0.85 * dark) + 0.75 * dark * dark, 0.0, 1.0)
-    Spot { x: units(at.x), y: units(at.y), r: gap * r * (0.55 + 0.45 * space.clamp(normal.z, 0.0, 1.0)) }
+    Dot { at: at, r: gap * r * (0.55 + 0.45 * space.clamp(normal.z, 0.0, 1.0)) }
 }
 
 /// Numbers in the paths are half pixels of a picture where the mantle is 600 long.
@@ -103,7 +105,7 @@ fn units(x: f64) -> i64 { (x * SCALE * 2.0).round().to_i64() }
 
 fn fin_wave(s: squid.Squid, u: f64) -> f64 { (u * 6.5 - s.time / squid.LOOP * math.TAU * 4.0).sin() * (1.0 - s.squeeze) }
 
-fn fin_at(s: squid.Squid, b: squid.Frame, side: f64, u: f64, far: f64) -> space.V {
+pub fn fin_at(s: squid.Squid, b: squid.Frame, side: f64, u: f64, far: f64) -> space.V {
     let x = 0.04 + 0.56 * u
     let wide = squid.girth(x) * 0.8 + squid.fin(u) * (1.0 - 0.5 * s.squeeze) * far
     s.at.minus(b.along.times(0.5 - x + 0.05 * far))
@@ -111,7 +113,7 @@ fn fin_at(s: squid.Squid, b: squid.Frame, side: f64, u: f64, far: f64) -> space.
         .plus(b.up.times(squid.girth(x) * 0.42 + 0.075 * far * far * fin_wave(s, u) + 0.06 * s.squeeze * far))
 }
 
-fn joint(s: squid.Squid, arm: i64, v: f64) -> space.V {
+pub fn joint(s: squid.Squid, arm: i64, v: f64) -> space.V {
     let f = v * (squid.JOINTS - 1).to_f64()
     let j = min(f.to_i64(), squid.JOINTS - 2)
     s.joints[arm * squid.JOINTS + j].toward(s.joints[arm * squid.JOINTS + j + 1], f - j.to_f64())
@@ -152,7 +154,10 @@ fn tracks(moments: Vec(squid.Squid), part: Part, cells: Vec(Cell), gap: f64) !al
         let track = Track { class: match list[0].colour { .red => "r", .yellow => "y", .plum => "p" }, stiff }
         for s in moments {
             let b = s.frame()
-            let spots = list.map(|c| place(s, b, part, c, gap))
+            let spots = list.map(|c| {
+                let d = place(s, b, part, c, gap)
+                Spot { x: units(d.at.x), y: units(d.at.y), r: d.r }
+            })
             if !stiff || track.shapes.is_empty() { track.shapes.push(dots(spots)) }
             track.widths.push(spots.fold(0.0, |sum, x| sum + x.r) / spots.len().to_f64())
         }
@@ -211,6 +216,19 @@ fn outline(s: squid.Squid, part: Part) !alloc -> str {
     curve(one)
 }
 
+/// How far apart the cells are.
+pub const GAP: f64 = 0.0132
+
+/// The cells of a part.
+pub fn skin(part: Part) !alloc -> Vec(Cell) {
+    match part {
+        .mantle => lay(2900, 1, 9, 9, squid.girth)
+        .head => lay(560, 2, 3, 7, squid.head)
+        .fin(side) => lay(520, if side > 0.0 { 3 } else { 4 }, 4, 2, squid.fin)
+        .arm(arm) => lay(if arm < 8 { 190 } else { 210 }, 10 + arm, 4, 1, |v| squid.thickness(arm, v) + 0.004)
+    }
+}
+
 /// Everything that is drawn, from back to front.
 pub fn parts(moments: Vec(squid.Squid)) !alloc -> Vec(Track) {
     let first = moments[0]
@@ -229,19 +247,13 @@ pub fn parts(moments: Vec(squid.Squid)) !alloc -> Vec(Track) {
     for part in order {
         let stiff = part == .mantle || part == .head
         out.push(Track { class: "s", shapes: (if stiff { [first] } else { moments }).map(|s| outline(s, part)), stiff })
-        let cells = match part {
-            .mantle => lay(2900, 1, 9, 9, squid.girth)
-            .head => lay(560, 2, 3, 7, squid.head)
-            .fin(side) => lay(520, if side > 0.0 { 3 } else { 4 }, 4, 2, squid.fin)
-            .arm(arm) => lay(if arm < 8 { 190 } else { 210 }, 10 + arm, 4, 1, |v| squid.thickness(arm, v) + 0.004)
-        }
-        out.extend(tracks(moments, part, cells, 0.0132))
+        out.extend(tracks(moments, part, skin(part), GAP))
         if part == .head { out.extend(eye(first)) }
     }
     out
 }
 
-fn eye_place(s: squid.Squid) -> space.V {
+pub fn eye_place(s: squid.Squid) -> space.V {
     let b = s.frame()
     let side = if b.side.z > 0.0 { 1.0 } else { -1.0 }
     s.at.plus(b.along.times(0.575)).plus(b.side.times(side * 0.93).plus(b.up.times(0.36)).unit().times(0.1))
@@ -259,7 +271,7 @@ fn eye(s: squid.Squid) !alloc -> Vec(Track) {
 }
 
 /// Eddies: water that neither gathers nor thins out anywhere.
-fn current(p: space.V, t: f64) -> space.V {
+pub fn current(p: space.V, t: f64) -> space.V {
     let a = p.x * 5.0 + p.y * 3.0 + t * 0.6
     let b = p.x * 4.0 - p.y * 7.0 - t * 0.4
     let c = p.x * 13.0 + p.y * 9.0
