@@ -104,6 +104,34 @@ handler; `squidc debug self`; on Alpine, with the settings from `editors/README.
 Found on the way by running it elsewhere: on Intel with glibc the value of a `Mutex` was read 8 bytes too far (by way of C only); and under emulation, so
 slowly that it showed, ^C right before `squidc` began to wait was not noticed until the next key.
 
+On a machine with much to do: a thread told of its stop before it counted as held, and a value then came by its fields and not by its own `show`
+(`editor_at_once`, which failed every time before the repair).
+
+With nothing but the installer (`tools/install.sh`, in bare containers with musl and with glibc, no `cc`, `gcc` or `clang` in them): all of
+`tests/debug.py`. `squidc` alone, without the LLVM that the installer fetches and without `cc`, cannot debug, as it cannot `run` either: the runner has to
+be built once.
+
+## Numbers
+
+On an M-series Mac with other work going on (load 8 to 14), the best of five, two rounds. "Ours" is our own machine code, "C" is by way of C with `-O1`.
+
+| | `run`, ours | `debug`, ours | | `run`, C | `debug`, C | |
+|---|---|---|---|---|---|---|
+| calls (`fib(36)`) | 0.061 s | 0.174 s | 2.8 times | 0.036 s | 0.159 s | 4.5 times |
+| loops (a sieve) | 0.078 s | 0.170 s | 2.2 times | 0.073 s | 0.144 s | 2.0 times |
+| words (text, lists, a map) | 0.031 s | 0.034 s | 1.1 times | 0.024 s | 0.027 s | 1.1 times |
+
+The other round, with more load, gave 3.8 and 6.1 times for the calls. That is a program that does nothing but call.
+
+Until the prompt is there: one line 0.007 s (C 0.005 s), the compiler itself 0.45 s (C 0.16 s, from the cache). The first time of all, with an empty
+cache: one line 1.2 s (C 0.5 s), the compiler 1.8 s (C 4.1 s); after an installation in a container 1.9 s. `run` has the same first time, but the installer
+has it behind it already. It could do the same for `debug`.
+
+A condition that does not hold costs about 65 µs each time, since `squidc` answers it: 20,000 times 1.3 s. In a hot loop that is slow.
+
+Without the debugger: programs are what they were. `squidc` itself retires 0.2 to 1.9 % more instructions than before (C of the compiler +0.6 %, C of `site`
++1.6 %, `run` of one line +1.5 %, `help` +1.9 %). In time that is below what I can tell from noise.
+
 ## What it does not do
 
 - Change a value, call a function, watch a value, stop in a test (`squidc test`), attach to a program that runs, WebAssembly.

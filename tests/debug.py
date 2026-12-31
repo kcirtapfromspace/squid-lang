@@ -767,7 +767,7 @@ def untouched(tmp, way):
     text = c.read_text()
     text = text[text.index("\n// types\n"):]
     assert not re.search(r"sqx?_debug|SqFrame|\bfv\[", text)
-    seen = subprocess.run(["cc", "-E", "-P", str(c)], capture_output=True, text=True, check=True).stdout
+    seen = subprocess.run([os.environ.get("SQUID_CC", "cc"), "-E", "-P", str(c)], capture_output=True, text=True, check=True).stdout
     assert "sq_debug_trap" not in seen and "sqx_debug" not in seen
 
 
