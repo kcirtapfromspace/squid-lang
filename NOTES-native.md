@@ -1,85 +1,167 @@
-# Apple arm64 development backend
+# Native development backends
 
-Run `python3 tests/native_arm64.py` from this worktree. It uses the sibling
-`self/zig-out/bin/squidc-self` and puts compiler cache and fixtures in
-`.cache/native`. The compiler builds a Squid program that constructs IR by
-hand. Only the runner executes the resulting images. There is no C fallback
-for the functions under test.
+Run `python3 tests/native_machine.py` from the repository root. On a Mac,
+add `--roundtrip` to disassemble and reassemble the entire x86-64 fixture
+corpus with Xcode's llvm-objdump and cc. The old native_arm64.py entry
+point runs the shared suite. The compiler here was
+the one built beside this worktree.
+Without that sibling worktree the script uses SQUIDC_SELF or
+`self/zig-out/bin/squidc-self` in the checkout. Outputs live in `.cache/native`.
 
-## Contract for the lowering
+## What ran
 
-- `native_arm64.emit(m)` needs `!alloc`. Pass its successful result to
-  `native_blob.write(b)` for a `Vec(u8)`. Compile `compiler/lib/runtime/runner.c`
-  with `cc -O1 -fno-omit-frame-pointer` and pass the image path first, followed
-  by the program arguments. The image path becomes argv[0].
-- Blob has no page size, architecture, signature for main or permission data.
-  SQARM001 uses 16,384-byte section alignment and little-endian 64-bit fields.
-  Code, constants and data lengths, import, fix and name counts, then init
-  and main offsets follow the magic. Sections travel without page padding.
-  Imports are length-prefixed strings. Fixes use -1 for image-relative.
-  Names contain start, end and a length-prefixed string. Offsets include
-  page padding in memory. Use writable data for anything init will write.
-- Both entry indices are required. Supply an empty init when necessary.
-  The runner calls sq_start, init, sq_leaks_from_here, a no-argument main
-  returning i64, then sq_finish with status clamped to 255 for invalid values.
-  A unit return clears x0. Lower Result handling and test dispatch into
-  wrappers. A raw aggregate main cannot be called with this wire format.
-- For Func.result.memory(r) the backend binds r to the incoming x8 pointer
-  and also saves x8 in the frame. Last.give.memory copies from the indicated
-  address into that saved destination. Other result registers in the signature
-  are descriptive. Call results use the actual Take operands.
-- No changes to native_ir.sq. The runner is **development only**. It executes
-  arbitrary trusted local instructions with the runner's permissions. There
-  is no policy, authentication, confinement, or hardened runtime support.
+- **Apple arm64** ran all nine generated images including the intentional
+  trap, plus malformed-image tests. The suite builds the IR in self/tests/arm.sq
+  and runs the bytes with compiler/lib/runtime/runner.c. No C fallback.
+  The plain runner printed 42. The checked list sum returned 42.
+- The C oracle exercised integer operations and comparisons, checked
+  arithmetic at all four widths, conversions, NaNs, indirect calls, all
+  Pass and Take forms, aggregate mutation and mixed register/stack arguments.
+  The suite also checks switch holes and bounds, variable shifts, import
+  addends, spill reuse, 300 integer and 300 floating values across repeated
+  calls, a 70,011-byte copy, a frame over 140 KB, long forward and backward
+  branches, init and a data fix. Mach queries verified RX, R and RW.
+  The trap exited 134 with inner then main. Invalid images returned 126.
+- 72 arm64 and 120 x86-64 assembler comparisons passed. For Intel the
+  reference was `cc -target x86_64-apple-macos -c`. All 897,821 instructions
+  in the nine Intel images also reassembled byte for byte, retaining branch
+  widths. The independent vectors check instruction selection and operands.
+  The round trip checks encodings and instruction boundaries.
+- Both fixture generators ran under squidc-self run --sanitize on arm64.
+  Generated instructions are uninstrumented. Squid fmt --check passed.
+  Normal and test runner objects cross-compiled with -Wall -Wextra -Werror
+  for Intel macOS with Apple cc and Linux x86-64 with Zig cc.
+- **Never run here** — any emitted x86-64 code, either Intel runner,
+  Linux mapping and trace checks, or the Intel C ABI tests. CI still needs
+  to run the shared suite on both hosts. The Linux protection test reads
+  /proc/self/maps. Cross-assembly alone cannot establish ABI correctness.
+  There is no integrated lowering, bootstrap or confinement test here.
 
-## Implementation and limits
+## Apple arm64 measurements
 
-All Inst and Last variants have emission paths. Intervals propagate live-in
-uses through predecessors, including loops. Values spanning calls get
-x19–x28 or d8–d15. Short intervals get x13–x15 or d18–d31. Remaining values
-spill to separate slots. No interval splitting or spill reuse. Every function
-links x29 and x30 and probes the frame in 4096-byte steps. APPLE controls
-small stack arguments and reservation of x18. Linux has not been tested.
+Each row gives the code section alone, the number of loader fixes across
+all sections and median load time in microseconds. A temporary instrumented
+test runner used CLOCK_MONOTONIC over 31 launches per cell, starting just
+before opening the image and ending after mprotect and cache flush. This
+excludes process startup, sq_start, generated code and compilation. The
+calls fixture alternates 15,000 local calls and 15,000 calls to plus_one.
+The far fixture uses the same 265,000 padding instructions in all runs.
 
-Conditional transfers skip a single B instruction. Local branches outside
-the signed 26-bit word range are refused. Addresses and direct calls use
-adjacent relocated literals, avoiding ADR range limits at the cost of code
-size and load-time fixes. Switches use linear comparisons. Cold blocks
-follow the others except that block zero is always first.
+| Image | Stage | Code bytes | Fixes | Load µs |
+|---|---|---:|---:|---:|
+| far | baseline | 5,300,812 | 9 | 558 |
+| far | after call/address changes | 5,300,748 | 3 | 555 |
+| far | final | 5,300,708 | 3 | 660 |
+| calls | baseline | 720,088 | 30,000 | 1,616 |
+| calls | after call/address changes | 360,088 | 1 | 55 |
+| calls | final | 360,080 | 1 | 62 |
 
-Emission refuses missing entries, empty functions, invalid register, slot,
-branch or relocation indices, unsupported checked operations, nonstandard
-alignment (stack up to 16, data up to 16384, powers of two), and out-of-bounds
-data fixes. This assumes typed, well-formed IR. It does not validate all
-sizes, type agreement, argument signatures or definedness. The runner
-checks section and relocation write bounds and rejects unknown imports.
-The table includes core helpers and type descriptors. Optional library
-modules, thread-local sq_site and C macros need separate integration.
-trace.c has no registration hook. A local preprocessor adapter redirects
-the call to sq_frame_name using the spelling of its pc argument. This is
-fragile if that file changes. A real lookup hook would be preferable.
+The far image still has two import cells and one pointer in constant data.
+Its load times varied considerably under concurrent work. There was no
+clear speedup for that image. The call-heavy image eliminated 29,999 fixes.
+The new table consumes eight bytes per import in the constants.
 
-## Measurements and checks on this Mac
+### Checked list sum
 
-- 64 comparisons to the Mach-O text bytes from cc -c. The suite exercises
-  every opcode form in the encoder, not every operand combination.
-- The regular runner printed 42. The C fixture checked all integer Ops and
-  comparisons at signed and unsigned extremes for all four widths, checked
-  overflow and success paths, NaN comparisons, conversions, all Pass and Take
-  forms in both directions, independent aggregate copies, and indirect calls.
-- 300 integer and 300 floating values survived repeated calls in a loop.
-  The 5,300,812-byte code image crossed the padding in both directions,
-  copied 70,011 bytes in a frame over 140 KB, and checked init and data
-  relocation. Mach region queries saw RX, R and RW respectively.
-- The deliberate trap exited 134 with inner then main. Invalid loader inputs
-  returned 126. The Squid fixture generator passed under --sanitize. Generated
-  machine code itself is uninstrumented. Both runner builds passed Clang
-  -Wall -Wextra -Werror. Squid fmt --check passed on the three Squid files.
-- After one warmup, median wall time over 30 Python subprocess launches
-  with stdout discarded was 1.73 ms for the 140-byte print image and 2.27 ms
-  for the large fixture. This includes process start and loading. It excludes
-  compilation, lowering, emission and serialization.
-- No integrated lowering, whole-compiler bootstrap, random differential
-  campaign, confinement, worker or Linux tests in this worktree. The first
-  git add and commit failed creating the worktree index.lock with Operation
-  not permitted. Changes are uncommitted.
+The sum fixture walks three signed words (10, 12, 20). x13 points to the
+next word, x14 holds bytes left and x15 holds the sum. Overflow branches
+to BRK. These are llvm-objdump excerpts from the loop header through the
+back edge, with hexadecimal offsets relative to the code section. The
+whole image including init fell from 212 to 124 code bytes.
+
+Before (28 instructions)
+
+```asm
+50:  mov    x9, #0x0
+54:  str    x9, [sp]
+58:  ldr    x10, [sp]
+5c:  cmp    x14, x10
+60:  cset   x9, gt
+64:  str    x9, [sp, #0x8]
+68:  ldr    x9, [sp, #0x8]
+6c:  cmp    x9, xzr
+70:  b.eq   0x78
+74:  b      0x7c
+78:  b      0xc0
+7c:  ldr    x16, [x13]
+80:  str    x16, [sp, #0x10]
+84:  ldr    x10, [sp, #0x10]
+88:  adds   x11, x15, x10
+8c:  b.vc   0x94
+90:  b      0xd0
+94:  mov    x15, x11
+98:  b      0x9c
+9c:  mov    x9, #0x8
+a0:  str    x9, [sp]
+a4:  ldr    x10, [sp]
+a8:  add    x11, x13, x10
+ac:  mov    x13, x11
+b0:  ldr    x10, [sp]
+b4:  sub    x11, x14, x10
+b8:  mov    x14, x11
+bc:  b      0x50
+```
+
+After (11 instructions)
+
+```asm
+3c:  cmp    x14, #0x0
+40:  b.gt   0x48
+44:  b      0x68
+48:  ldr    x8, [x13]
+4c:  adds   x11, x15, x8
+50:  b.vc   0x58
+54:  b      0x78
+58:  mov    x15, x11
+5c:  add    x13, x13, #0x8
+60:  sub    x14, x14, #0x8
+64:  b      0x3c
+```
+
+## Interfaces and limits
+
+- Use native_arm64.emit(m) with native_blob.write(b), or native_x64.emit(m)
+  with native_blob.write_x64(b). Both require !alloc. native_ir.sq is
+  unchanged. The runner accepts SQARM001 on arm64 and SQX64001 on x86-64.
+  Compile with -O1 -fno-omit-frame-pointer and add -pthread -lm on Linux.
+  Pass the image first. Its path becomes argv[0].
+- Fields are little-endian 64-bit words. Code, constants and data lengths,
+  import, fix and name counts, then init and main offsets follow the magic.
+  Sections travel without padding. In memory each starts at a 16,384-byte
+  boundary relative to the mapping. Import names are length-prefixed.
+  Fixes use -1 for image-relative pointers. Names contain start, end and
+  a length-prefixed string. All offsets include in-memory padding.
+- Supply both entries. The runner calls sq_start, init, sq_leaks_from_here,
+  a no-argument main returning i64, then sq_finish. Invalid status values
+  become 255. Unit returns zero. Lower Result handling, test dispatch and
+  aggregate main into wrappers. Use writable data for init writes.
+- native_regs.sq computes live intervals across the CFG, allocates homes,
+  reuses expired spill slots, lays out frames and builds the blob. It also
+  identifies adjacent single-use comparisons for branches. Both machines
+  rematerialize small block-local literals, fold immediate right operands
+  and use indexed branch tables for six or more cases spanning at most
+  twice their count. Sparse switches use comparisons. No interval splitting.
+- Apple arm64 uses BL for local calls and refuses branches or calls outside
+  the signed 26-bit word range. ADRP uses 4 KiB units. ADD completes local
+  addresses and LDR reads runtime cells before BLR. Direct pointers in
+  initialized data still require their own fixes. x8 carries sret, saved
+  before use. A leaf can then reuse x8. The Apple stack argument rules
+  are selected in native_arm64.sq.
+- System V x86-64 uses rel32 calls, RIP-relative addresses and indirect
+  import calls. Out-of-range displacements are refused. Integer homes use
+  rbx and r12–r15. xmm8–13 hold short intervals and floats across calls
+  spill. Division uses rdx:rax and variable shifts use cl. Large structures
+  are copied to the stack. A two-word pair that cannot fit entirely in
+  registers leaves the remaining register available. Hidden result pointers
+  arrive in rdi and return in rax. Both machines preserve frame chains,
+  align the stack to 16 at calls and probe in 4096-byte steps. No red zone.
+- The runner enables SQ_TRACE_HOOK and installs a signal-safe PC lookup
+  before sq_start. The pointer defaults to NULL. Misses fall through to the
+  platform lookup. Preprocessing trace.c without the define confirmed the
+  hook is absent from ordinary builds.
+- Development only. This executes trusted local code with full permissions.
+  The emitter assumes typed, well-formed IR. It checks indices, alignment,
+  selected ranges and data fix bounds, without validating every size,
+  signature or use before definition. The loader rejects unknown imports
+  and checks section and fix bounds. Optional libraries, thread-local
+  sq_site and C macros still need separate integration.

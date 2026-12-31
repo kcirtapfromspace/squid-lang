@@ -23,6 +23,9 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#ifdef SQ_TRACE_HOOK
+extern const char *(*sq_frame_hook)(uintptr_t);
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

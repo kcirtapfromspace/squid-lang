@@ -1,13 +1,22 @@
+import "std/env"
 import "std/fs"
 import "../src/native_arm64" as arm
 import "../src/native_blob" as blob
 import "../src/native_ir" as ir
+import "../src/native_regs" as layout
+import "../src/native_x64" as intel
 
-fn save(name: str, funcs: Vec(ir.Func), data: Vec(ir.Data), imports: Vec(str)) !io !fs !alloc !panic {
-    let b = arm.emit(ir.Module { funcs, data, imports, init: 0, main: 1 }).unwrap()
+fn x64() !env !alloc -> bool { env.args().contains("x64") }
+
+fn emit(m: ir.Module) !env !alloc -> Result(ir.Blob, ir.Unsupported) {
+    if x64() { intel.emit(m) } else { arm.emit(m) }
+}
+
+fn save(name: str, funcs: Vec(ir.Func), data: Vec(ir.Data), imports: Vec(str)) !env !io !fs !alloc !panic {
+    let b = emit(ir.Module { funcs, data, imports, init: 0, main: 1 }).unwrap()
     if name == "far" { assert(b.code.len() >= 5242880) }
     print("${name} ${b.code.len()} bytes")
-    fs.write(".cache/native/${name}.bin", blob.write(b)).unwrap()
+    fs.write(".cache/native/${name}.bin", if x64() { blob.write_x64(b) } else { blob.write(b) }).unwrap()
 }
 
 fn init() !alloc -> ir.Func {
@@ -23,7 +32,7 @@ fn check(mut xs: Vec(ir.Inst), r: i64, value: u64) !alloc {
     xs.push(.call(.runtime(0), [.word(r), .word(4)], .nothing))
 }
 
-fn numbers() !io !fs !alloc !panic {
+fn numbers() !env !io !fs !alloc !panic {
     let xs: Vec(ir.Inst) = []
     let ops: Vec(ir.Op) = [.add, .sub, .mul, .sdiv, .udiv, .srem, .urem, .bit_and, .bit_or, .bit_xor, .shl, .shr, .sar]
     let conds: Vec(ir.Cond) = [.eq, .ne, .lt, .le, .gt, .ge, .below, .below_eq, .above, .above_eq]
@@ -114,7 +123,7 @@ fn numbers() !io !fs !alloc !panic {
     save("numbers", [init(), f], [], ["expect", "oracle"])
 }
 
-fn abi() !io !fs !alloc !panic {
+fn abi() !env !io !fs !alloc !panic {
     let imports = ["expect", "oracle", "plus_one", "negate", "twice", "swap_words", "change", "check_value", "stack_mix", "callbacks"]
     let xs: Vec(ir.Inst) = []
     let regs: Vec(ir.Ty) = Vec.filled(13, ir.Ty.word)
@@ -155,15 +164,24 @@ fn abi() !io !fs !alloc !panic {
     xs.push(.load(1, 0, 16, .u64))
     check(mut xs, 1, 0)
     xs.push(.call(.func(mutate), [.memory(0, 24, true)], .nothing))
+    imports.push("rollback")
+    for i in 0..11 { xs.push(.int(i, (i + 1).to_u64())) }
+    xs.push(.slot(11, 0, 0))
+    for i in 0..3 { xs.push(.store(11, i * 8, i + 7, .u64)) }
+    xs.push(.call(.runtime(10), [.word(0), .word(1), .word(2), .word(3), .word(4), .pair(5, 6), .memory(11, 24, false), .word(10)], .word(0)))
+    check(mut xs, 0, 11)
     xs.push(.int(0, 0))
     funcs[1] = main_fn(regs, [ir.Block { insts: xs, last: .give(.word(0)) }])
     funcs[1].slots = [ir.Slot { size: 24, align: 8 }]
     save("abi", funcs, [], imports)
 }
 
-fn main() !io !fs !alloc !panic {
+fn main() !env !io !fs !alloc !panic {
     plain()
+    samples()
+    edges()
     refusals()
+    reuse()
     numbers()
     abi()
     pressure()
@@ -171,7 +189,7 @@ fn main() !io !fs !alloc !panic {
     trace()
 }
 
-fn pressure() !io !fs !alloc !panic {
+fn pressure() !env !io !fs !alloc !panic {
     let regs = Vec.filled(305, ir.Ty.word)
     let xs: Vec(ir.Inst) = [.int(0, 0), .int(1, 3), .int(2, 1)]
     for i in 5..305 {
@@ -188,13 +206,13 @@ fn pressure() !io !fs !alloc !panic {
     let f = main_fn(regs, [
         ir.Block { insts: xs, last: .jump(1) },
         ir.Block { insts: loop, last: .branch_if(.lt, 0, 1, 1, 2) },
-        ir.Block { last: .switch(0, [ir.Case { value: -1, block: 3 }, ir.Case { value: 3, block: 4 }], 3) },
+        ir.Block { last: .switch(0, [ir.Case { value: -2, block: 3 }, ir.Case { value: -1, block: 3 }, ir.Case { value: 0, block: 3 }, ir.Case { value: 1, block: 3 }, ir.Case { value: 4, block: 3 }, ir.Case { value: 3, block: 4 }], 3) },
         ir.Block { cold: true, insts: [.int(0, 93)], last: .give(.word(0)) },
         ir.Block { insts: [.int(0, 0)], last: .give(.word(0)) }])
     save("pressure", [init(), f], [], ["expect", "plus_one"])
 }
 
-fn far() !io !fs !alloc !panic {
+fn far() !env !io !fs !alloc !panic {
     let setup = init()
     setup.regs = [.word, .word]
     setup.blocks[0].insts = [.address(0, .data(0), 0), .load(0, 0, 0, .u64), .int(1, 99), .store(0, 0, 1, .u64)]
@@ -202,7 +220,7 @@ fn far() !io !fs !alloc !panic {
     let f = main_fn([.word, .word, .word, .word, .word, .real], [
         ir.Block { insts: [.int(0, 1)], last: .branch(0, 3, 1) },
         ir.Block { insts: [.int(0, 0)], last: .give(.word(0)) },
-        ir.Block { insts: Vec.filled(265000, pad), last: .jump(3) },
+        ir.Block { insts: Vec.filled(if x64() { 410000 } else { 265000 }, pad), last: .jump(3) },
         ir.Block { cold: true, insts: [
             .address(0, .func(0), 0), .address(1, .data(0), 0), .address(2, .data(1), 0),
             .call(.runtime(1), [.word(0), .word(1), .word(2)], .nothing),
@@ -216,7 +234,7 @@ fn far() !io !fs !alloc !panic {
     save("far", [setup, f], data, ["expect", "mappings"])
 }
 
-fn trace() !io !fs !alloc !panic {
+fn trace() !env !io !fs !alloc !panic {
     let f = main_fn([.word], [ir.Block { insts: [.call(.func(2), [], .nothing)] }])
     let g = main_fn([.word, .word], [ir.Block { insts: [.int(0, 0), .address(1, .data(0), 0), .call(.runtime(0), [.word(0), .word(1)], .nothing)] }])
     g.name = "inner"
@@ -224,7 +242,7 @@ fn trace() !io !fs !alloc !panic {
 }
 
 // Resolve both a core function and a runtime variable without the test table.
-fn plain() !io !fs !alloc !panic {
+fn plain() !env !io !fs !alloc !panic {
     let f = main_fn([.word, .word, .word], [
         ir.Block { insts: [
             .slot(0, 0, 0), .int(1, 42), .store(0, 0, 1, .i64),
@@ -236,13 +254,88 @@ fn plain() !io !fs !alloc !panic {
     save("plain", [init(), f], [], ["sqx_print", "sq_t_i64"])
 }
 
-fn refusals() !alloc !panic {
+fn refusals() !env !alloc !panic {
     let f = main_fn([.word], [ir.Block { last: .jump(2) }])
     let m = ir.Module { funcs: [init(), f], data: [], imports: [], init: 0, main: 1 }
-    assert(arm.emit(m) == .err(ir.Unsupported { what: "invalid branch target" }))
+    assert(emit(m) == .err(ir.Unsupported { what: "invalid branch target" }))
     m.funcs[1].blocks[0].last = .give(.word(1))
-    assert(arm.emit(m) == .err(ir.Unsupported { what: "invalid register" }))
+    assert(emit(m) == .err(ir.Unsupported { what: "invalid register" }))
     m.funcs[1].blocks[0].last = .give(.word(0))
     m.funcs[1].blocks[0].insts = [.address(0, .runtime(0), 0)]
-    assert(arm.emit(m) == .err(ir.Unsupported { what: "unknown relocation target" }))
+    assert(emit(m) == .err(ir.Unsupported { what: "unknown relocation target" }))
+}
+
+fn samples() !env !io !fs !alloc !panic {
+    let xs: Vec(ir.Inst) = [.int(0, 0)]
+    for _ in 0..15000 {
+        xs.push(.call(.func(0), [], .nothing))
+        xs.push(.call(.runtime(0), [.word(0)], .word(0)))
+    }
+    xs.push(.int(1, 15000))
+    xs.push(.op(.sub, 0, 0, 1))
+    save("calls", [init(), main_fn([.word, .word], [ir.Block { insts: xs, last: .give(.word(0)) }])], [], ["plus_one"])
+    let f = main_fn(Vec.filled(6, ir.Ty.word), [
+        ir.Block { insts: [.address(0, .data(0), 0), .int(1, 24), .int(2, 0)], last: .jump(1) },
+        ir.Block { insts: [.int(3, 0), .compare(.gt, 4, 1, 3)], last: .branch(4, 2, 4) },
+        ir.Block { insts: [.load(5, 0, 0, .i64)], last: .checked(.add, 2, 2, 5, .i64, 3, 5) },
+        ir.Block { insts: [.int(3, 8), .op(.add, 0, 0, 3), .op(.sub, 1, 1, 3)], last: .jump(1) },
+        ir.Block { last: .give(.word(2)) }, ir.Block { last: .never }])
+    let bytes: Vec(u8) = Vec.filled(24, 0)
+    bytes[0] = 10
+    bytes[8] = 12
+    bytes[16] = 20
+    save("sum", [init(), f], [ir.Data { name: "list", bytes, align: 8, writable: false }], [])
+}
+
+fn edges() !env !io !fs !alloc !panic {
+    let regs = Vec.filled(10, ir.Ty.word)
+    regs.push(.real)
+    regs.push(.real)
+    let xs: Vec(ir.Inst) = [.int(0, 8), .int(1, 2), .move(2, 1)]
+    for o in [ir.Op.shl, ir.Op.shr, ir.Op.sar] {
+        xs.push(.op(o, 3, 0, 2))
+        check(mut xs, 3, if o == .shl { 32 } else { 2 })
+    }
+    let values: Vec(u64) = [42, 0x8000000000000800]
+    for v in values {
+        xs.push(.int(0, v))
+        xs.push(.to_real(10, 0, false))
+        xs.push(.to_word(3, 10, false))
+        check(mut xs, 3, v)
+    }
+    xs.push(.address(0, .runtime(1), 8))
+    xs.push(.address(1, .runtime(1), 0))
+    xs.push(.op(.sub, 3, 0, 1))
+    check(mut xs, 3, 8)
+    xs.push(.float(10, 1.0))
+    xs.push(.int(0, 0x7ff8000000000001))
+    xs.push(.bits(11, 0))
+    xs.push(.fcompare(.ne, 9, 10, 11))
+    let blocks = [ir.Block { insts: xs, last: .branch(9, 2, 1) },
+        ir.Block { cold: true, insts: [.int(0, 94)], last: .give(.word(0)) }]
+    for value in [-3, -2, -1, 0, 1, 2, 3, 4, 5] {
+        let next = blocks.len() + 1
+        let cases: Vec(ir.Case) = []
+        for k in [-2, -1, 0, 2, 3, 4] {
+            cases.push(ir.Case { value: k, block: if value == k { next } else { 1 } })
+        }
+        let other = if value < -2 || value > 4 || value == 1 { next } else { 1 }
+        blocks.push(ir.Block { insts: [.int(0, value.wrap_u64())], last: .switch(0, cases, other) })
+    }
+    blocks.push(ir.Block { insts: [.int(0, 0)], last: .switch(0, [ir.Case { value: 0, block: blocks.len() + 1 }], 1) })
+    blocks.push(ir.Block { last: .give(.word(0)) })
+    save("edges", [init(), main_fn(regs, blocks)], [], ["expect", "sq_t_i64"])
+}
+
+// Disjoint waves of live values must fit in one wave's spill space.
+fn reuse() !env !alloc !panic {
+    let xs: Vec(ir.Inst) = []
+    for start in [0, 32] {
+        for i in start..start + 32 { xs.push(.int(i, 5000)) }
+        for i in start..start + 32 { xs.push(.move(64, i)) }
+    }
+    let f = main_fn(Vec.filled(65, ir.Ty.word), [ir.Block { insts: xs, last: .give(.word(64)) }])
+    let frame = layout.Frame {}
+    frame.layout(f, x64())
+    assert(frame.fault == "" && frame.frame > 0 && frame.frame <= 272)
 }

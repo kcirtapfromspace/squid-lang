@@ -11,7 +11,15 @@ fn string(mut out: Vec(u8), s: str) !alloc {
 
 /// Serialize a development image for the native runner.
 pub fn write(b: ir.Blob) !alloc -> Vec(u8) {
-    let out = "SQARM001".bytes()
+    serialize(b, "SQARM001")
+}
+
+pub fn write_x64(b: ir.Blob) !alloc -> Vec(u8) {
+    serialize(b, "SQX64001")
+}
+
+fn serialize(b: ir.Blob, magic: str) !alloc -> Vec(u8) {
+    let out = magic.bytes()
     for n in [b.code.len(), b.constants.len(), b.data.len(), b.imports.len(), b.fixes.len(), b.names.len(), b.init, b.main] { put(mut out, n) }
     out.extend(b.code)
     out.extend(b.constants)

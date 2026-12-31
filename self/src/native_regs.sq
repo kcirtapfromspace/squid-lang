@@ -1,0 +1,418 @@
+//! Liveness, physical homes, frame layout and image assembly for both machines.
+import "./native_ir" as ir
+
+pub fn size(t: ir.Mem) -> i64 {
+    match t { .i8 | .u8 => 1, .i16 | .u16 => 2, .i32 | .u32 => 4, _ => 8 }
+}
+
+pub fn align(n: i64, a: i64) -> i64 { (n + a - 1) / a * a }
+
+pub struct Reloc { at: i64, target: ir.Target, plus: i64, d: i64 = -1 }
+
+pub struct Frame {
+    uses: Vec(i64) = []
+    local: Vec(bool) = []
+    known: Vec(i64) = []
+    saved: Vec(Save) = []
+    sret: i64 = 0
+    slots: Vec(i64) = []
+    regs: Vec(ir.Ty) = []
+    // A nonnegative home is an offset from sp. A register is encoded as -1-reg.
+    homes: Vec(i64) = []
+    frame: i64 = 0
+    fault: str = ""
+}
+// Intervals include both endpoints. A call separates the input and result
+// positions. Only an interval spanning that boundary needs preserved storage.
+struct Span { r: i64, start: i64 = 9223372036854775807, end: i64 = -1 }
+
+struct Point { b: i64, r: i64 }
+
+struct Scan {
+    fault: str = ""
+    uses: Vec(i64)
+    literal_only: Vec(bool)
+    spans: Vec(Span) = []
+    pos: i64 = 0
+    b: i64 = 0
+    epoch: Vec(i64) = [0]
+    calls: i64 = 0
+    pred: Vec(Vec(i64))
+    defs: Vec(HashSet(i64))
+    live: Vec(HashSet(i64))
+    pending: Vec(Point) = []
+    starts: Vec(i64) = []
+    ends: Vec(i64) = []
+}
+
+fn Scan.next(mut self: Scan) !alloc {
+    self.pos += 1
+    self.epoch.push(self.calls)
+}
+
+fn Scan.touch(mut self: Scan, r: i64, p: i64) !alloc {
+    if self.spans[r].start > p { self.spans[r].start = p }
+    if self.spans[r].end < p { self.spans[r].end = p }
+}
+
+fn Scan.input(mut self: Scan, b: i64, r: i64) !alloc {
+    if !self.defs[b].contains(r) && !self.live[b].contains(r) {
+        self.live[b].insert(r)
+        self.pending.push(Point { b, r })
+        self.touch(r, self.starts[b])
+    }
+}
+
+fn Scan.use_reg(mut self: Scan, r: i64) !alloc {
+    if r < 0 || r >= self.spans.len() {
+        self.fault = "invalid register"
+        return
+    }
+    self.touch(r, self.pos)
+    self.uses[r] += 1
+    self.input(self.b, r)
+}
+
+fn Scan.def(mut self: Scan, r: i64) !alloc { self.define(r, false) }
+
+fn Scan.define(mut self: Scan, r: i64, literal: bool) !alloc {
+    if r < 0 || r >= self.spans.len() {
+        self.fault = "invalid register"
+        return
+    }
+    self.touch(r, self.pos)
+    if !literal { self.literal_only[r] = false }
+    self.defs[self.b].insert(r)
+}
+
+fn Scan.arg(mut self: Scan, p: ir.Pass, param: bool) !alloc {
+    let r = match p { .word(a) => a, .small(a, _) => a, .real(a) => a, .pair(a, _) => a, .memory(a, _, _) => a }
+    if param { self.def(r) } else { self.use_reg(r) }
+    if let .pair(_, b) = p {
+        if param { self.def(b) } else { self.use_reg(b) }
+    }
+}
+
+fn Scan.call(mut self: Scan, args: Vec(ir.Pass), res: ir.Take) !alloc {
+    for p in args { self.arg(p, false) }
+    if let .memory(r) = res { self.use_reg(r) }
+    self.calls += 1
+    self.next()
+    match res {
+        .nothing | .memory(_) => {}
+        .word(r) => self.def(r)
+        .small(r, _) => self.def(r)
+        .real(r) => self.def(r)
+        .pair(a, b) => {
+            self.def(a)
+            self.def(b)
+        }
+    }
+}
+
+fn Scan.one(mut self: Scan, d: i64, a: i64) !alloc {
+    self.use_reg(a)
+    self.def(d)
+}
+
+fn Scan.two(mut self: Scan, d: i64, a: i64, b: i64) !alloc {
+    self.use_reg(b)
+    self.one(d, a)
+}
+
+fn Scan.inst(mut self: Scan, v: ir.Inst) !alloc {
+    match v {
+        .int(d, value) => self.define(d, value < 128)
+        .float(d, _) => self.def(d)
+        .slot(d, _, _) => self.def(d)
+        .address(d, _, _) => self.def(d)
+        .move(d, a) => self.one(d, a)
+        .load(d, a, _, _) => self.one(d, a)
+        .store(a, _, b, _) => {
+            self.use_reg(a)
+            self.use_reg(b)
+        }
+        .copy(a, b, _) => {
+            self.use_reg(a)
+            self.use_reg(b)
+        }
+        .zero(a, _) => self.use_reg(a)
+        .op(_, d, a, b) => self.two(d, a, b)
+        .compare(_, d, a, b) => self.two(d, a, b)
+        .narrow(d, a, _) => self.one(d, a)
+        .fop(_, d, a, b) => self.two(d, a, b)
+        .fneg(d, a) => self.one(d, a)
+        .fcompare(_, d, a, b) => self.two(d, a, b)
+        .to_real(d, a, _) => self.one(d, a)
+        .to_word(d, a, _) => self.one(d, a)
+        .bits(d, a) => self.one(d, a)
+        .call(_, args, res) => self.call(args, res)
+        .call_at(r, args, res) => {
+            self.use_reg(r)
+            self.call(args, res)
+        }
+    }
+}
+
+fn Scan.edge(mut self: Scan, b: i64) !alloc {
+    if b < 0 || b >= self.pred.len() {
+        self.fault = "invalid branch target"
+        return
+    }
+    self.pred[b].push(self.b)
+}
+
+fn Scan.last(mut self: Scan, v: ir.Last) !alloc {
+    match v {
+        .jump(b) => self.edge(b)
+        .branch(r, y, n) => {
+            self.use_reg(r)
+            self.edge(y)
+            self.edge(n)
+        }
+        .branch_if(_, a, b, y, n) => {
+            self.use_reg(a)
+            self.use_reg(b)
+            self.edge(y)
+            self.edge(n)
+        }
+        .checked(_, d, a, b, _, y, n) => {
+            self.two(d, a, b)
+            self.edge(y)
+            self.edge(n)
+        }
+        .switch(r, cases, other) => {
+            self.use_reg(r)
+            for item in cases { self.edge(item.block) }
+            self.edge(other)
+        }
+        .give(p) => self.arg(p, false)
+        .give_nothing | .never => {}
+    }
+}
+
+pub struct Save { reg: i64, fp: bool, at: i64 }
+
+fn Frame.allocate(mut self: Frame, f: ir.Func, intel: bool) !alloc {
+    let count = f.blocks.len()
+    let empty: HashSet(i64) = HashSet.new()
+    let preds: Vec(i64) = []
+    let s = Scan { literal_only: Vec.filled(f.regs.len(), true), uses: Vec.filled(f.regs.len(), 0), pred: Vec.filled(count, preds), defs: Vec.filled(count, empty), live: Vec.filled(count, empty) }
+    for i, _ in f.regs { s.spans.push(Span { r: i }) }
+    for p in f.params { s.arg(p, true) }
+    if let .memory(r) = f.result { s.def(r) }
+    for i, b in f.blocks {
+        s.b = i
+        s.starts.push(s.pos)
+        for v in b.insts {
+            s.next()
+            s.inst(v)
+        }
+        s.next()
+        s.last(b.last)
+        s.ends.push(s.pos)
+        s.next()
+    }
+    if s.fault != "" {
+        self.fault = s.fault
+        return
+    }
+    // A use before the first definition is live on entry. Carry it to
+    // every predecessor exit, stopping at definitions or a visited block.
+    self.local = Vec.filled(f.regs.len(), true)
+    while let .some(point) = s.pending.pop() {
+        self.local[point.r] = false
+        for prev in s.pred[point.b] {
+            s.touch(point.r, s.ends[prev])
+            s.input(prev, point.r)
+        }
+    }
+    self.uses = s.uses
+    s.spans.sort_by_key(|span| span.start)
+    self.homes = Vec.filled(f.regs.len(), 0)
+    self.saved = []
+    let ends = Vec.filled(64, -1)
+    let spills: Vec(i64) = []
+    let loc: Vec(i64) = []
+    for span in s.spans {
+        // Both emitters rematerialize block-local literals below 128.
+        if span.end < 0 || self.local[span.r] && s.literal_only[span.r] { continue }
+        let fp = f.regs[span.r] == .real
+        let across = s.epoch[span.start] != s.epoch[span.end]
+        let lo = if intel { if fp { 8 } else { 3 } } else if fp { if across { 8 } else { 18 } } else if across { 19 } else { 13 }
+        // x16/x17 are scratch, x18 is Apple's platform register.
+        let hi = if intel { if fp { if across { 8 } else { 14 } } else { 16 } } else if fp { if across { 16 } else { 32 } } else if across { 29 } else { 16 }
+        let allocated = false
+        // Leaf functions can reuse x8 once the incoming sret pointer
+        // has been saved. Calls would need it for their own results.
+        let leaf = !intel && !fp && s.calls == 0
+        for candidate in lo..(hi + if leaf { 1 } else { 0 }) {
+            let reg = if candidate == hi { 8 } else { candidate }
+            if intel && !fp && reg > 3 && reg < 12 { continue }
+            let key = reg + if fp { 32 } else { 0 }
+            if ends[key] >= span.start { continue }
+            if (across || intel && !fp) && ends[key] < 0 {
+                self.saved.push(Save { reg, fp, at: self.frame })
+                self.frame += 8
+            }
+            ends[key] = span.end
+            self.homes[span.r] = -1 - reg
+            allocated = true
+            break
+        }
+        if !allocated {
+            let i = 0
+            while i < spills.len() && spills[i] >= span.start { i += 1 }
+            if i == spills.len() {
+                loc.push(self.frame)
+                spills.push(0)
+                self.frame += 8
+            }
+            spills[i] = span.end
+            self.homes[span.r] = loc[i]
+        }
+    }
+}
+
+pub fn Frame.layout(mut self: Frame, f: ir.Func, intel: bool) !alloc {
+    self.regs = f.regs
+    self.sret = self.frame
+    if let .memory(_) = f.result { self.frame += 8 }
+    self.allocate(f, intel)
+    if self.fault != "" { return }
+    self.slots = []
+    for slot in f.slots {
+        if slot.size < 0 || ![1, 2, 4, 8, 16].contains(slot.align) {
+            self.fault = "slot alignment"
+            return
+        }
+        self.frame = align(self.frame, slot.align)
+        self.slots.push(self.frame)
+        self.frame += slot.size
+    }
+    self.frame = align(self.frame, 16)
+    self.known = Vec.filled(f.regs.len(), -1)
+}
+
+pub fn dense(cases: Vec(ir.Case), other: i64) !alloc -> Vec(i64) {
+    if cases.len() < 6 { return [] }
+    let lo = cases[0].value
+    let hi = lo
+    for c in cases {
+        if c.value < lo { lo = c.value }
+        if c.value > hi { hi = c.value }
+    }
+    let width = hi.wrapping_sub(lo)
+    if width < 0 || width >= cases.len() * 2 { return [] }
+    let table = Vec.filled(width + 2, other)
+    table[0] = lo
+    for c in cases { table[c.value - lo + 1] = c.block }
+    table
+}
+
+pub fn page(d: i64, pages: i64) -> i64 {
+    0x90000000 | d | ((pages & 3) << 29) | (((pages >> 2) & 0x7ffff) << 5)
+}
+
+pub fn patch(mut bytes: Vec(u8), at: i64, value: i64) !alloc {
+    for i in 0..4 { bytes[at + i] = (value >> (i * 8)).wrap_u8() }
+}
+
+pub fn finish(m: ir.Module, mut code: Vec(u8), mut relocs: Vec(Reloc), names: Vec(ir.Named), intel: bool) !alloc -> Result(ir.Blob, ir.Unsupported) {
+    let constants: Vec(u8) = []
+    let data: Vec(u8) = []
+    let fixes: Vec(ir.BlobFix) = []
+    let offsets: Vec(i64) = []
+    let ro = align(code.len(), 16384)
+    for i, _ in m.imports {
+        fixes.push(ir.BlobFix { at: ro + constants.len(), outside: .some(i), plus: 0 })
+        for _ in 0..8 { constants.push(0) }
+    }
+    for item in m.data {
+        let a = item.align
+        if a <= 0 || a > 16384 || (a & (a - 1)) != 0 { return .err(ir.Unsupported { what: "data alignment" }) }
+        if item.writable {
+            while data.len() % a != 0 { data.push(0) }
+            offsets.push(data.len())
+            data.extend(item.bytes)
+        } else {
+            while constants.len() % a != 0 { constants.push(0) }
+            offsets.push(ro + constants.len())
+            constants.extend(item.bytes)
+        }
+    }
+    let rw = ro + align(constants.len(), 16384)
+    for i, item in m.data {
+        if item.writable { offsets[i] += rw }
+        for fix in item.fixes {
+            if fix.at < 0 || fix.at > item.bytes.len() - 8 { return .err(ir.Unsupported { what: "data fix bounds" }) }
+            relocs.push(Reloc { at: offsets[i] + fix.at, target: fix.to, plus: fix.plus })
+        }
+    }
+    for r in relocs {
+        let valid = match r.target {
+            .func(i) => i >= 0 && i < names.len()
+            .data(i) => i >= 0 && i < offsets.len()
+            .runtime(i) => i >= 0 && i < m.imports.len()
+        }
+        if !valid { return .err(ir.Unsupported { what: "unknown relocation target" }) }
+        let outside: Option(i64) = .none
+        let base = match r.target {
+            .func(i) => names[i].from
+            .data(i) => offsets[i]
+            .runtime(i) => {
+                outside = .some(i)
+                0
+            }
+        }
+        if r.at >= ro {
+            fixes.push(ir.BlobFix { at: r.at, outside, plus: base + r.plus })
+            continue
+        }
+        let dest = if let .some(i) = outside { ro + i * 8 } else { base + r.plus }
+        if intel {
+            let delta = dest - (r.at + 4)
+            if delta < -2147483648 || delta > 2147483647 { return .err(ir.Unsupported { what: "x64 displacement range" }) }
+            patch(mut code, r.at, delta)
+        } else if r.d < 0 {
+            let delta = dest - r.at
+            if delta < -134217728 || delta >= 134217728 || delta % 4 != 0 {
+                return .err(ir.Unsupported { what: "arm64 call range" })
+            }
+            patch(mut code, r.at, 0x94000000 | ((delta >> 2) & 0x3ffffff))
+        } else {
+            let pages = (dest >> 12) - (r.at >> 12)
+            if pages < -1048576 || pages >= 1048576 { return .err(ir.Unsupported { what: "arm64 page range" }) }
+            patch(mut code, r.at, page(r.d, pages))
+            let low = dest & 4095
+            let op = if outside == .none { 0x91000000 | r.d | (r.d << 5) | (low << 10) } else { 0xf9400000 | r.d | (r.d << 5) | (low << 7) }
+            patch(mut code, r.at + 4, op)
+        }
+    }
+    .ok(ir.Blob { code: code, constants, data, fixes, imports: m.imports, names, init: names[m.init].from, main: names[m.main].from })
+}
+
+// A comparison used only by the terminator can leave its result in flags.
+pub struct Test { cond: ir.Cond, a: i64, b: i64, yes: i64, no: i64, fp: bool }
+
+pub fn Frame.fused(self: Frame, block: ir.Block) -> Option(Test) {
+    if block.insts.is_empty() { return .none }
+    if let .branch(r, yes, no) = block.last {
+        if self.uses[r] == 1 {
+            match block.insts[block.insts.len() - 1] {
+                .compare(cond, d, a, b) => if d == r { return .some(Test { cond, a, b, yes, no, fp: false }) }
+                .fcompare(cond, d, a, b) => if d == r { return .some(Test { cond, a, b, yes, no, fp: true }) }
+                _ => {}
+            }
+        }
+    }
+    .none
+}
+
+// Only integer literals populate known. Every subsequent definition
+// invalidates its destination, and no fact crosses a block boundary.
+pub fn Frame.clear_constants(mut self: Frame, block: ir.Block) !alloc {
+    for v in block.insts {
+        if let .int(d, _) = v { self.known[d] = -1 }
+    }
+}

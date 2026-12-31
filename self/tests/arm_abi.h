@@ -1,5 +1,8 @@
 // C side of the forced-native differential and calling convention tests.
+#ifdef __APPLE__
 #include <mach/mach_vm.h>
+#endif
+#undef NDEBUG
 #include <assert.h>
 typedef struct { uint64_t a,b; } Pair;
 typedef struct { uint64_t a,b,c; } Big;
@@ -46,8 +49,21 @@ static void callbacks(uint64_t (*one)(uint64_t), int8_t (*neg)(int8_t),
     check(77);
     expect(mix(1,2,3,4,5,6,7,8,-7,65000,-80000,(Pair){17,19},1,2,3,4,5,6,7,8,9),73);
 }
-#define TEST_ENTRIES ENTRY(mappings), ENTRY(expect), ENTRY(oracle), ENTRY(plus_one), ENTRY(negate), ENTRY(twice), ENTRY(swap_words), ENTRY(change), ENTRY(check_value), ENTRY(stack_mix), ENTRY(callbacks),
+// On SysV the pair cannot straddle r9 and the stack. The final word
+// must still get r9, even with an intervening stack aggregate.
+static uint64_t rollback(uint64_t a, uint64_t b, uint64_t c, uint64_t d,
+                         uint64_t e, Pair pair, Big big, uint64_t last) {
+    expect(a+b+c+d+e, 15);
+    expect(pair.a, 6);
+    expect(pair.b, 7);
+    expect(big.a, 8);
+    expect(big.b, 9);
+    expect(big.c, 10);
+    return last;
+}
+#define TEST_ENTRIES ENTRY(rollback), ENTRY(mappings), ENTRY(expect), ENTRY(oracle), ENTRY(plus_one), ENTRY(negate), ENTRY(twice), ENTRY(swap_words), ENTRY(change), ENTRY(check_value), ENTRY(stack_mix), ENTRY(callbacks),
 
+#ifdef __APPLE__
 static void protection(uintptr_t ptr, vm_prot_t expected) {
     mach_vm_address_t addr=ptr;
     mach_vm_size_t length;
@@ -59,6 +75,28 @@ static void protection(uintptr_t ptr, vm_prot_t expected) {
     assert(ptr>=addr && ptr-addr<length && info.protection==expected);
     if (object) mach_port_deallocate(mach_task_self(),object);
 }
+#else
+#define VM_PROT_READ PROT_READ
+#define VM_PROT_WRITE PROT_WRITE
+#define VM_PROT_EXECUTE PROT_EXEC
+static void protection(uintptr_t ptr, int expected) {
+    FILE *maps = fopen("/proc/self/maps", "r");
+    assert(maps);
+    char line[1024], mode[5];
+    uintptr_t lo, hi;
+    while (fgets(line, sizeof line, maps)) {
+        if (sscanf(line, "%" SCNxPTR "-%" SCNxPTR " %4s", &lo, &hi, mode) != 3 ||
+            ptr < lo || ptr >= hi) continue;
+        int got = (mode[0] == 'r' ? PROT_READ : 0) |
+                  (mode[1] == 'w' ? PROT_WRITE : 0) |
+                  (mode[2] == 'x' ? PROT_EXEC : 0);
+        assert(got == expected);
+        fclose(maps);
+        return;
+    }
+    assert(0 && "mapping not found");
+}
+#endif
 static void mappings(uintptr_t code, uintptr_t ro, uintptr_t rw) {
     protection(code,VM_PROT_READ|VM_PROT_EXECUTE);
     protection(ro,VM_PROT_READ);

@@ -1,5 +1,6 @@
 // Development only. Runs trusted local machine code with full permissions.
 // No confinement or authentication. Never ship or use for production.
+#define SQ_TRACE_HOOK
 #include "squid.h"
 #include <sys/mman.h>
 
@@ -7,21 +8,9 @@ typedef struct { uintptr_t start, end; const char *name; } NativeName;
 static NativeName *names;
 static size_t name_count;
 
-static const char *native_frame(void *, uintptr_t);
-
-// trace.c has no hook. Redirect its call with second argument 'pc', leaving
-// its definition (second argument 'uintptr_t pc') intact.
-#define LOOKUP_pc ,native_frame,
-#define PICK_FRAME(a,b,...) b
-#define FRAME(...) PICK_FRAME(__VA_ARGS__,sq_frame_name,unused)
-#define sq_frame_name(a,b) FRAME(LOOKUP_##b)(a,b)
 #include "trace.c"
-#undef sq_frame_name
-#undef LOOKUP_pc
-#undef PICK_FRAME
-#undef FRAME
 
-static const char *native_frame(void *symbols, uintptr_t pc) {
+static const char *native_frame(uintptr_t pc) {
     size_t lo = 0, hi = name_count;
     while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2;
@@ -30,7 +19,7 @@ static const char *native_frame(void *symbols, uintptr_t pc) {
         else if (pc >= n.end) lo = mid + 1;
         else return *n.name ? n.name : NULL;
     }
-    return sq_frame_name(symbols,pc);
+    return NULL;
 }
 
 const SqTraceName sq_trace_names[] = {{0,0}};
@@ -140,13 +129,22 @@ int main(int argc, char **argv) {
     if (argc < 2 || !(input = fopen(argv[1],"rb"))) invalid("expected an image path");
     char magic[8];
     read_exact(magic,8);
-    if (memcmp(magic,"SQARM001",8)) invalid("image version");
+#if defined(__x86_64__)
+    const size_t instruction = 1;
+    const char *version = "SQX64001";
+#elif defined(__aarch64__)
+    const size_t instruction = 4;
+    const char *version = "SQARM001";
+#else
+#error Unsupported native machine
+#endif
+    if (memcmp(magic,version,8)) invalid("image version");
     size_t code = number(), ro = number(), rw = number();
     size_t ni = number(), nf = number(), nn = number();
     size_t init = number(), entry = number();
-    if (!code || code%4 || code > 1u<<30 || ro > 1u<<30 || rw > 1u<<30 ||
+    if (!code || code%instruction || code > 1u<<30 || ro > 1u<<30 || rw > 1u<<30 ||
         ni > 1u<<20 || nf > 1u<<27 || nn > 1u<<22 || init >= code || entry >= code ||
-        init%4 || entry%4 || 16384%getpagesize()) invalid("image header");
+        init%instruction || entry%instruction || 16384%getpagesize()) invalid("image header");
     size_t c = padded(code), d = c+padded(ro), len = d+padded(rw);
     unsigned char *base = mmap(NULL,len,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0);
     if (base == MAP_FAILED) invalid("mmap");
@@ -181,6 +179,7 @@ int main(int argc, char **argv) {
     if ((ro && mprotect(base+c,d-c,PROT_READ)) || mprotect(base,c,PROT_READ|PROT_EXEC))
         invalid("mprotect");
     __builtin___clear_cache((char *)base,(char *)base+code);
+    sq_frame_hook = native_frame;
     sq_start(argc-1,argv+1);
     ((void (*)(void))(base+init))();
     sq_leaks_from_here();
