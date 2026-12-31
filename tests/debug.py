@@ -5,13 +5,14 @@ tests/debug/X.txt is a session with tests/debug/X.sq: what stands behind each pr
 Everything is done with our own machine code and by way of C. `--write` writes the sessions down as they are now.
 """
 import concurrent.futures as cf, difflib, fcntl, json, os, pathlib, pty, re, select, shutil, signal, struct, subprocess, sys, tempfile, termios, time, traceback
-import suites
+from prover import prover
 
 HERE = pathlib.Path(__file__).resolve().parent
-SQUIDC = os.environ.get("SQUIDC", str(HERE.parent / "zig-out/bin/squidc-self"))
+SQUIDC = prover()
 CACHE = os.environ.get("SQUID_CACHE", str(pathlib.Path(tempfile.gettempdir()) / "squid-test-cache"))
 WAYS = {"machine code": "only", "C": "no"}
-LONG = 120
+# A first build can take minutes on a machine that has other things to do.
+LONG = 400
 
 
 def env(way): return dict(os.environ, SQUID_CACHE=CACHE, SQUID_NATIVE=WAYS[way])
@@ -198,7 +199,7 @@ def keys(tmp, way):
 
 
 def until(what):
-    for _ in range(LONG * 20):
+    for _ in range(LONG * 5):
         if what(): return
         time.sleep(0.05)
     raise AssertionError("it did not happen")

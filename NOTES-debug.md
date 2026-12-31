@@ -84,3 +84,43 @@ Not taken, or only in part:
 What is generated from a program is byte for byte what it was, and the compiler in Zig, which knows nothing of the debugger, still gives the
 same (`tests/self.py compare`). The text of the runtime that stands in front of it is longer: two type names in `squid.h` that nobody else uses, and
 three places in `squid.c` between `#ifdef SQ_DEBUG` and `#endif`, as the profiler has them. After the preprocessor only the type names are left.
+
+## How it was tested
+
+`tests/debug.py` (in `tests/all.py`): 9 written sessions; a terminal (waiting for input, ^C, single keys, the end of `squidc` by others); threads; an
+editor; the sessions in the book; every program of `tests/run` with the same output, the same messages and the same end as without; and 120 steps
+through each of them with every name read at every step. All of it twice, by our own machine code and by way of C.
+
+"See each test fail": 33 things were broken on purpose, each in a copy. 27 were noticed at once. For four the tests were rewritten and notice it now
+(names during a long drop, output without an end of line, a thread that ends while it steps, the probe of the stack). One change only made `next`
+slower, which no test is for. For the last one, output that never ends, I found no way to make the old behaviour fail for certain.
+
+Rights: `sq_may` is the same with and without the debugger for the 67 programs of `tests/run`, `examples`, `self` and `site`.
+
+By hand: the extension in a real VS Code (F5 without a `launch.json`, a condition, a step, a trap, output, stop); a web server with a breakpoint in its
+handler; `squidc debug self`. Not tried: Neovim and Helix. Their settings are from their documentation.
+
+Found on the way by running it elsewhere: on Intel with glibc the value of a `Mutex` was read 8 bytes too far (by way of C only); and under emulation, so
+slowly that it showed, ^C right before `squidc` began to wait was not noticed until the next key.
+
+## What it does not do
+
+- Change a value, call a function, watch a value, stop in a test (`squidc test`), attach to a program that runs, WebAssembly.
+- Step into the library. `const`s of the program cannot be printed.
+- The prompt has no history and no editing of the line. A program that uses the whole screen draws over the prompt.
+- Threads that wait in the library show their values field by field, without their own `show`.
+- Zed needs an extension for any debugger, and the one for VS Code is not published: it is installed from `editors/vscode`.
+
+## For ROADMAP.md
+
+> **A debugger**: `squidc debug` holds a program at a trap, a breakpoint or a step and shows what its variables have, in the terminal and in editors
+> (`--dap`). Nothing else has to be installed. Open: changing values, stopping in tests, line editing at the prompt.
+
+## For CHANGELOG.md
+
+> - `squidc debug`: breakpoints with conditions, `step`, `next`, `finish`, who called whom, and the values of all names, as `print` shows them. It stops at a
+>   trap before the program ends. `squidc debug --dap` speaks the Debug Adapter Protocol; the VS Code extension starts it with F5.
+
+## For the site
+
+> **It stops where it breaks.** `squidc debug` holds a program at the trap, with everything still there to look at. It needs no other debugger.

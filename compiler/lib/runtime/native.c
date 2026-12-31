@@ -677,14 +677,41 @@ static struct {
     struct winsize size;
 } nd = {.talk = -1, .in = -1, .out = -1, .err = -1, .far = -1, .owed = -1};
 static volatile sig_atomic_t nd_stopped;
+static int nd_bell[2] = {-1, -1}; // A signal right before we begin to wait has to end the waiting.
 
 static void nd_on_signal(int sig) {
     if (sig == SIGINT) nd_stopped = 1;
-    if (sig == SIGINT || sig == SIGWINCH) return;
+    if (sig == SIGINT || sig == SIGWINCH) {
+        int e = errno;
+        if (write(nd_bell[1], "", 1) < 0) {}
+        errno = e;
+        return;
+    }
     // Whoever ends us gets the terminal back as it was. The program notices by itself.
     if (nd.raw) tcsetattr(0, TCSANOW, &nd.mine);
     signal(sig, SIG_DFL);
     raise(sig);
+}
+
+static const int nd_signals[] = {SIGINT, SIGWINCH, SIGTERM, SIGHUP, SIGQUIT};
+
+static void nd_listen(void) {
+    if (nd_bell[0] >= 0 || pipe(nd_bell)) return;
+    for (int i = 0; i < 2; i++) {
+        fcntl(nd_bell[i], F_SETFL, O_NONBLOCK);
+        fcntl(nd_bell[i], F_SETFD, FD_CLOEXEC);
+    }
+    struct sigaction sa = {.sa_handler = nd_on_signal};
+    for (int i = 0; i < 5; i++) sigaction(nd_signals[i], &sa, 0);
+}
+
+/// Whether ^C has come since we asked.
+static bool nd_interrupted(void) {
+    char all[64];
+    while (read(nd_bell[0], all, sizeof all) > 0) {}
+    if (!nd_stopped) return false;
+    nd_stopped = 0;
+    return true;
 }
 
 static void nd_shut(int *fd) {
@@ -750,9 +777,7 @@ static SqStr sqx_native_debug_start(SqStr runner, SqStr dir, SqVec *image, int64
     NbStart s;
     int talk[2] = {-1, -1}, in[2] = {-1, -1}, out[2] = {-1, -1}, err[2] = {-1, -1};
     sqx_native_debug_end();
-    struct sigaction sa = {.sa_handler = nd_on_signal};
-    int all[] = {SIGINT, SIGWINCH, SIGTERM, SIGHUP, SIGQUIT};
-    for (int i = 0; i < 5; i++) sigaction(all[i], &sa, 0);
+    nd_listen();
     signal(SIGPIPE, SIG_IGN);
     bool ok = nb_prepare(&b, &s, runner, dir, image, may, args) && !socketpair(AF_UNIX, SOCK_STREAM, 0, talk);
     if (ok) ok = (talk[1] = nb_above(talk[1])) >= 0;
@@ -770,7 +795,7 @@ static SqStr sqx_native_debug_start(SqStr runner, SqStr dir, SqVec *image, int64
         if (!nd.pid) {
             // No terminal is in charge of it, so that ^C and ^Z are ours.
             setsid();
-            for (int i = 0; i < 5; i++) signal(all[i], SIG_DFL);
+            for (int i = 0; i < 5; i++) signal(nd_signals[i], SIG_DFL);
             signal(SIGPIPE, SIG_DFL);
             if (in[0] >= 0) dup2(in[0], 0);
             if (out[1] >= 0) dup2(out[1], 1);
@@ -853,16 +878,13 @@ static SqVec *nd_event(char kind, const void *p, size_t n) {
 static SqVec *sqx_native_debug_wait(int64_t ms, bool keys) {
     char buf[1 << 16];
     for (;;) {
-        if (nd_stopped) {
-            nd_stopped = 0;
-            return nd_event('i', 0, 0);
-        }
+        if (nd_interrupted()) return nd_event('i', 0, 0);
         nd_size(true);
-        struct pollfd all[5] = {
+        struct pollfd all[6] = {
             {.fd = nd.out, .events = (short)(POLLIN | (nd.queued && nd.in == nd.out ? POLLOUT : 0))}, {.fd = nd.err, .events = POLLIN},
             {.fd = nd.talk, .events = POLLIN}, {.fd = keys ? 0 : -1, .events = POLLIN},
-            {.fd = nd.queued && nd.in != nd.out ? nd.in : -1, .events = POLLOUT}};
-        int n = poll(all, 5, (int)ms);
+            {.fd = nd.queued && nd.in != nd.out ? nd.in : -1, .events = POLLOUT}, {.fd = nd_bell[0], .events = POLLIN}};
+        int n = poll(all, 6, (int)ms);
         if (n < 0) {
             if (errno == EINTR) continue;
             return nd_event('t', 0, 0);
@@ -922,13 +944,14 @@ static int64_t sqx_native_debug_ended(void) {
 static SqVec *sqx_native_debug_line(void) {
     char line[4096], c;
     size_t n = 0;
+    nd_listen();
     for (;;) {
+        struct pollfd all[2] = {{.fd = 0, .events = POLLIN}, {.fd = nd_bell[0], .events = POLLIN}};
+        if (poll(all, 2, -1) < 0 && errno != EINTR) return nd_event('K', 0, 0);
+        if (nd_interrupted()) return nd_event('i', 0, 0);
+        if (!all[0].revents) continue;
         ssize_t k = read(0, &c, 1);
-        if (k < 0 && errno == EINTR) {
-            if (!nd_stopped) continue;
-            nd_stopped = 0;
-            return nd_event('i', 0, 0);
-        }
+        if (k < 0 && errno == EINTR) continue;
         if (k <= 0 && !n) return nd_event('K', 0, 0);
         if (k <= 0 || c == '\n') return nd_event('k', line, n);
         if (n < sizeof line) line[n++] = c;
