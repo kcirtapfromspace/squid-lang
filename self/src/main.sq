@@ -200,6 +200,7 @@ fn with_runtime(s: sema.Sema, out: codegen.Output, options: codegen.Options) !al
     if options.target == .native { code += no_include(library.runtime("trace.c").unwrap()) }
     code += no_include(library.runtime("squid.c").unwrap())
     if options.lines { code += no_include(library.runtime("profile.c").unwrap()) }
+    if options.target == .native && (out.may >= 64 || s.modules.any(|m| m.name == "std/net")) { code += no_include(library.runtime("dial.c").unwrap()) }
     if out.may >= 64 { code += no_include(library.runtime("gate.c").unwrap()) }
     if options.target == .native { code += no_include(library.runtime("confine.c").unwrap()) }
     code += "\n// native modules\n"

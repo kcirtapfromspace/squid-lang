@@ -14,7 +14,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "self/src/native_protos.sq"
 # No program has to do with the insides of these.
-OTHERS = {"runner", "trace", "profile", "confine", "gate", "squid"}
+OTHERS = {"runner", "trace", "profile", "confine", "gate", "dial", "squid"}
 KNOWN = {"void", "bool", "char", "int", "double", "size_t", "const", "FILE", *(f"{u}int{n}_t" for u in ("", "u") for n in (8, 16, 32, 64)),
          *("Sq" + n for n in "Unit Hdr Str Vec Map Env Fn Handle Type Site Line Test Mutex".split())}
 

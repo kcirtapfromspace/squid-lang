@@ -183,6 +183,9 @@ pub const PROTOS = """
     void sq_start(int argc, char **argv);
     void sq_confine(void);
     const char *sq_narrow_files(const char *limits);
+    const char *sq_narrow_net(const char *limits);
+    int sq_dial(const char *host, int *port, int ms, bool server, int *out);
+    bool sq_gated(void);
     int sq_finish(int code);
     const SqSite *sq_failed_at;
     void sq_test_fail(SqStr msg);
@@ -455,6 +458,7 @@ pub const PROTOS = """
     int64_t sqx_json__decode(SqStr text, SqVec **out, SqStr *msg, SqStr *path, const SqType *t);
     SqStr sqx_json__encode(const void *p, bool pretty, const SqType *t);
     SqStr sqx_limits__files(const SqVec *read, const SqVec *write);
+    SqStr sqx_limits__network(const SqVec *listen, const SqVec *connect);
     SqStr sqx_native_compile(SqStr dir, SqStr code, SqVec *flags, SqVec *libs);
     SqStr sqx_native_compile_one(SqStr dir, SqStr code, SqVec *flags, SqVec *libs);
     SqStr sqx_native_machine(void);

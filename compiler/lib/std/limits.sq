@@ -1,4 +1,4 @@
-/// Give up files that the program will not need, once it knows which those are.
+/// Give up files and addresses that the program will not need, once it knows which it does.
 ///
 ///     import "std/env"
 ///     import "std/limits"
@@ -26,6 +26,26 @@ extern fn _files(read: Vec(str), write: Vec(str)) !alloc !fs -> str from "squid:
 pub fn files(read: Vec(str), write: Vec(str)) !alloc !fs -> Result(unit, LimitError) {
     let why = _files(read, write)
     if why == "" { .ok } else { .err(LimitError { message: why }) }
+}
+
+extern fn _network(listen: Vec(str), connect: Vec(str)) !alloc !net -> str from "squid:network"
+
+/// From here on, the program listens only on the ports in `listen`, where 0 is any free one, and connects only to the hosts in
+/// `connect`: `"example.com:443"`, `"127.0.0.1:5432"`, or `"*:443"` for every host. Both can be empty.
+/// `std/net`, `std/http` and `std/ws` do that. C code gets no connection of its own any more. What is open stays open. A second
+/// call is an error.
+pub fn network(listen: Vec(i64), connect: Vec(str)) !alloc !net -> Result(unit, LimitError) {
+    let why = _network(listen.map(|x| "${x}"), connect)
+    if why == "" { .ok } else { .err(LimitError { message: why }) }
+}
+
+test "a host has a port" {
+    assert(network([8080, 0], ["example.com:443", "[::1]:80", "*:25", "*"]).is_ok())
+    for x in ["example.com", "example.com:0", ":80", "https://example.com:443", "a b:1", "example.com:65536"] {
+        let .err(e) = network([], [x]) else { panic(x) }
+        assert(e.show().starts_with("connect: ${x}: "))
+    }
+    assert(network([-1], []).is_err() && network([65536], []).is_err())
 }
 
 test "a path has to be there" {

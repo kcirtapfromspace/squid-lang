@@ -27,6 +27,7 @@ static const char *native_frame(uintptr_t pc) {
 
 const SqTraceName sq_trace_names[] = {{0,0}};
 #include "squid.c"
+#include "dial.c"
 #include "gate.c"
 #include "confine.c"
 #include "native_modules.inc"

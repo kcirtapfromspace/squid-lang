@@ -60,6 +60,8 @@ static bool http_line(SqStr *out, const SqType *t, char *f, bool server) {
 static pthread_mutex_t http_pool_lock = PTHREAD_MUTEX_INITIALIZER;
 static CURL *http_pool[8];
 static int http_count;
+/// The connections in there are from when the program could reach what it could at this turn.
+static int http_pool_turn;
 
 typedef struct {
     CURL *curl;
@@ -118,6 +120,7 @@ static int64_t sqx_http__send(SqStr url, SqStr method, SqVec *headers, SqVec *bo
     struct curl_slist *list = NULL;
     long status = 0;
     int ms = net_ms(timeout);
+    const int turn = sq_net_turn;
     CURLcode rc = tls_start();
     CURL *c = NULL;
     if (rc) goto done;
@@ -145,6 +148,10 @@ static int64_t sqx_http__send(SqStr url, SqStr method, SqVec *headers, SqVec *bo
         list = next;
     }
     pthread_mutex_lock(&http_pool_lock);
+    if (turn != http_pool_turn) {
+        while (http_count) curl_easy_cleanup(http_pool[--http_count]);
+        http_pool_turn = turn;
+    }
     if (http_count) c = http_pool[--http_count];
     pthread_mutex_unlock(&http_pool_lock);
     if (!c) c = curl_easy_init();
@@ -191,13 +198,17 @@ static int64_t sqx_http__send(SqStr url, SqStr method, SqVec *headers, SqVec *bo
         }
     }
 #undef HTTP_SET
-    rc = curl_easy_perform(c);
+    TlsGate gate;
+    rc = tls_gate(&gate, c, NULL, ms);
+    if (!rc) rc = curl_easy_perform(c);
+    const char *why = tls_gate_done(&gate, c, rc);
+    if (!d.error) d.error = why;
     if (!rc) rc = curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
 done:
     if (c) {
         curl_easy_reset(c);
         pthread_mutex_lock(&http_pool_lock);
-        if (http_count < 8) {
+        if (http_count < 8 && turn == sq_net_turn) {
             http_pool[http_count++] = c;
             c = NULL;
         }

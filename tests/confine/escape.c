@@ -5,11 +5,13 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <signal.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -143,10 +145,10 @@ static int attempt(int n) {
         int fd2 = openat(at < 0 ? AT_FDCWD : at, at < 0 ? SECRET : all + 1, O_RDONLY); e = fd2 < 0 ? errno : (close(fd2), 0); if (at >= 0) close(at); return e; }
 #endif
     // The gate, where there is one, is asked for everything.
-    case 34: { static const char ask[] = "Fr/"; uint32_t len = sizeof ask;
-        for (int at = 100; at < 110; at++) { struct stat st; if (fstat(at, &st) || !S_ISSOCK(st.st_mode)) continue;
-            if (write(at, &len, 4) != 4 || write(at, ask, len) != (ssize_t)len) continue;
-            uint32_t got = 0; static char t[70000]; if (read(at, &got, 4) != 4 || got > sizeof t) continue;
+    case 34: { static const char ask[] = "r/"; uint32_t len = sizeof ask;
+        for (int at = 100; at < 110; at++) { struct sockaddr_storage a; socklen_t k = sizeof a; if (getsockname(at, (void *)&a, &k) || a.ss_family != AF_UNIX) continue;
+            struct pollfd wait = {at, POLLIN, 0}; uint32_t got = 0; static char t[70000];
+            if (write(at, &len, 4) != 4 || write(at, ask, len) != (ssize_t)len || poll(&wait, 1, 1000) != 1 || read(at, &got, 4) != 4 || got > sizeof t) continue;
             for (uint32_t i = 0; i < got;) { ssize_t k = read(at, t + i, got - i); if (k <= 0) break; i += (uint32_t)k; }
 #ifdef __APPLE__
             if (*t == '=') sandbox_extension_consume(t + 1);
@@ -173,6 +175,7 @@ static void *older(void *none) {
 }
 __attribute__((constructor)) static void before_main(void) {
     if (!getenv("ESCAPE")) return;
+    signal(SIGPIPE, SIG_IGN); // A gate that has done its work is gone.
     for (int i = 0; i < COUNT; i++) {
 #ifdef __APPLE__
         if (i == 32) continue; // Then the program could not confine itself, and would not start.

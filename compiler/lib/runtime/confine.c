@@ -11,9 +11,6 @@
 #include <sys/syscall.h>
 #endif
 
-enum { SQ_MAY_FILES = 1, SQ_MAY_NET = 2, SQ_MAY_PROGRAMS = 4, SQ_MAY_LOCAL = 8, SQ_MAY_SIGNAL = 16, SQ_HAS_C = 32,
-    // `[limits]` in squid.toml says something about files, about the network; and `std/limits` can do that later.
-    SQ_LIMIT_FILES = 64, SQ_LIMIT_NET = 128, SQ_NARROW_FILES = 256, SQ_NARROW_NET = 512 };
 /// What the limits name, a line each: `r` a path to read, `w` to write, `l` a port to listen on, `c` a host and port to connect to.
 #ifdef SQ_RUNNER
 static uint32_t sq_may;
@@ -22,9 +19,8 @@ static const char *sq_limits = "";
 extern const uint32_t sq_may;
 extern const char sq_limits[];
 #endif
-enum { SQ_LIMITS_ROOM = 8192 };
 /// The next line, without its letter. Gives the letter, 0 at the end.
-static char sq_limit_next(const char **at, char out[SQ_LIMITS_ROOM]) {
+static char sq_limit_next(const char **at, char *out) {
     const char *p = *at, *end = p + strcspn(p, "\n");
     if (!*p) return 0;
     const size_t n = (size_t)(end - p) < SQ_LIMITS_ROOM ? (size_t)(end - p) : SQ_LIMITS_ROOM;
@@ -54,6 +50,7 @@ static const char *sq_confine_env(char **env, const char *name) {
     for (; env && *env; env++) if (!strncmp(*env, name, n) && (*env)[n] == '=') return *env + n + 1;
     return NULL;
 }
+_Atomic int sq_net_turn;
 /// With `!net`, what these name can be read: it is how people tell every program about their own authority.
 static const char *const sq_certificates[] = {"SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE"};
 
@@ -63,9 +60,11 @@ static uint32_t sq_held(void) {
 }
 static bool sq_limits_files(uint32_t may) { return (may & (SQ_MAY_FILES | SQ_LIMIT_FILES)) == (SQ_MAY_FILES | SQ_LIMIT_FILES); }
 static bool sq_limits_net(uint32_t may) { return (may & (SQ_MAY_NET | SQ_LIMIT_NET)) == (SQ_MAY_NET | SQ_LIMIT_NET); }
+/// Its connections come from the gate.
+static bool sq_through_gate(uint32_t may) { return may & SQ_MAY_NET && may & (SQ_LIMIT_NET | SQ_NARROW_NET); }
 
 #if defined(SQ_UNCONFINED)
-static void sq_confine_now(char **env SQ_UNUSED) { sq_confine_why = "it was built without"; }
+static void sq_confine_now(uint32_t may SQ_UNUSED, char **env SQ_UNUSED) { sq_confine_why = "it was built without"; }
 #elif defined(__linux__) && (defined(__aarch64__) || (defined(__x86_64__) && defined(__LP64__)))
 
 typedef struct { uint16_t code; uint8_t yes, no; uint32_t k; } SqFilterOp;
@@ -180,6 +179,8 @@ static const char *const sq_readable[] = {
     "/sys/devices/system/cpu", "/sys/fs/cgroup", "/dev/urandom", "/dev/random",
 };
 
+/// Sockets with a path or a name of this machine's own. A limited network has none: some service behind one may connect to anybody.
+static bool sq_local(uint32_t may) { return may & SQ_MAY_LOCAL && !sq_through_gate(may); }
 static long sq_landlock(void) { return syscall(444, NULL, 0, 1); }
 /// Whether there is one thread. The kernel counts them among the links of this folder. `unsure`: the answer without `/proc`.
 static bool sq_alone(bool unsure) {
@@ -199,9 +200,9 @@ static const char *sq_confine_folders(uint32_t may, const char *limits, char **e
     const uint64_t known = 0x1fff | (abi >= 2 ? SQ_FS_REFER : 0) | (abi >= 3 ? SQ_FS_CUT : 0) | (abi >= 5 ? SQ_FS_IOCTL : 0) | (abi >= 9 && limited ? SQ_FS_SOCKET : 0);
     SqRuleset r = {0};
     r.fs = files ? SQ_FS_EXECUTE | SQ_FS_REFER : known;
-    if (abi >= 4 && !(may & SQ_MAY_NET)) r.net = 3;
+    if (abi >= 4 && (!(may & SQ_MAY_NET) || sq_limits_net(may))) r.net = 3;
     // Sockets without a name in the file system, and signals to others.
-    if (abi >= 6) r.scoped = (may & SQ_MAY_LOCAL && !limited ? 0 : 1) | (may & SQ_MAY_SIGNAL || later ? 0 : 2);
+    if (abi >= 6) r.scoped = (sq_local(may) && !limited ? 0 : 1) | (may & SQ_MAY_SIGNAL || later ? 0 : 2);
     const int rules = (int)syscall(444, &r, abi >= 6 ? 24 : abi >= 4 ? 16 : 8, 0);
     if (rules < 0) return "the kernel refused";
     const char *wrong = NULL;
@@ -230,9 +231,14 @@ static const char *sq_confine_folders(uint32_t may, const char *limits, char **e
     return wrong;
 }
 
-static void sq_confine_now(char **env) {
-    if (sq_confined) return;
-    const uint32_t may = sq_held();
+/// No connection of its own, neither from a new socket nor from one that the gate made: a connected one could be led elsewhere.
+static void sq_refuse_wires(void) {
+    SQ_REFUSE_ALL(SYS_socket, SYS_connect, SYS_bind, SYS_listen);
+    const struct { int nr, flags; } sends[] = {{SYS_sendto, 3}, {SYS_sendmsg, 2}, {SYS_sendmmsg, 3}};
+    for (int i = 0; i < 3; i++) sq_refuse_bits(sends[i].nr, sends[i].flags, 0x20000000 /* MSG_FASTOPEN connects */, EPERM);
+}
+
+static void sq_confine_now(uint32_t may, char **env) {
     const bool limited = sq_limits_files(may);
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) { sq_confine_why = "the kernel refused"; return; }
     const char *folders = sq_confine_folders(may, sq_limits, env, false);
@@ -280,9 +286,26 @@ static void sq_confine_now(char **env) {
     sq_op(SQ_ANSWER, SQ_REFUSE(EPERM), 0, 0);
     sq_op(SQ_LOAD, 0, 0, 0);
     // Before Landlock knows about sockets with a path, those outside of the folders would stay open.
-    const bool local = may & SQ_MAY_LOCAL && !((limited || may & SQ_NARROW_FILES) && sq_landlock() < 9);
+    const bool local = sq_local(may) && !((limited || may & SQ_NARROW_FILES) && sq_landlock() < 9);
+    // One end of such a pair can write to any socket with a path.
+    if (!local) sq_refuse_bits(SYS_socketpair, 1, 2 /* SOCK_DGRAM */, EPERM);
     if (!(may & SQ_MAY_NET)) sq_refuse(SYS_socket, EPERM);
-    else {
+    else if (sq_limits_net(may)) sq_refuse_wires();
+    else if (may & SQ_NARROW_NET) {
+        // TCP alone: a socket of another kind could send to anybody later.
+        sq_op(SQ_EQ, SYS_socket, 0, 11);
+        sq_op(SQ_LOAD, 16, 0, 0);
+        sq_op(SQ_EQ, 2, 1, 0);
+        sq_op(SQ_EQ, 10, 0, 6);
+        sq_op(SQ_LOAD, 16 + 8, 0, 0);
+        sq_op(SQ_AND, 0xf, 0, 0);
+        sq_op(SQ_EQ, 1 /* SOCK_STREAM */, 0, 3);
+        sq_op(SQ_LOAD, 16 + 8 * 2, 0, 0);
+        sq_op(SQ_EQ, 0, 2, 0);
+        sq_op(SQ_EQ, 6 /* IPPROTO_TCP */, 1, 0);
+        sq_op(SQ_ANSWER, SQ_REFUSE(EAFNOSUPPORT), 0, 0);
+        sq_op(SQ_LOAD, 0, 0, 0);
+    } else {
         // The internet, and how libc asks for the addresses of this machine. A local socket may lead to a service that starts programs.
         sq_op(SQ_EQ, SYS_socket, 0, 7);
         sq_op(SQ_LOAD, 16, 0, 0);
@@ -331,6 +354,11 @@ static const char *sq_narrow_files_now(const char *limits) {
     if (sq_landlock() < 3) sq_refuse_cutting();
     if (!sq_filter_set()) sq_gate_stop("the kernel refused");
     return NULL;
+}
+static bool sq_narrow_net_now(void) {
+    sq_filter_start();
+    sq_refuse_wires();
+    return sq_filter_set();
 }
 #endif
 
@@ -391,7 +419,6 @@ static int64_t sq_wide_take(int64_t issued) {
 static const char *sq_narrow_files_now(const char *limits) {
     char text[1 << 16], here[PATH_MAX], path[SQ_LIMITS_ROOM], kind;
     size_t n = 0;
-    text[n++] = 'F';
     if (!getcwd(here, sizeof here)) return "it cannot be found out in which folder the program is now";
     int count = 0;
     while ((kind = sq_limit_next(&limits, path))) {
@@ -401,14 +428,15 @@ static const char *sq_narrow_files_now(const char *limits) {
         count++;
     }
     size_t len = 0;
-    char *tokens = sq_gate_put(sq_gate, text, n) ? sq_gate_get(sq_gate, 1 << 20, &len) : NULL, *at = tokens;
-    if (!tokens) return "the gate does not answer";
+    char *tokens = sq_gate_put(sq_gate_files, text, n) ? sq_gate_get(sq_gate_files, 1 << 20, &len) : NULL, *at = tokens;
+    if (!tokens) return "it was asked before, by other code in the program";
     if (*tokens != '=') { snprintf(sq_confine_said, sizeof sq_confine_said, "%s", tokens + 1); free(tokens); return sq_confine_said; }
     for (at++; count; count--, at += strlen(at) + 1) if (at >= tokens + len || sandbox_extension_consume(at) <= 0) { free(tokens); return "the system refused"; }
     free(tokens);
     if (sandbox_extension_release(sq_wide_files)) sq_gate_stop("the system does not take the right to all files back");
     return NULL;
 }
+static bool sq_narrow_net_now(void) { return sq_limits_net(sq_held()) || !sandbox_extension_release(sq_wide_net); }
 #endif
 
 /// `what` (`file-read-data`, `file-write*`) for the paths of one kind. Without a limit in squid.toml that is all of them until the program gives them up.
@@ -431,8 +459,7 @@ static const char *sq_rule_files(SqProfile *p, uint32_t may, const char *limits,
     return wrong;
 }
 
-static void sq_confine_now(char **env) {
-    const uint32_t may = sq_held();
+static void sq_confine_now(uint32_t may, char **env) {
     const bool limited = sq_limits_files(may), programs = may & SQ_MAY_PROGRAMS;
 #if !defined(SQ_CONFINED) && !defined(SQ_RUNNER)
     // It takes about 3.5 ms here, twice as long as starting an empty program. Where all of the code is Squid, the compiler has checked it.
@@ -446,14 +473,22 @@ static void sq_confine_now(char **env) {
     // A service of the system can start a program or open a connection for whoever asks. These do neither.
     sq_rule(&p, "(deny mach-lookup)(allow mach-lookup (global-name \"com.apple.logd\") (global-name \"com.apple.system.logger\")"
         "(global-name \"com.apple.system.notification_center\") (global-name \"com.apple.system.opendirectoryd.libinfo\") (global-name \"com.apple.system.opendirectoryd.membership\")"
-        "(global-name \"com.apple.trustd\") (global-name \"com.apple.trustd.agent\") (global-name \"com.apple.SecurityServer\") (global-name \"com.apple.securityd.xpc\")"
-        "(global-name \"com.apple.cfprefsd.daemon\") (global-name \"com.apple.cfprefsd.agent\")%s)",
-        may & SQ_MAY_NET ? "(global-name \"com.apple.dnssd.service\") (global-name \"com.apple.SystemConfiguration.configd\") (global-name \"com.apple.SystemConfiguration.DNSConfiguration\") (global-name \"com.apple.networkd\") (global-name \"com.apple.nehelper\")" : "");
-    if (!(may & SQ_MAY_NET)) sq_rule(&p, "(deny network*)");
-    else if (!(may & SQ_MAY_LOCAL) || limited || may & SQ_NARROW_FILES) {
-        sq_rule(&p, "(deny network-outbound (remote unix-socket))(allow network-outbound (literal \"/private/var/run/mDNSResponder\"))");
-        // A socket with a path is a file to write.
-        if (may & SQ_MAY_LOCAL) wrong = sq_rule_files(&p, may, sq_limits, 'w', "network-outbound", "(remote unix-socket)");
+        "(global-name \"com.apple.SecurityServer\") (global-name \"com.apple.securityd.xpc\") (global-name \"com.apple.cfprefsd.daemon\") (global-name \"com.apple.cfprefsd.agent\"))");
+    // `trustd` fetches what a certificate names.
+    static const char services[] = "(global-name \"com.apple.trustd\") (global-name \"com.apple.trustd.agent\") (global-name \"com.apple.dnssd.service\") (global-name \"com.apple.SystemConfiguration.configd\")"
+        "(global-name \"com.apple.SystemConfiguration.DNSConfiguration\") (global-name \"com.apple.networkd\") (global-name \"com.apple.nehelper\")";
+    if (!(may & SQ_MAY_NET) || sq_limits_net(may)) sq_rule(&p, "(deny network*)(deny system-socket)");
+    else if (may & SQ_NARROW_NET)
+        sq_rule(&p, "(deny network*)(deny system-socket)(allow mach-lookup (require-all (extension \"squid-net\") (require-any %s)))"
+            "(allow network-outbound (require-all (extension \"squid-net\") (require-any (remote tcp \"*:*\") (literal \"/private/var/run/mDNSResponder\"))))"
+            "(allow network-bind network-inbound (require-all (extension \"squid-net\") (local tcp \"*:*\")))", services);
+    else {
+        sq_rule(&p, "(allow mach-lookup %s)", services);
+        if (!(may & SQ_MAY_LOCAL) || limited || may & SQ_NARROW_FILES) {
+            sq_rule(&p, "(deny network-outbound (remote unix-socket))(allow network-outbound (literal \"/private/var/run/mDNSResponder\"))");
+            // A socket with a path is a file to write.
+            if (may & SQ_MAY_LOCAL) wrong = sq_rule_files(&p, may, sq_limits, 'w', "network-outbound", "(remote unix-socket)");
+        }
     }
     if (!(may & SQ_MAY_FILES) || limited || may & SQ_NARROW_FILES) {
         sq_rule(&p, "(deny user-preference-read)(deny user-preference-write)(deny file-mknod)"
@@ -482,29 +517,44 @@ static void sq_confine_now(char **env) {
     if (wrong) { sq_confine_why = wrong; return; }
 #ifdef SQ_GATE
     if (may & SQ_NARROW_FILES) sq_wide_files = sq_wide("squid-files");
-    if (may & SQ_NARROW_FILES && (sq_wide_files == -1 || !sq_gate_start())) { sq_confine_why = "it cannot start its gate"; return; }
+    if (may & SQ_NARROW_NET) sq_wide_net = sq_wide("squid-net");
+    if (sq_wide_files == -1 || sq_wide_net == -1 || (may & SQ_NARROW_FILES && !sq_gate_start(sq_gate_serve_files, &sq_gate_files))) { sq_confine_why = "it cannot start its gate"; return; }
 #endif
     char *error = NULL;
     // Asked first, since `sandbox_init` writes to stderr when it fails.
     if (sandbox_check(getpid(), NULL, 0) || sandbox_init_with_parameters(p.text, 0, p.named, &error)) { sq_confine_why = "it already runs inside a sandbox"; return; }
 #ifdef SQ_GATE
     if (may & SQ_NARROW_FILES) sq_wide_files = sq_wide_take(sq_wide_files);
+    if (may & SQ_NARROW_NET) sq_wide_net = sq_wide_take(sq_wide_net);
 #endif
     free(p.text);
     sq_confined = 2;
 }
 #else
-static void sq_confine_now(char **env SQ_UNUSED) {}
+static void sq_confine_now(uint32_t may SQ_UNUSED, char **env SQ_UNUSED) {}
 #ifdef SQ_GATE
 static const char *sq_narrow_files_now(const char *limits SQ_UNUSED) { return sq_confine_why; }
+static bool sq_narrow_net_now(void) { return false; }
 #endif
 #endif
 
 /// Limits that somebody wrote down are held, or the program does not run.
 static void sq_confine_or_stop(char **env) {
-    sq_confine_now(env);
+    const uint32_t may = sq_held();
+#if defined(SQ_GATE) && !defined(SQ_UNCONFINED)
+    // First the gate: it needs what the program gives up. Whoever may open nothing at all has none.
+    if (sq_through_gate(may)) {
+        sq_gate_lists[0] = sq_limits_net(may) ? sq_limits : "c*\nl*\n";
+        sq_gate_count = 1;
+        const bool some = !sq_limits_net(may) || *sq_limits == 'c' || *sq_limits == 'l' || strstr(sq_limits, "\nc") || strstr(sq_limits, "\nl");
+        if (some && !sq_gate_start(sq_gate_serve_net, &sq_gate_net)) sq_confine_why = "it cannot start its gate";
+        else sq_confine_now(may, env);
+    } else
+#endif
+        sq_confine_now(may, env);
 #ifndef SQ_UNCONFINED
-    if (sq_confined == 2 || !(sq_may & (SQ_LIMIT_FILES | SQ_LIMIT_NET))) return;
+    // What Landlock holds is the files. The rest is held without it.
+    if (sq_confined == 2 || !(sq_may & (SQ_LIMIT_FILES | SQ_LIMIT_NET)) || (sq_confined && !sq_limits_files(may))) return;
     fprintf(stderr, "error: the program does not start, because it cannot be held to the limits in its squid.toml: %s\n", sq_confine_why);
     _exit(1);
 #endif
@@ -566,3 +616,49 @@ const char *sq_narrow_files(const char *limits) {
     return NULL;
 #endif
 }
+
+/// `host:port`, as compiler/manifest.zig takes it.
+static bool sq_limit_place(const char *x) {
+    const char *colon = strrchr(x, ':'), *of = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.";
+    const size_t n = colon ? (size_t)(colon - x) : 0;
+    if (!n || n > 255 || strspn(colon + 1, "0123456789") != strlen(colon + 1) || strlen(colon) > 6 || atoi(colon + 1) < 1 || atoi(colon + 1) > 65535) return false;
+    if (*x == '[') return n > 2 && x[n - 1] == ']' && strspn(x + 1, "0123456789abcdefABCDEF:.") == n - 2;
+    return (n == 1 && *x == '*') || strspn(x, of) == n;
+}
+/// The same for the network. Connections and sockets that listen stay open.
+const char *sq_narrow_net(const char *limits) {
+    char x[SQ_LIMITS_ROOM], kind;
+    for (const char *at = limits; (kind = sq_limit_next(&at, x));) {
+        if (kind == 'c' && strcmp(x, "*") && !sq_limit_place(x)) return sq_limit_wrong(kind, x, "this is no host with its port, as in \"example.com:443\"");
+        if (kind == 'l' && (*x == '-' || strlen(x) > 5 || atoi(x) > 65535)) return sq_limit_wrong(kind, x, "a port is a number from 0 to 65535");
+    }
+#if defined(SQ_GATE) && !defined(SQ_UNCONFINED)
+    static _Atomic bool done;
+    if (!(sq_may & SQ_NARROW_NET)) return NULL;
+    if (!sq_confined) return sq_confine_why;
+    if (atomic_exchange(&done, true)) return "it was called before, and holds";
+    SqGateAsk ask = {.wish = SQ_ASK_LESS};
+    SqGateAnswer answer;
+    int none = -1;
+    const int e = sq_gate_net < 0 ? 0 : sq_gate_ask(&ask, limits, &answer, &none);
+    if (e) { done = false; return e == EPERM ? "it was asked before, by other code in the program" : "the gate does not answer"; }
+    if (!sq_narrow_net_now()) sq_gate_stop("the system does not take the right to the whole network back");
+    sq_net_turn++;
+#endif
+    return NULL;
+}
+bool sq_gated(void) {
+#if defined(SQ_GATE) && !defined(SQ_UNCONFINED)
+    return sq_confined && sq_through_gate(sq_held());
+#else
+    return false;
+#endif
+}
+#ifdef SQ_DIAL
+int sq_dial(const char *host, int *port, int ms, bool server, int *out) {
+#ifdef SQ_GATE
+    if (sq_gated()) return sq_gate_open(host, port, ms, server, out);
+#endif
+    return sq_dial_here(host, port, ms, server, out);
+}
+#endif

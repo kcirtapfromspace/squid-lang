@@ -185,16 +185,18 @@ trust the declarations themselves. No list of effects can check what the C code 
 a program starts, it gives up what its `main` does not mention, and C code cannot get it back. See
 [held to its signature](../confinement.md).
 
-If `main` says `!fs`, that is every file, for C code too. The program's `squid.toml` can name the few that it needs.
+If `main` says `!fs`, that is every file, and `!net` is every address, for C code too. The program's `squid.toml` can name the few that it needs.
 
 ```toml
 [limits]
 read = ["fares.txt"]
 write = ["receipts"]
+connect = ["bank.example:443"]
 ```
 
-If one of these is not there, or the kernel cannot hold the program to them, it does not start. What only the
-arguments tell can be limited later, with [`std/limits`](../confinement.md#less-than-every-file).
+If one of the files is not there, or the kernel cannot hold the program to them, it does not start. C code gets no connection at all then: the
+program's own go through `std/net`, `std/http` and `std/ws`. What only the
+arguments tell can be limited later, with [`std/limits`](../confinement.md#less-than-every-file-and-every-address).
 
 ## Looking at the C
 

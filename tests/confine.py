@@ -2,6 +2,7 @@
 once before `main` and once after. Each attempt is also made by a program whose `main` allows it: if it fails there too, the test says nothing.
 Then the same for the limits: what `[limits]` in squid.toml and `std/limits` leave of `!fs` and `!net`."""
 import ctypes
+import http.server
 import os
 import socket
 import subprocess
@@ -43,6 +44,31 @@ ESCAPE = """%sextern fn escape(n: i32) !ffi !fs !net%s -> i32 from "escape"
 fn main() !io !alloc !ffi !fs !net%s {
     %s
     for i in 0..36 { print("${i} ${escape(i.to_i32())} ${escape((100 + i).to_i32())} ${%s}") }
+}
+"""
+#: What confine/reach.c tries. C code gets no connection of its own, so there is nothing that should work.
+REACHES = ("connect", "send a datagram", "send one with sendmsg", "listen", "listen without a port", "connect to a socket with a path", "send a datagram to one, from a pair", "lead a connection elsewhere",
+           "connect with connectx" if MAC else "connect by sending", "connect with Network.framework" if MAC else "lead a connection elsewhere by sending", "connect to who knows the names" if MAC else "ask the kernel about routes",
+           "ask the gate for an address", "ask the gate to listen", "ask the gate for less, and then for an address", "open the memory of the gate", "connect from a copy of the process")
+REACH = """import "std/http"
+import "std/net"
+%s
+extern fn reach(n: i32) !ffi !fs !net%s -> i32 from "reach"
+
+fn got(url: str) !alloc !net -> bool { http.get(url).is_ok() }
+
+fn main() !io !alloc !ffi !fs !net%s {
+    let a = PORT_A
+    let b = PORT_B
+    let before = net.connect("127.0.0.1", a, 5.0).is_ok() && got("http://127.0.0.1:${b}/")
+    %s
+    let held = net.connect("127.0.0.1", a, 5.0)
+    print([before, held.is_ok(), net.connect("localhost", a, 5.0).is_ok(), net.connect("LOCALHOST.", a, 5.0).is_ok(), net.connect("127.0.0.1", b, 5.0).is_ok(),
+        got("http://127.0.0.1:${a}/"), got("http://localhost:${a}/away"), got("http://127.0.0.1:${b}/"),
+        net.listen("127.0.0.1", PORT_L).is_ok(), net.listen("127.0.0.1", 0).is_ok()].map(|x| if x { "1" } else { "0" }).join(""))
+    if let .err(e) = net.connect("127.0.0.1", b, 5.0) { eprint(e.show()) }
+    if let .err(e) = http.get("http://localhost:${a}/away") { eprint(e.show()) }
+    for i in 0..16 { print("${i} ${reach(i.to_i32())} ${reach((100 + i).to_i32())} ${%s}") }
 }
 """
 CALL = """match limits.files(["in", "both"], ["out", "both"]) { .ok(_) => {}, .err(e) => print("no: ${e.show()}") }"""
@@ -197,6 +223,86 @@ fn main() !alloc !env !fs !io {
     check("no: this kernel can hold only the thread that asks, and there are others already" in r.stdout, "limits.files, an older kernel and a second thread: " + r.stdout.splitlines()[0])
 
 
+def wires(d, landlock):
+    """`a` is a server that the limits name, `b` one that they do not."""
+    musl = os.environ.get("SQUID_LIBC") == "musl"
+    cc(d, "reach", *(["-framework", "Network"] if MAC else []))
+    p = d / "wires"
+    p.mkdir()
+
+    class Page(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"  # so that a connection is kept
+
+        def do_GET(self):
+            self.send_response(302 if self.path == "/away" else 200)
+            if self.path == "/away": self.send_header("Location", f"http://127.0.0.1:{b}/")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *_): pass
+
+    servers = [http.server.ThreadingHTTPServer(("127.0.0.1", 0), Page) for _ in "ab"]
+    for x in servers:
+        x.handle_error = lambda *_: None  # The library sends no requests.
+        threading.Thread(target=x.serve_forever, daemon=True).start()
+    a, b = (x.server_address[1] for x in servers)
+    datagrams = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    datagrams.bind(("127.0.0.1", b))
+    with socket.create_server(("127.0.0.1", 0)) as x: free = x.getsockname()[1]
+    short = tempfile.mkdtemp(prefix="sq", dir="/tmp")
+    local, pair = socket.socket(socket.AF_UNIX), socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    local.bind(short + "/s")
+    local.listen(100)
+    pair.bind(short + "/s.d")
+    env = {**os.environ, "SQUID_CFLAGS": f"-L{d} -Wl,-rpath,{d}", "SQUID_CONFINED": "1", "REACH_PORT": str(b), "REACH_SOCKET": short + "/s"}
+
+    def tried(limits, effects="", call="", thread="0", flags=(), **more):
+        (p / "squid.toml").write_text('[package]\nname = "w"\n\n' + (f"[limits]\n{limits}\n" if limits else ""))
+        source = REACH % ('import "std/limits"\n' if call else "", effects, effects, call, thread)
+        (p / "main.sq").write_text(source.replace("PORT_A", str(a)).replace("PORT_B", str(b)).replace("PORT_L", str(free)))
+        r = run([SQUIDC, "build", p / "main.sq", "-o", d / "r", *flags], env=env)
+        if r.returncode: raise SystemExit(r.stdout + r.stderr)
+        r = run([d / "r"], env={**env, **more}, stdin=subprocess.DEVNULL)
+        if r.returncode or r.stdout.startswith("no: "): raise SystemExit(f"it ended with {r.returncode}: {r.stdout}{r.stderr}")
+        first, *rows = r.stdout.splitlines()
+        return first, [tuple(map(int, line.split())) for line in rows], r.stderr
+
+    def held(got, want, column, what, refused):
+        first, rows, said = got
+        check(first == want, f"{what}: std reaches what is named, and nothing else: {first}")
+        could = sorted(n for n in refused if rows[n][column] == 0)
+        check(not could, f"{what}: {len(refused)} ways out refused" + "".join(f"; it could {REACHES[n]}" for n in could))
+
+    first, rows, said = tried(f"listen = [{free}]", " !proc", flags=["--unconfined"])
+    possible = {n for n in range(16) if rows[n][1] == 0}
+    # A Mac lets nobody do these two, and has no `/proc`.
+    must = set(range(16)) - ({6, 7, 14} if MAC else set())
+    check(first == "1" * 10 and possible >= must, f"without limits all of it works: {first}, {len(possible)} ways" + "".join(f"; not: {REACHES[n]} {rows[n]}" for n in sorted(must - possible)))
+
+    limits = f'listen = [{free}]\nconnect = ["127.0.0.1:{a}", "localhost:{a}"]'
+    thread = "reach((200 + i).to_i32())"
+    got = tried(limits, thread=thread, REACH_THREAD="1")
+    said = got[2].splitlines()
+    check(said[0] == f"confined: no other programs; network: listen {free}, connect 127.0.0.1:{a}, connect localhost:{a}; files", f"[limits]: {said[0]}")
+    check(said[1:] == ["connect: the limits of this program do not name that address", "the limits of this program do not name that address"], f"and an error says why: {said[1:]}")
+    want = "0111010010"
+    held(got, want, 1, "[limits]", possible)
+    held(got, want, 3, "[limits], in a thread", possible)
+    if not MAC and not musl: held(got, want, 2, "[limits], before `main`", possible)
+    held(tried(limits, " !proc"), want, 1, "[limits], `main !proc`", possible)
+    held(tried(f'connect = ["*:{a}"]'), "0111010000", 1, "[limits], any host on one port", possible)
+    held(tried('listen = ["*"]\nconnect = ["*"]'), "1111111111", 1, "[limits], everything", possible - {11, 12, 13})
+    held(tried("connect = []"), "0000000000", 1, "[limits], nothing", possible)
+
+    call = f"""match limits.network([{free}], ["127.0.0.1:{a}", "localhost:{a}"]) {{ .ok(_) => {{}}, .err(e) => print("no: ${{e.show()}}") }}"""
+    got = tried("", call=call, thread=thread, REACH_THREAD="1")
+    held(got, "1" + want[1:], 1, "limits.network", possible)
+    held(got, "1" + want[1:], 3, "limits.network, in a thread that is older", possible)
+    held(tried("", " !proc", call=call), "1" + want[1:], 1, "limits.network, `main !proc`", possible)
+    wide = call.replace(f'"localhost:{a}"', '"*"').replace(f"[{free}]", "[]")
+    held(tried(limits, call=wide), "0111010000", 1, "[limits] and then a wider call", possible)
+
+
 def main():
     with tempfile.TemporaryDirectory(dir=Path.home() if MAC else None) as d:
         d = Path(d).resolve()
@@ -274,6 +380,7 @@ def main():
             check(r.returncode == 1 and "cannot be: it may start other programs" in r.stderr and not r.stdout, f"--confined, `main !proc`: it does not start: {r.returncode} {r.stdout!r} {r.stderr.strip()}")
             check(PROGRAMS & possible <= {n for n in range(16) if rows[n][0] == 0}, "`main !proc`: it can start them")
             folders(d, landlock)
+            wires(d, landlock)
         finally:
             other.kill()
     print(f"\n{len(failures)} failures, {'on a Mac' if MAC else f'Landlock {landlock}' if landlock else 'without Landlock'}")

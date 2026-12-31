@@ -39,9 +39,9 @@ On Linux, the kernel can refuse signals to others from version 6.12 on.
 `!alloc`, `!env`, `!panic`, `!io`, `!time`, `!rand`, `!thread` and `!ffi` are matters of the compiler alone. A program without `!time` whose C code asks for the
 time gets it, and C code can always read the environment. So can another program that yours starts: it inherits all variables, and `Command.env` only adds to them or replaces those that it names. And `!ffi` gives C nothing: a wrapper for a library that reads files has to say `!fs` as well, or it will not work.
 
-## Less than every file
+## Less than every file and every address
 
-`!fs` is every file. A program that needs two folders can say so in its `squid.toml`:
+`!fs` is every file and `!net` every address. A program that needs two folders and one server can say so in its `squid.toml`:
 
 ```toml
 [package]
@@ -50,6 +50,8 @@ name = "till"
 [limits]
 read = ["fares.txt", "/etc/till"]
 write = ["receipts"]
+listen = [8080]
+connect = ["bank.example:443"]
 ```
 
 What only the arguments tell is limited once they are read:
@@ -58,28 +60,45 @@ What only the arguments tell is limited once they are read:
 import "std/env"
 import "std/limits"
 
-fn main() !alloc !env !fs !io -> Result(unit) {
+fn main() !alloc !env !fs !io !net -> Result(unit) {
     limits.files(env.args(), [])?
-    print("from here on, only what the arguments name can be read")
+    limits.network([], ["bank.example:443"])?
+    print("from here on, only what the arguments name can be read, and one server reached")
     .ok
 }
 ```
 
-A name is a file, or a folder with all that is in it. Names without a `/` in front count from the folder in which the program is started. If one of
-`read` and `write` is there, the other is empty when it is missing; `["/"]` is everything. `write` alone does not let the program read what it wrote.
-Where both ways are used, what both allow is left. Neither can be taken back, by nobody in the program, nor by the programs that it starts.
+| | |
+|---|---|
+| `read`, `write` | files, or folders with all that is in them. Without a `/` in front they count from the folder in which the program is started. `["/"]` is everything |
+| `listen` | ports. 0 is any that is free; `["*"]`, in `squid.toml`, every one |
+| `connect` | hosts with a port: `"bank.example:443"`, `"127.0.0.1:5432"`, `"[::1]:5432"`; `"*:443"` is that port of every host, `"*"` everything |
 
-| | `[limits]` in `squid.toml` | `limits.files` |
+`read` and `write` belong together, and so do `listen` and `connect`: if one of the two is there, the other is empty when it is missing. `write` alone does not let the program read what it wrote.
+Where both ways are used, what both allow is left. Nobody in the program can take that back, nor can a program that it starts.
+
+| | `[limits]` in `squid.toml` | `std/limits` |
 |---|---|---|
 | Holds from | the start: with glibc before the libraries run their own start code, with musl and on a Mac after that | its return, for every thread, also those that were there before |
-| Something named is not there | the program does not start | an error, and nothing has changed |
+| Something is written wrongly | the program is not built | an error, and nothing has changed |
+| A file or folder is not there | the program does not start | an error, and nothing has changed |
 | The kernel cannot hold it | the program does not start, `--confined` or not | an error, and nothing has changed |
-| What was open before | does not exist | stays open |
+| What was open before | there is nothing yet | stays open |
 | Programs that it may start | are held to the same | are held to the same if they are started later |
 
-What a limit on files covers: to read, list, write, make, move, link, cut and delete, by whatever name, over symbolic links and `..` too. If `write` is not everything, then also to change
-modes, owners, times and attributes; on Linux nobody in the program can do that any more, not even in the folders to write. A socket with a path counts as a file to write.
-What it does not cover:
+### Who holds what
+
+| | Linux | macOS | Held by |
+|---|---|---|---|
+| `read`, `write` | Landlock, and seccomp for modes, owners, times and attributes | the sandbox | the kernel |
+| No connection but those that the gate makes | seccomp | the sandbox | the kernel |
+| `listen`, `connect`: only the ports and hosts that are named | the gate | the gate | **our own code**, in another process |
+
+No kernel knows the names of hosts. So a program with a limited network has a second process beside it, its **gate**. The gate looks up the name, compares it with the list, connects, and hands the open connection over.
+The program itself cannot connect, listen or look up a name any more, and that is what the kernel holds. Which hosts the gate serves is decided by [280 lines of C](../compiler/lib/runtime/gate.c). It started before any
+limit did, takes nothing from the program but a name and a port, is held to the network itself, and ends with the program.
+
+### What a limit on files does not cover
 
 - What is listed under [what it can still read](#what-it-can-still-read) stays readable. On a Mac also the names in the working folder, without which `getcwd` fails.
 - Whether a file exists, how large it is and whom it belongs to can be seen everywhere.
@@ -88,8 +107,21 @@ What it does not cover:
 - To start a program is to read it. Those in `/usr`, `/bin` and `/sbin` can be started, others have to be named under `read`.
 - Whoever may write everywhere can leave something for another program to run.
 
-Linux needs Landlock for this (5.13 or later, not switched off). `limits.files` needs Linux 5.19; before 7.0, call it before the first thread is started, or it gives an error. Before 6.2, nobody in the program
-can cut a file by its name, and before 7.1 it cannot use a socket with a path at all.
+If `write` is not everything, nobody in the program can change modes, owners, times and attributes on Linux, not even in the folders to write. A socket with a path counts as a file to write.
+
+### What a limit on the network does not cover
+
+- **A host that is named is open for everything.** Whoever may send to `api.example:443` can send a secret there, and if other people have accounts at the same host, also to them.
+- A host is a name, not a person: who answers for the name in the network's own list of names, or can write to `/etc/hosts`, decides where the connection goes. TLS says who is there, as always.
+- What is asked for by name has to be named by name. `"localhost:5432"` does not open `127.0.0.1`. A redirect to a host that is not named fails.
+- It is TCP alone, and only through `std/net`, `std/http` and `std/ws`. **C code gets no connection**, and neither does a program that is started. On Linux, C code loses all but TCP already at the start of a
+  program that calls `limits.network` later. A proxy that the environment names is not used, and sockets with a path are closed.
+- On a Mac, a library that does much when it is loaded can break the gate, because the system does not allow every process to be doubled. Then there are no connections.
+
+### Which kernels
+
+Files need Linux 5.13 with Landlock switched on, `limits.files` Linux 5.19. Before 7.0, that has to be called before the first thread is started, or it gives an error. Before 6.2, nobody in the program
+can cut a file by its name, and before 7.1 it cannot use a socket with a path at all. A limit on the network alone needs no Landlock.
 
 ## What it can still read
 
@@ -114,7 +146,6 @@ would; `SQUID_CONFINED=1` says why. `--unconfined` leaves it all out.
 
 - **It holds the program, not the package.** If `main` says `!net` and `!fs`, C code in any package has both. In Squid code the compiler keeps each package to
   what `squid.toml` allows it, and `squidc add` writes that down when a package is added.
-- **`!net` is every address.**
 - What the program was given at its start, such as an open file or a socket as standard input, stays usable.
 - It is a second wall. The first is that there is no such code in the program.
 
@@ -136,5 +167,6 @@ So it costs a moment at the start. In the servers, the difference is smaller tha
 ## How it is tested
 
 `tests/confine.py` links a [hostile library](../tests/confine/hostile.c) that tries 16 things, once when it is loaded and once later, from programs with four different signatures. Each
-attempt is also made with nothing held, because one that never works proves nothing. [Another](../tests/confine/escape.c) does the same with 31 ways around the limits on files. [`evals/supply`](../evals/supply/README.md) asks the larger question: a package turns
+attempt is also made with nothing held, because one that never works proves nothing. [Another](../tests/confine/escape.c) does the same with 31 ways around a limit on files, and [a third](../tests/confine/reach.c)
+with 15 around one on the network: before `main`, after it, from a thread that is older than the limit, and from programs that may start others. [`evals/supply`](../evals/supply/README.md) asks the larger question: a package turns
 hostile, what gets out?

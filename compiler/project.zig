@@ -126,6 +126,7 @@ pub const runtime_c = @embedFile("lib/runtime/squid.c");
 pub const trace_c = @embedFile("lib/runtime/trace.c");
 pub const profile_c = @embedFile("lib/runtime/profile.c");
 pub const confine_c = @embedFile("lib/runtime/confine.c");
+pub const dial_c = @embedFile("lib/runtime/dial.c");
 pub const gate_c = @embedFile("lib/runtime/gate.c");
 
 fn lib(name: []const u8) ?Lib {
