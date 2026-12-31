@@ -492,11 +492,17 @@ fn App.cmd_build(mut self) !alloc !env !fs !io !panic !proc {
     }
     if fs.is_dir(out) { fatal("cannot write ${out}: it is a folder") }
     let bin = self.compile(mut f, codegen.Options {})
-    if let .err(e) = fs.copy(bin, out) { cannot_write(out, e) }
+    // A new file that takes the place of the old one. If a program runs and its file is written into, a Mac ends it, and the new one too.
+    let fresh = "${out}.${proc.pid()}"
+    if let .err(e) = fs.copy(bin, fresh) { cannot_write(out, e) }
     if !self.target.is_wasm() {
-        ensure(fs.make_executable(out))
+        ensure(fs.make_executable(fresh))
         // Others too, as far as the umask lets them.
-        let _ = proc.run(["chmod", "--", "+x", out])
+        let _ = proc.run(["chmod", "--", "+x", fresh])
+    }
+    if let .err(e) = fs.rename(fresh, out) {
+        let _ = fs.remove(fresh)
+        cannot_write(out, e)
     }
     if self.target == .web { wasm.write_web_files(f.s, out) }
     eprint(f.p.short(out))
