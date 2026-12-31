@@ -1503,6 +1503,32 @@ def test_hangs_and_protocol(tmp, env):
             s.close()
 
 
+LIMITED = r"""
+import "std/env"
+import "std/postgres"
+
+fn main() !alloc !db !env !fs !io !net {
+    for url in env.args() {
+        match postgres.open(url) {
+            .ok(db) => print(db.query_one<i64>("select 42", []).is_ok())
+            .err(e) => print(e.show().replace("\n", " "))
+        }
+    }
+}
+"""
+
+
+def test_limits(tmp, env, connect, *cases):
+    """A program that may connect to `connect` alone, once by the same compiler's C and once by its machine code. `cases`: an address, and what comes of it."""
+    p = tmp / "limited"
+    p.mkdir(exist_ok=True)
+    (p / "squid.toml").write_text(f'[package]\nname = "limited"\n\n[limits]\nread = ["/"]\nconnect = ["{connect}"]\n')
+    (p / "main.sq").write_text(LIMITED)
+    for native in ("yes", "no"):
+        out = run_squid(p / "main.sq", [url for url, _ in cases], dict(env, SQUID_NATIVE=native), sanitize=False).splitlines()
+        assert len(out) == len(cases) and all(want in got for got, (_, want) in zip(out, cases)), (native, out)
+
+
 def main():
     # Debian does not put them in PATH.
     os.environ["PATH"] = os.pathsep.join([os.environ["PATH"], *sorted(glob.glob("/usr/lib/postgresql/*/bin"), reverse=True)])
@@ -1535,6 +1561,14 @@ def main():
             main_sq.write_text(MAIN_SUITE.replace("@SLEEP@", f"{0.08 * STRETCH}").replace("@LIMIT@", f"{1.8 * STRETCH}"))
             out = run_squid(main_sq, [url], env, sanitize=True)
             assert "main suite ok" in out, out
+
+            # A limited program. A Mac knows one host by its name, and the server listens on one address.
+            no = "only at `localhost`" if sys.platform == "darwin" else "Permission denied"
+            local = f"postgres://pgtest@localhost:{port}/postgres"
+            test_limits(tmp, env, f"localhost:{port}", (local, "true"), (f"postgres://pgtest@localhost:{port + 1}/postgres", no))
+            if sys.platform != "darwin":
+                test_limits(tmp, env, f"127.0.0.1:{port}", (url, "true"), (local, no), (f"postgres://pgtest@localhost,127.0.0.1:{port}/postgres", "true"),
+                            (f"postgres://pgtest@%2Ftmp:{port}/postgres", "no sockets with a path"), (f"postgres:///postgres?user=pgtest", "no sockets with a path"))
 
             # 3. Stopped server and its return (under --sanitize).
             restart_sq = tmp / "restart.sq"
@@ -1602,6 +1636,11 @@ def main():
                 auth_sq.write_text(AUTH_TLS_PROG)
                 out = run_squid(auth_sq, [ok_url, bad_pw_url, bad_host_url], env, sanitize=True)
                 assert "AUTH_TLS_OK" in out, out
+                if sys.platform != "darwin":
+                    # The name that TLS looks at stays the one in the URL, though libpq believes to talk to another address.
+                    by_name = ok_url.replace("hostaddr=127.0.0.1&", "")
+                    test_limits(tmp, env, f"localhost:{tls_port}", (by_name, "true"), (by_name.replace("s3cr3t", "wrong"), "authentication failed"))
+                    test_limits(tmp, env, f"127.0.0.1:{tls_port}", (bad_host_url, "does not match host name"), (ok_url, "true"))
             finally:
                 tpg.stop()
 

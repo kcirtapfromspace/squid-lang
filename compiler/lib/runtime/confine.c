@@ -231,9 +231,9 @@ static const char *sq_confine_folders(uint32_t may, const char *limits, char **e
     return wrong;
 }
 
-/// No connection of its own, neither from a new socket nor from one that the gate made: a connected one could be led elsewhere.
+/// A socket gets nowhere, neither a new one nor one that the gate made: a connected one could be led elsewhere.
 static void sq_refuse_wires(void) {
-    SQ_REFUSE_ALL(SYS_socket, SYS_connect, SYS_bind, SYS_listen);
+    SQ_REFUSE_ALL(SYS_connect, SYS_bind, SYS_listen);
     const struct { int nr, flags; } sends[] = {{SYS_sendto, 3}, {SYS_sendmsg, 2}, {SYS_sendmmsg, 3}};
     for (int i = 0; i < 3; i++) sq_refuse_bits(sends[i].nr, sends[i].flags, 0x20000000 /* MSG_FASTOPEN connects */, EPERM);
 }
@@ -290,8 +290,8 @@ static void sq_confine_now(uint32_t may, char **env) {
     // One end of such a pair can write to any socket with a path.
     if (!local) sq_refuse_bits(SYS_socketpair, 1, 2 /* SOCK_DGRAM */, EPERM);
     if (!(may & SQ_MAY_NET)) sq_refuse(SYS_socket, EPERM);
-    else if (sq_limits_net(may)) sq_refuse_wires();
-    else if (may & SQ_NARROW_NET) {
+    else if (sq_through_gate(may)) {
+        if (sq_limits_net(may)) sq_refuse_wires();
         // TCP alone: a socket of another kind could send to anybody later.
         sq_op(SQ_EQ, SYS_socket, 0, 11);
         sq_op(SQ_LOAD, 16, 0, 0);
@@ -477,7 +477,14 @@ static void sq_confine_now(uint32_t may, char **env) {
     // `trustd` fetches what a certificate names.
     static const char services[] = "(global-name \"com.apple.trustd\") (global-name \"com.apple.trustd.agent\") (global-name \"com.apple.dnssd.service\") (global-name \"com.apple.SystemConfiguration.configd\")"
         "(global-name \"com.apple.SystemConfiguration.DNSConfiguration\") (global-name \"com.apple.networkd\") (global-name \"com.apple.nehelper\")";
-    if (!(may & SQ_MAY_NET) || sq_limits_net(may)) sq_rule(&p, "(deny network*)(deny system-socket)");
+    if (!(may & SQ_MAY_NET) || sq_limits_net(may)) {
+        sq_rule(&p, "(deny network*)(deny system-socket)");
+        // The one host that the sandbox knows by name. libpq, which cannot be given a socket, gets there by itself. It cannot be taken back,
+        // so a program that calls `limits.network` does without.
+        char x[SQ_LIMITS_ROOM], k;
+        for (const char *at = sq_limits; sq_limits_net(may) && !(may & SQ_NARROW_NET) && (k = sq_limit_next(&at, x));)
+            if (k == 'c' && !strncasecmp(x, "localhost:", 10)) sq_rule(&p, "(allow network-outbound (remote tcp \"localhost:%d\"))", atoi(x + 10));
+    }
     else if (may & SQ_NARROW_NET)
         sq_rule(&p, "(deny network*)(deny system-socket)(allow mach-lookup (require-all (extension \"squid-net\") (require-any %s)))"
             "(allow network-outbound (require-all (extension \"squid-net\") (require-any (remote tcp \"*:*\") (literal \"/private/var/run/mDNSResponder\"))))"

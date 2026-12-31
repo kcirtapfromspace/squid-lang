@@ -114,8 +114,10 @@ If `write` is not everything, nobody in the program can change modes, owners, ti
 - **A host that is named is open for everything.** Whoever may send to `api.example:443` can send a secret there, and if other people have accounts at the same host, also to them.
 - A host is a name, not a person: who answers for the name in the network's own list of names, or can write to `/etc/hosts`, decides where the connection goes. TLS says who is there, as always.
 - What is asked for by name has to be named by name. `"localhost:5432"` does not open `127.0.0.1`. A redirect to a host that is not named fails.
-- It is TCP alone, and only through `std/net`, `std/http` and `std/ws`. **C code gets no connection**, and neither does a program that is started. On Linux, C code loses all but TCP already at the start of a
-  program that calls `limits.network` later. A proxy that the environment names is not used, and sockets with a path are closed.
+- It is TCP alone, and only through `std/net`, `std/http`, `std/ws` and `std/postgres`. **Other C code gets no connection**, and neither does a program that is started. On Linux, C code loses all but TCP already
+  at the start of a program that calls `limits.network` later. A proxy that the environment names is not used, and sockets with a path are closed.
+- **PostgreSQL on a Mac** is reached only at `localhost`, named in `squid.toml` as `"localhost:5432"`, and not in a program that calls `limits.network`. Its library opens its own connections, and `localhost` is the
+  one host that the sandbox knows by name. Other C code can connect there too then. On Linux every host that is named works.
 - On a Mac, a library that does much when it is loaded can break the gate, because the system does not allow every process to be doubled. Then there are no connections.
 
 ### Which kernels

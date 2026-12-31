@@ -301,6 +301,8 @@ def wires(d, landlock):
     held(tried("", " !proc", call=call), "1" + want[1:], 1, "limits.network, `main !proc`", possible)
     wide = call.replace(f'"localhost:{a}"', '"*"').replace(f"[{free}]", "[]")
     held(tried(limits, call=wide), "0111010000", 1, "[limits] and then a wider call", possible)
+    narrow = f"""match limits.network([], ["localhost:{a}"]) {{ .ok(_) => {{}}, .err(e) => print("no: ${{e.show()}}") }}"""
+    held(tried(f'connect = ["localhost:{a}", "localhost:{b}"]', call=narrow), "0011000000", 1, "[limits] and then a narrower call", possible)
 
 
 def main():

@@ -504,10 +504,64 @@ static bool pg_check_url(const char *url, SqStr *code, SqStr *msg) {
     return ok;
 }
 
-static PGconn *pg_dial(const char *url, double until, SqStr *code, SqStr *msg) {
+#ifdef __linux__
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+/// libpq cannot be given a socket. So in a program with a limited network it is told that its hosts have the addresses 127.0.0.1, 127.0.0.2
+/// and so on, and the `connect` that it calls is this one, which asks the gate for the host that is meant.
+static _Thread_local struct { int n; char *names[16]; double until; } pg_hosts;
+__attribute__((used, visibility("default"))) int pg_wire(int fd, const void *to, socklen_t n) __asm__("connect");
+int pg_wire(int fd, const void *to, socklen_t n) {
+    const struct sockaddr_in *a = to;
+    const int i = pg_hosts.n && n >= sizeof *a && a->sin_family == AF_INET ? (int)(ntohl(a->sin_addr.s_addr) & 0xff) - 1 : -1;
+    if (i < 0 || i >= pg_hosts.n) return (int)syscall(SYS_connect, fd, to, n);
+    int port = ntohs(a->sin_port), got = -1;
+    const double left = pg_hosts.until - sq_seconds();
+    const int e = sq_dial(pg_hosts.names[i], &port, left > 1e6 ? -1 : left > 0 ? (int)(left * 1000) + 1 : 1, false, &got);
+    if (e) { errno = e == SQ_LIMITED ? EACCES : e < 0 ? EHOSTUNREACH : e; return -1; }
+    // What libpq has set by now goes over to the socket that takes this one's place.
+    static const int kept[][2] = {{IPPROTO_TCP, TCP_NODELAY}, {SOL_SOCKET, SO_KEEPALIVE}, {IPPROTO_TCP, TCP_KEEPIDLE}, {IPPROTO_TCP, TCP_KEEPINTVL}, {IPPROTO_TCP, TCP_KEEPCNT}, {IPPROTO_TCP, TCP_USER_TIMEOUT}};
+    for (size_t k = 0; k < sizeof kept / sizeof *kept; k++) {
+        int v;
+        socklen_t len = sizeof v;
+        if (!getsockopt(fd, kept[k][0], kept[k][1], &v, &len)) setsockopt(got, kept[k][0], kept[k][1], &v, len);
+    }
+    const int put = dup3(got, fd, O_CLOEXEC);
+    close(got);
+    return put < 0 ? -1 : 0;
+}
+/// The addresses that stand for the hosts in `url`, or why not.
+static const char *pg_stand_ins(const char *url, char out[256]) {
+    const char *hosts = getenv("PGHOST"), *wrong = NULL;
+    char *addresses = NULL, *all = NULL;
+    PQconninfoOption *opts = PQconninfoParse(url, NULL);
+    for (PQconninfoOption *o = opts; o && o->keyword; o++) {
+        if (o->val && *o->val && !strcmp(o->keyword, "host")) hosts = o->val;
+        if (o->val && *o->val && !strcmp(o->keyword, "hostaddr")) addresses = o->val;
+    }
+    all = strdup(addresses ? addresses : hosts ? hosts : "");
+    PQconninfoFree(opts);
+    size_t n = 0;
+    for (char *at = all, *one; !wrong && (one = strsep(&at, ","));) {
+        if (!*one || *one == '/' || *one == '@') wrong = "a program with a limited network has no sockets with a path: name the host of PostgreSQL";
+        else if (pg_hosts.n == 16) wrong = "too many hosts";
+        else {
+            pg_hosts.names[pg_hosts.n++] = strdup(one);
+            n += (size_t)snprintf(out + n, 256 - n, "%s127.0.0.%d", n ? "," : "", pg_hosts.n);
+        }
+    }
+    free(all);
+    return wrong;
+}
+static void pg_hosts_done(void) { while (pg_hosts.n) free(pg_hosts.names[--pg_hosts.n]); }
+#endif
+
+static PGconn *pg_dial_plainly(const char *url, const char *address, double until, SqStr *code, SqStr *msg) {
     const char *kws[] = {"fallback_application_name", "keepalives_idle", "keepalives_interval", "keepalives_count",
-                         "tcp_user_timeout",          "dbname",          "client_encoding",     NULL};
-    const char *vals[] = {"squid", "30", "10", "3", "60000", url, "UTF8", NULL};
+                         "tcp_user_timeout",          "dbname",          "client_encoding",     address ? "hostaddr" : NULL, NULL};
+    const char *vals[] = {"squid", "30", "10", "3", "60000", url, "UTF8", address, NULL};
     PGconn *c = PQconnectStartParams(kws, vals, 1);
     if (!c) { pg_set_err(code, msg, "", "out of memory"); return NULL; }
     const char *err = NULL;
@@ -534,6 +588,24 @@ fail:
     pg_set_err(code, msg, "", err ? err : PQerrorMessage(c));
     PQfinish(c);
     return NULL;
+}
+
+static PGconn *pg_dial(const char *url, double until, SqStr *code, SqStr *msg) {
+#ifdef __linux__
+    if (sq_gated()) {
+        char addresses[256];
+        PGconn *c = NULL;
+        pg_hosts.until = until;
+        const char *wrong = pg_stand_ins(url, addresses);
+        if (wrong) pg_set_err(code, msg, "", wrong);
+        else c = pg_dial_plainly(url, addresses, until, code, msg);
+        pg_hosts_done();
+        return c;
+    }
+#endif
+    PGconn *c = pg_dial_plainly(url, NULL, until, code, msg);
+    if (!c && sq_gated()) sq_str_append(msg, SQ_LIT("\nOn a Mac, a program with a limited network reaches PostgreSQL only at `localhost`, named in its squid.toml."));
+    return c;
 }
 
 static int pg_ms(double timeout) {
