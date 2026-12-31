@@ -614,6 +614,10 @@ pub fn Walk.expr(mut self, n: tir.Node) !alloc !panic -> i64 {
             }
             self.t.app(.list, parts, .other)
         }
+        .repeat(x) => {
+            let _ = self.expr(x)
+            self.nothing(n.ty)
+        }
         .neg(x) => {
             let v = self.expr(x)
             if n.ty == types.F64 { return self.nothing(n.ty) }

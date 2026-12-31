@@ -6,6 +6,7 @@ const diag = @import("diag.zig");
 const types = @import("types.zig");
 const tir = @import("tir.zig");
 const check = @import("check.zig");
+const constants = @import("constants.zig");
 const web = @import("web.zig");
 const Allocator = std.mem.Allocator;
 const Type = types.Type;
@@ -44,6 +45,8 @@ pub const bound_ord: u64 = 4;
 pub const bound_show: u64 = 8;
 /// How deep one type may be inside another. More comes only from code that never stops.
 pub const max_depth = 60;
+/// How many bytes a value with an array in it may take, so that a stack has room for many. Also how many elements there can be.
+pub const max_bytes = 65536;
 /// The bit of trait number 0.
 pub const first_trait = 4;
 
@@ -104,6 +107,7 @@ pub const Const = struct {
     body: ?*const tir.Body = null,
     /// See constants.zig.
     needs: ?[]const u32 = null,
+    known: ??constants.Whole = null,
 };
 
 pub const Trait = struct { module: u32, name: []const u8, decl: *const ast.Decl, methods: []const Fn = &.{} };
@@ -138,6 +142,13 @@ pub const Sema = struct {
     /// Defaults being checked right now, to catch one that needs itself.
     open_defaults: std.ArrayList(*const ast.Expr) = .empty,
     keys: std.ArrayList(struct { ty: Type, span: Span }) = .empty,
+    /// Where types stand that may have an array in them, for `checkSizes`.
+    wide: std.ArrayList(struct { ty: Type, span: Span }) = .empty,
+    /// There was a mistake in one of them.
+    bad_constants: bool = false,
+    /// Constants without a value that something takes as a length.
+    unknown_lengths: std.ArrayList(struct { id: u32, span: Span }) = .empty,
+    sizes: std.AutoHashMapUnmanaged(Type, Size) = .empty,
     uses: ?std.ArrayList(Use) = null,
     main: ?u32 = null,
     /// The module with `main`.
@@ -179,6 +190,8 @@ pub const Sema = struct {
         for (0..s.traits.items.len) |i| try s.resolveTrait(@intCast(i));
         for (0..s.modules.len) |m| try s.resolveFns(@intCast(m));
         try check.all(s);
+        if (s.types.arrays) s.checkSizes();
+        s.checkLengths();
         if (s.target.isWasm()) s.checkTarget();
         for (s.keys.items) |k| if (!s.satisfies(k.ty, bound_hash)) s.diags.err("TYP_BAD_KEY", k.span, "{s} cannot be a key: {s}", .{ s.show(k.ty), s.whyNot(k.ty, bound_hash) });
         for (s.modules) |m| for (m.imports.values()) |im| if (!im.used and !s.packages[m.package].is_std) {
@@ -357,7 +370,7 @@ pub const Sema = struct {
 
     /// A payload that would make its own enum endless lives in a block of its own.
     pub fn boxed(s: *Sema, enum_: Type, payload: Type) bool {
-        if (s.adtOf(payload) == null) return false;
+        if (s.adtOf(payload) == null and s.types.kind(payload) != .array) return false;
         var seen: std.AutoHashMapUnmanaged(Type, void) = .empty;
         return s.holds(payload, enum_, &seen);
     }
@@ -371,6 +384,7 @@ pub const Sema = struct {
     /// Whether a `t` holds a `target` without a heap block in between.
     fn holds(s: *Sema, t: Type, target: Type, seen: *std.AutoHashMapUnmanaged(Type, void)) bool {
         if (t == target) return true;
+        if (s.types.kind(t) == .array) return s.holds(s.types.kind(t).array.elem, target, seen);
         const a = s.adtOf(t) orelse return false;
         if ((seen.getOrPut(s.arena, t) catch @panic("out of memory")).found_existing) return false;
         const d = s.adts.items[a.id];
@@ -390,6 +404,7 @@ pub const Sema = struct {
         }.add;
         switch (s.types.kind(t)) {
             .vec => |e| if (!flat) add(s, e, seen, flat),
+            .array => |a| add(s, a.elem, seen, flat),
             .map => |m| if (!flat) {
                 add(s, m.key, seen, flat);
                 add(s, m.value, seen, flat);
@@ -401,6 +416,127 @@ pub const Sema = struct {
             },
             else => {},
         }
+    }
+
+    pub const Size = struct { bytes: u64, unit: u64, array: bool = false };
+
+    /// How many bytes a value takes in C where pointers have eight, on what it is aligned, and whether it has an array in it.
+    pub fn sizeOf(s: *Sema, t: Type) Size {
+        const one: Size = .{ .bytes = 8, .unit = 8 };
+        switch (s.types.kind(t)) {
+            .simple => return switch (t) {
+                .i64, .u64, .f64, .ptr, .handle => one,
+                .str => .{ .bytes = 24, .unit = 8 },
+                else => if (t.isInt()) .{ .bytes = t.bits() / 8, .unit = t.bits() / 8 } else .{ .bytes = 1, .unit = 1 },
+            },
+            .param => return .{ .bytes = 1, .unit = 1 },
+            .vec, .map => return one,
+            .fn_ => return .{ .bytes = 16, .unit = 8 },
+            .array => |a| {
+                const e: Size = if (a.len == 0) .{ .bytes = 1, .unit = 1 } else s.sizeOf(a.elem);
+                return .{ .bytes = @min(1 << 40, e.bytes * @max(1, a.len)), .unit = e.unit, .array = true };
+            },
+            .adt => |a| {
+                if (s.sizes.get(t)) |x| return x;
+                const d = s.adts.items[a.id];
+                var all: Size = .{ .bytes = 0, .unit = if (d.is_enum) 4 else 1 };
+                for (d.fields) |f| grow(&all, s.sizeOf(s.types.subst(f.ty, a.args)));
+                var most: u64 = 0;
+                for (d.variants) |v| {
+                    var one_: Size = .{ .bytes = 0, .unit = 1 };
+                    for (v.payload) |p| {
+                        const ty = s.types.subst(p, a.args);
+                        grow(&one_, if (s.boxed(t, ty)) one else s.sizeOf(ty));
+                    }
+                    most = @max(most, one_.bytes);
+                    all.unit = @max(all.unit, one_.unit);
+                    all.array = all.array or one_.array;
+                }
+                if (d.is_enum) all.bytes = all.unit + most;
+                all.bytes = std.mem.alignForward(u64, all.bytes, all.unit);
+                s.sizes.put(s.arena, t, all) catch @panic("out of memory");
+                return all;
+            },
+        }
+    }
+
+    fn grow(all: *Size, x: Size) void {
+        all.bytes = @min(1 << 40, std.mem.alignForward(u64, all.bytes, x.unit) + x.bytes);
+        all.unit = @max(all.unit, x.unit);
+        all.array = all.array or x.array;
+    }
+
+    /// Whether it has an array in it and takes too many bytes. The tag of an enum does not count.
+    fn tooWide(s: *Sema, t: Type) bool {
+        const x = s.sizeOf(t);
+        const tag = if (s.adtOf(t)) |a| (if (s.adts.items[a.id].is_enum) x.unit else 0) else 0;
+        return x.array and x.bytes - tag > max_bytes;
+    }
+
+    /// Notes a type that may be too wide.
+    pub fn widen(s: *Sema, ty: Type, span: Span) void {
+        if (s.types.arrays) s.wide.append(s.arena, .{ .ty = ty, .span = span }) catch @panic("out of memory");
+    }
+
+    fn checkSizes(s: *Sema) void {
+        for (s.adts.items, 0..) |a, i| if (a.type_params.len == 0) s.widen(s.types.get(.{ .adt = .{ .id = @intCast(i), .args = &.{} } }), a.decl.name.span);
+        var seen: std.AutoHashMapUnmanaged(Type, void) = .empty;
+        for (s.wide.items) |x| {
+            if (s.types.mentions(x.ty, .err) or s.types.mentions(x.ty, .param) or s.types.mentions(x.ty, .hole) or !s.tooWide(x.ty)) continue;
+            if ((seen.getOrPut(s.arena, x.ty) catch @panic("out of memory")).found_existing or s.wideInside(x.ty)) continue;
+            s.diags.err("TYP_TOO_WIDE", x.span, "{s} takes {d} bytes; with an array in it a value can have {d} at most, so use a `Vec`", .{ s.show(x.ty), s.sizeOf(x.ty).bytes, max_bytes });
+        }
+    }
+
+    /// Mistakes in the constants themselves come first: they may be why one has no value.
+    fn checkLengths(s: *Sema) void {
+        if (s.bad_constants) return;
+        for (s.unknown_lengths.items) |x| s.diags.err("TYP_ARRAY_LENGTH", x.span, "`{s}` cannot be a length: it has to be a whole number made of numbers and other constants", .{s.consts.items[x.id].name});
+    }
+
+    /// Whether a part is too wide by itself, which is said where that part is.
+    fn wideInside(s: *Sema, t: Type) bool {
+        switch (s.types.kind(t)) {
+            .array => |a| return s.tooWide(a.elem),
+            .adt => |a| {
+                const d = s.adts.items[a.id];
+                for (d.fields) |f| if (s.tooWide(s.types.subst(f.ty, a.args))) return true;
+                for (d.variants) |v| for (v.payload) |p| if (s.tooWide(s.types.subst(p, a.args))) return true;
+                return false;
+            },
+            else => return false,
+        }
+    }
+
+    /// The length in `[T; N]` and `[x; N]`: a number or the name of a constant.
+    pub fn arrayLen(s: *Sema, m: u32, e: *const ast.Expr) ?u32 {
+        var value: ?i64 = null;
+        if (e.kind == .int) value = if (e.kind.int <= std.math.maxInt(i64)) @intCast(e.kind.int) else std.math.maxInt(i64);
+        if (constants.named(s, m, e)) |id| {
+            const k = s.consts.items[id];
+            if (e.kind == .field) {
+                const im = s.modules[m].imports.getPtr(e.kind.field.obj.kind.ident).?;
+                im.used = true;
+                s.use(.{ .span = e.kind.field.obj.span, .def = null, .what = .{ .module = im.module } });
+                if (!k.decl.is_pub) s.diags.err("NAM_PRIVATE", e.kind.field.name.span, "`{s}` is private to `{s}`; put `pub` before it there", .{ k.name, s.modules[im.module].name });
+            }
+            s.use(.{ .span = if (e.kind == .field) e.kind.field.name.span else e.span, .def = k.decl.name.span, .what = .{ .const_ = id } });
+            value = if (constants.known(s, id)) |x| x.value else {
+                s.unknown_lengths.append(s.arena, .{ .id = id, .span = e.span }) catch @panic("out of memory");
+                return null;
+            };
+        }
+        const n = value orelse return s.noLength(e.span);
+        if (n < 0 or n > max_bytes) {
+            s.diags.err("TYP_ARRAY_LENGTH", e.span, "an array has 0 to {d} elements, not {d}; more fit in a `Vec`", .{ max_bytes, n });
+            return null;
+        }
+        return @intCast(n);
+    }
+
+    pub fn noLength(s: *Sema, span: Span) ?u32 {
+        s.diags.err("TYP_ARRAY_LENGTH", span, "the length of an array is a number, or the name of a constant: `const SIZE = ...`; for one that only the running program knows there is `Vec.filled(n, x)`", .{});
+        return null;
     }
 
     pub const Scope = struct {
@@ -422,6 +558,12 @@ pub const Sema = struct {
                 if (params.len > 16) s.diags.err("TYP_TOO_MANY_PARAMS", t.span, "sixteen parameters at most", .{});
                 const effects = s.effectSet(f.effects, scope.allow_any);
                 return s.types.get(.{ .fn_ = .{ .params = params, .effects = effects, .ret = if (f.ret) |r| s.resolve(inner, r) else .unit } });
+            },
+            .array => |a| {
+                const elem = s.resolve(inner, a.elem);
+                const ty = s.types.get(.{ .array = .{ .elem = elem, .len = s.arrayLen(scope.module, a.len) orelse return .err } });
+                s.widen(ty, t.span);
+                return ty;
             },
             .named => |n| {
                 if (n.module == null) {
@@ -470,7 +612,9 @@ pub const Sema = struct {
                 var args: [8]Type = undefined;
                 for (n.args, 0..) |x, i| args[i] = s.resolve(inner, x);
                 if (short) args[1] = s.types.get(.{ .adt = .{ .id = s.modules[0].names.get("Error").?.adt, .args = &.{} } });
-                return s.types.get(.{ .adt = .{ .id = id, .args = args[0..want] } });
+                const ty = s.types.get(.{ .adt = .{ .id = id, .args = args[0..want] } });
+                if (want > 0) s.widen(ty, t.span);
+                return ty;
             },
         }
     }
@@ -703,6 +847,15 @@ pub const Sema = struct {
         };
     }
 
+    /// What a `Vec` or an array has in it.
+    pub fn elemOf(s: *const Sema, ty: Type) ?Type {
+        return switch (s.types.kind(ty)) {
+            .vec => |e| e,
+            .array => |a| a.elem,
+            else => null,
+        };
+    }
+
     pub fn optionOf(s: *Sema, ty: Type) Type {
         return s.types.get(.{ .adt = .{ .id = s.option, .args = &.{ty} } });
     }
@@ -745,6 +898,7 @@ pub const Sema = struct {
             .param => |p| return p.bounds & bit != 0,
             .fn_ => return false,
             .vec => |e| return bit != bound_ord and s.structural(e, bit, seen),
+            .array => |a| return bit != bound_ord and s.structural(a.elem, bit, seen),
             .map => |m| return bit != bound_ord and bit != bound_hash and s.structural(m.key, bit, seen) and s.structural(m.value, bit, seen),
             .adt => |a| {
                 if (bit == bound_ord) return false;
@@ -816,6 +970,11 @@ pub const Sema = struct {
                 try w.writeAll("Vec(");
                 try s.writeType(w, e);
                 try w.writeByte(')');
+            },
+            .array => |a| {
+                try w.writeByte('[');
+                try s.writeType(w, a.elem);
+                try w.print("; {d}]", .{a.len});
             },
             .map => |m| {
                 try w.writeAll("HashMap(");

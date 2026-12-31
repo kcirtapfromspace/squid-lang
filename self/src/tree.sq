@@ -63,6 +63,8 @@ pub struct TypeExpr { span: Span, kind: TypeKind }
 pub enum TypeKind {
     named(NamedType)
     func(FnType)
+    /// element, length
+    array(TypeExpr, Expr)
 }
 pub struct NamedType { module: Option(Name), name: Name, args: Vec(TypeExpr) = [] }
 pub struct FnType { params: Vec(FnTypeParam), effects: Vec(Name), ret: Option(TypeExpr) }
@@ -126,6 +128,8 @@ pub enum ExprKind {
     dot(Name, Option(Vec(Arg)))
     record(Expr, Vec(FieldInit))
     list(Vec(Expr))
+    /// `[value; len]`
+    repeat(Expr, Expr)
     lambda(Lambda)
     neg(Expr)
     not(Expr)

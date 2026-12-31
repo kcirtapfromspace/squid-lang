@@ -91,11 +91,13 @@ fn constant(s: *Sema, id: u32, from: ?Span) void {
     const k = s.consts.items[id];
     if (k.state == .done) return;
     if (k.state == .busy) {
+        s.bad_constants = true;
         s.diags.err("CST_CYCLE", from orelse k.decl.name.span, "the constant `{s}` depends on itself", .{k.name});
         s.consts.items[id].ty = .err;
         return;
     }
     s.consts.items[id].state = .busy;
+    const errors = s.diags.errors;
     const d = k.decl.kind.const_;
     const want: Type = if (d.ty) |t| s.resolve(.{ .module = k.module }, t) else .hole;
     if (d.ty != null) s.consts.items[id].ty = want;
@@ -108,6 +110,7 @@ fn constant(s: *Sema, id: u32, from: ?Span) void {
     s.consts.items[id].ty = if (want != .hole and want != .err) want else node.ty;
     s.consts.items[id].body = c.finish(k.name, &.{}, node);
     s.consts.items[id].state = .done;
+    if (s.diags.errors > errors) s.bad_constants = true;
 }
 
 fn defaults(s: *Sema, id: u32) void {
@@ -339,7 +342,7 @@ const Ctx = struct {
             ty = s.types.subst(d.fields[d.field(step.text) orelse return null].ty, a.args);
             path_ = s.diags.print("{s}.{s}", .{ path_, step.text });
         }
-        if (counted != null and ty != .str and s.types.kind(ty) != .vec and s.types.kind(ty) != .map) return null;
+        if (counted != null and ty != .str and s.elemOf(ty) == null and s.types.kind(ty) != .map) return null;
         var n = c.node(c.locals.items[outer].ty, span, .{ .local = outer });
         for (steps) |step| n = c.fieldOf(n, step, span);
         if (counted) |m| {
@@ -370,7 +373,28 @@ const Ctx = struct {
         return b;
     }
 
+    /// Whether each length in it is something else than a variable, which could have the name of a constant.
+    fn fixed(c: *Ctx, t: *const ast.TypeExpr) bool {
+        return switch (t.kind) {
+            .named => |n| for (n.args) |x| {
+                if (!c.fixed(x)) break false;
+            } else true,
+            .fn_ => |f| for (f.params) |p| {
+                if (!c.fixed(p.ty)) break false;
+            } else if (f.ret) |r| c.fixed(r) else true,
+            .array => |a| c.fixedLen(a.len) and c.fixed(a.elem),
+        };
+    }
+
+    fn fixedLen(c: *Ctx, e: *const ast.Expr) bool {
+        if (e.kind != .ident) return true;
+        c.locals.items[c.lookup(e.kind.ident) orelse return true].used = true;
+        _ = c.s.noLength(e.span);
+        return false;
+    }
+
     fn resolve(c: *Ctx, t: *const ast.TypeExpr) Type {
+        if (!c.fixed(t)) return .err;
         return c.s.resolve(.{ .module = c.module, .params = c.tparams, .args = c.targs, .self_type = c.self_type }, t);
     }
 
@@ -443,6 +467,7 @@ const Ctx = struct {
             if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
             return switch (a) {
                 .vec => c.assignable(a.vec, b.vec),
+                .array => a.array.len == b.array.len and c.assignable(a.array.elem, b.array.elem),
                 .map => c.assignable(a.map.key, b.map.key) and c.assignable(a.map.value, b.map.value),
                 .adt => blk: {
                     if (a.adt.id != b.adt.id) break :blk false;
@@ -476,6 +501,8 @@ const Ctx = struct {
         if (got == .unit and hint.len == 0) hint = "; it has no value";
         const a = s.types.kind(got);
         const b = s.types.kind(want);
+        if (a == .array and b == .vec and c.assignable(a.array.elem, b.vec)) hint = if (n.kind == .repeat) "; write `Vec.filled(n, x)`" else "; `.to_vec()` makes a `Vec` of it";
+        if (a == .vec and b == .array and c.assignable(a.vec, b.array.elem)) hint = s.diags.print("; say so where the list is made: `let x: {s} = [...]`", .{s.showPlain(want)});
         if (a == .fn_ and b == .fn_ and a.fn_.effects & ~b.fn_.effects != 0) hint = s.diags.print("; the function uses {s}, which this place does not allow", .{s.showEffects(a.fn_.effects & ~b.fn_.effects)});
         return c.fail("TYP_MISMATCH", n.span, "expected {s}, found {s}{s}", .{ s.show(want), s.show(got), hint });
     }
@@ -672,11 +699,12 @@ const Ctx = struct {
                 var first: ?u32 = null;
                 var second: ?u32 = null;
                 switch (s.types.kind(iter.ty)) {
-                    .vec => |t| if (f.second) |n| {
-                        first = c.declare(f.first.text, .i64, .bind, f.first.span);
-                        second = c.declare(n.text, t, .bind, n.span);
-                    } else {
-                        second = c.declare(f.first.text, t, .bind, f.first.span);
+                    .vec, .array => {
+                        const t = s.elemOf(iter.ty).?;
+                        if (f.second) |n| {
+                            first = c.declare(f.first.text, .i64, .bind, f.first.span);
+                            second = c.declare(n.text, t, .bind, n.span);
+                        } else second = c.declare(f.first.text, t, .bind, f.first.span);
                     },
                     .map => |m| if (f.second) |n| {
                         first = c.declare(f.first.text, m.key, .bind, f.first.span);
@@ -687,7 +715,7 @@ const Ctx = struct {
                     else => {
                         if (iter.ty != .err) {
                             const hint: []const u8 = if (iter.ty.isInt()) "; count with `0..n`" else if (iter.ty == .str) "; use `.chars()`, `.bytes()`, `.lines()` or `.split(...)`" else "";
-                            s.diags.err("TYP_NOT_ITERABLE", f.iter.span, "`for` goes over a range, a `Vec` or a `HashMap`, not {s}{s}", .{ s.show(iter.ty), hint });
+                            s.diags.err("TYP_NOT_ITERABLE", f.iter.span, "`for` goes over a range, a `Vec`, an array or a `HashMap`, not {s}{s}", .{ s.show(iter.ty), hint });
                         }
                         first = c.declare(f.first.text, .err, .bind, f.first.span);
                         if (f.second) |n| second = c.declare(n.text, .err, .bind, n.span);
@@ -773,13 +801,22 @@ const Ctx = struct {
                 out.kind = .{ .or_ = list_ };
             },
             .list => |l| {
-                var elem: Type = .err;
-                if (s.types.kind(ty) == .vec) elem = s.types.kind(ty).vec else if (ty != .err) _ = c.fail("PAT_TYPE", p.span, "`[...]` matches a `Vec`, not {s}", .{s.show(ty)});
+                const elem = s.elemOf(ty) orelse .err;
+                if (elem == .err and ty != .err) _ = c.fail("PAT_TYPE", p.span, "`[...]` matches a `Vec` or an array, not {s}", .{s.show(ty)});
+                var rest = l.rest;
+                var fits = elem != .err;
+                if (s.types.kind(ty) == .array) {
+                    const len = s.types.kind(ty).array.len;
+                    const n = l.front.len + l.back.len;
+                    fits = n == len or n < len and rest;
+                    if (!fits) _ = c.fail("PAT_ARITY", p.span, "{s} has {d} element{s}, not {d}{s}", .{ s.show(ty), len, if (len == 1) "" else "s", n, if (n < len) "; `..` stands for the others" else "" });
+                    if (n == len) rest = false;
+                }
                 const front = c.list(*const tir.Pattern, l.front.len);
                 const back = c.list(*const tir.Pattern, l.back.len);
                 for (l.front, front) |x, *o| o.* = c.pattern(x, elem, kind);
                 for (l.back, back) |x, *o| o.* = c.pattern(x, elem, kind);
-                if (elem != .err) out.kind = .{ .list = .{ .front = front, .back = back, .rest = l.rest } };
+                if (fits) out.kind = .{ .list = .{ .front = front, .back = back, .rest = rest } };
             },
             .variant => |v| {
                 if (ty == .err) {
@@ -854,14 +891,14 @@ const Ctx = struct {
     const any_pattern: tir.Pattern = .{ .ty = .hole, .kind = .wildcard };
 
     /// Whether `a` plainly matches all that `b` does.
-    fn covers(a: *const tir.Pattern, b: *const tir.Pattern) bool {
+    fn covers(c: *Ctx, a: *const tir.Pattern, b: *const tir.Pattern) bool {
         if (a.kind == .wildcard or a.kind == .bind) return true;
         if (b.kind == .or_) {
-            for (b.kind.or_) |x| if (!covers(a, x)) return false;
+            for (b.kind.or_) |x| if (!c.covers(a, x)) return false;
             return true;
         }
         if (a.kind == .or_) {
-            for (a.kind.or_) |x| if (covers(x, b)) return true;
+            for (a.kind.or_) |x| if (c.covers(x, b)) return true;
             return false;
         }
         if (std.meta.activeTag(a.kind) != std.meta.activeTag(b.kind)) return false;
@@ -871,29 +908,42 @@ const Ctx = struct {
             .str => |x| return std.mem.eql(u8, x, b.kind.str),
             .variant => |x| {
                 if (x.index != b.kind.variant.index) return false;
-                return coverAll(x.args, b.kind.variant.args);
+                return c.coverAll(x.args, b.kind.variant.args);
             },
             .struct_ => |fs| {
                 for (fs) |f| {
                     const other = for (b.kind.struct_) |g| {
                         if (g.index == f.index) break g.pattern;
                     } else &any_pattern;
-                    if (!covers(f.pattern, other)) return false;
+                    if (!c.covers(f.pattern, other)) return false;
                 }
                 return true;
             },
             .list => |x| {
                 const y = b.kind.list;
-                return x.rest == y.rest and x.front.len == y.front.len and x.back.len == y.back.len and coverAll(x.front, y.front) and coverAll(x.back, y.back);
+                if (c.s.types.kind(a.ty) == .array) {
+                    // `[a, ..]` and `[a, _]` ask for the same.
+                    const n = c.s.types.kind(a.ty).array.len;
+                    for (x.front, 0..) |p, i| if (!c.covers(p, element(y, n, i))) return false;
+                    for (x.back, n - x.back.len..) |p, i| if (!c.covers(p, element(y, n, i))) return false;
+                    return true;
+                }
+                return x.rest == y.rest and x.front.len == y.front.len and x.back.len == y.back.len and c.coverAll(x.front, y.front) and c.coverAll(x.back, y.back);
             },
             else => return false,
         }
     }
 
-    fn coverAll(a: []const *const tir.Pattern, b: []const *const tir.Pattern) bool {
+    fn coverAll(c: *Ctx, a: []const *const tir.Pattern, b: []const *const tir.Pattern) bool {
         if (a.len != b.len) return false;
-        for (a, b) |x, y| if (!covers(x, y)) return false;
+        for (a, b) |x, y| if (!c.covers(x, y)) return false;
         return true;
+    }
+
+    /// What a pattern of an array of `n` asks of element `i`.
+    fn element(l: anytype, n: usize, i: usize) *const tir.Pattern {
+        if (i < l.front.len) return l.front[i];
+        return if (i >= n - l.back.len) l.back[i - (n - l.back.len)] else &any_pattern;
     }
 
     fn exhaustive(c: *Ctx, ty: Type, rows: []const *const tir.Pattern, span: Span, hint: []const u8) void {
@@ -904,7 +954,7 @@ const Ctx = struct {
         const gap = c.missing(&.{ty}, table);
         if (c.match_steps > 200000) return c.s.diags.err("PAT_TOO_COMPLEX", span, "these patterns have too many combinations to check; match in two steps, or end with `_ => ...`", .{});
         if (gap) |w| {
-            if (std.mem.eql(u8, w[0], "_")) c.s.diags.err("PAT_NOT_EXHAUSTIVE", span, "not every {s} is covered; {s}", .{ c.s.show(ty), hint }) else c.s.diags.err("PAT_NOT_EXHAUSTIVE", span, "`{s}` is not covered; {s}", .{ w[0], hint });
+            if (std.mem.eql(u8, w[0], "_") or std.mem.eql(u8, w[0], "[..]")) c.s.diags.err("PAT_NOT_EXHAUSTIVE", span, "not every {s} is covered; {s}", .{ c.s.show(ty), hint }) else c.s.diags.err("PAT_NOT_EXHAUSTIVE", span, "`{s}` is not covered; {s}", .{ w[0], hint });
         }
     }
 
@@ -948,6 +998,18 @@ const Ctx = struct {
                     @memset(payload, s.types.kind(tys[0]).vec);
                     ctors.append(s.arena, .{ .name = "[", .payload = payload, .more = n == longest + 1, .front = front }) catch @panic("out of memory");
                 }
+            } else if (s.types.kind(tys[0]) == .array) {
+                // Always the same length. What no row looks at is left out.
+                const x = s.types.kind(tys[0]).array;
+                var front: usize = 0;
+                var back: usize = 0;
+                for (flat.items) |r| if (r[0].kind == .list) {
+                    front = @max(front, r[0].kind.list.front.len);
+                    back = @max(back, r[0].kind.list.back.len);
+                };
+                const payload = c.list(Type, @min(x.len, front + back));
+                @memset(payload, x.elem);
+                ctors.append(s.arena, .{ .name = "[", .payload = payload, .more = payload.len < x.len, .front = front }) catch @panic("out of memory");
             } else if (a) |x| {
                 const d = s.adts.items[x.id];
                 if (d.is_enum) {
@@ -1082,6 +1144,7 @@ const Ctx = struct {
                 const o = c.placeType(x.obj) orelse return null;
                 return switch (s.types.kind(o)) {
                     .vec => |t| t,
+                    .array => |a| a.elem,
                     .map => |m| m.value,
                     else => null,
                 };
@@ -1125,7 +1188,7 @@ const Ctx = struct {
             .index => |x| {
                 const obj = c.place(x.obj);
                 if (obj.ty == .str) return c.fail("MUT_STR", e.span, "a `str` cannot be changed in place; build a new one", .{});
-                c.alloc(e.span, "writing into a `Vec` or `HashMap`, which copies it when it is shared");
+                if (s.types.kind(obj.ty) != .array) c.alloc(e.span, "writing into a `Vec` or `HashMap`, which copies it when it is shared");
                 return c.indexOf(obj, x.index, e.span);
             },
             else => return c.fail("MUT_NOT_A_PLACE", e.span, "only a variable, a field or an element can be changed", .{}),
@@ -1197,6 +1260,15 @@ const Ctx = struct {
                 const i = c.expr(index, .i64);
                 if (i.ty != .i64 and i.ty != .err and i.ty != .never) _ = c.mismatch(i, .i64);
                 return c.node(t, span, .{ .index = .{ .obj = obj, .index = i } });
+            },
+            .array => |a| {
+                const i = c.expr(index, .i64);
+                if (i.ty != .i64 and i.ty != .err and i.ty != .never) _ = c.mismatch(i, .i64);
+                if (constants.number(s, i)) |v| if (v < 0 or v >= a.len) {
+                    if (a.len == 0) return c.fail("TYP_INDEX", index.span, "{s} has no elements", .{s.show(obj.ty)});
+                    return c.fail("TYP_INDEX", index.span, "there is no element {d} in {s}, which has 0 to {d}", .{ v, s.show(obj.ty), a.len - 1 });
+                };
+                return c.node(a.elem, span, .{ .index = .{ .obj = obj, .index = i } });
             },
             .map => |m| {
                 const k = c.expect(index, m.key);
@@ -1304,9 +1376,8 @@ const Ctx = struct {
     /// Whether the type of a literal like this comes from around it.
     fn needsContext(e: *const ast.Expr) bool {
         return switch (e.kind) {
-            .int, .byte, .float, .dot, .lambda => true,
+            .int, .byte, .float, .dot, .lambda, .vec_lit, .repeat => true,
             .neg => |x| needsContext(x),
-            .vec_lit => |xs| xs.len == 0 or needsContext(xs[0]),
             .binary => |b| switch (b.op) {
                 .add, .sub, .mul, .div, .rem, .bit_and, .bit_or, .bit_xor => needsContext(b.lhs) and needsContext(b.rhs),
                 .shl, .shr => needsContext(b.lhs),
@@ -1387,6 +1458,7 @@ const Ctx = struct {
                 if (x.index.kind == .range) {
                     const r = x.index.kind.range;
                     const name: ast.Name = .{ .text = "slice", .span = x.index.span };
+                    if (s.types.kind(obj.ty) == .array) return c.fail("TYP_INDEX", e.span, "an array has no slices; `.to_vec()` makes a `Vec`, which has them", .{});
                     if (obj.ty != .str and s.types.kind(obj.ty) != .vec and obj.ty != .err) return c.fail("TYP_INDEX", e.span, "{s} has no slices", .{s.show(obj.ty)});
                     const args = c.list(ast.Arg, 2);
                     args[0] = .{ .is_mut = false, .expr = r.from };
@@ -1440,8 +1512,14 @@ const Ctx = struct {
             },
             .struct_lit => |l| return c.structLit(l.path, l.fields, want, e.span),
             .vec_lit => |xs| {
-                const want_elem: Type = if (s.types.kind(want) == .vec) s.types.kind(want).vec else .hole;
-                if (xs.len == 0) return c.node(s.types.get(.{ .vec = want_elem }), e.span, .{ .vec_new = &.{} });
+                const want_elem = s.elemOf(want) orelse .hole;
+                const fixed_ = s.types.kind(want) == .array;
+                if (fixed_ and xs.len != s.types.kind(want).array.len) {
+                    for (xs) |x| _ = c.expr(x, want_elem);
+                    const len = s.types.kind(want).array.len;
+                    return c.fail("TYP_ARRAY_LENGTH", e.span, "{s} has {d} element{s}, and here {s} {d}", .{ s.show(want), len, if (len == 1) "" else "s", if (xs.len == 1) "is" else "are", xs.len });
+                }
+                if (xs.len == 0) return c.node(if (fixed_) want else s.types.get(.{ .vec = want_elem }), e.span, .{ .vec_new = &.{} });
                 const out = c.list(*const Node, xs.len);
                 var elem = want_elem;
                 for (xs, out) |x, *o| {
@@ -1450,8 +1528,17 @@ const Ctx = struct {
                     if (o.*.ty == .unit) _ = c.fail("TYP_NO_VALUE", x.span, "there is no value here", .{});
                 }
                 for (out) |*o| o.* = c.settle(o.*, elem);
+                if (fixed_) return c.array(elem, @intCast(xs.len), e.span, .{ .vec_new = out });
                 c.alloc(e.span, "making a `Vec`");
                 return c.node(s.types.get(.{ .vec = elem }), e.span, .{ .vec_new = out });
+            },
+            .repeat => |r| {
+                const len = if (c.fixedLen(r.len)) s.arrayLen(c.module, r.len) else null;
+                const want_elem = s.elemOf(want) orelse .hole;
+                const x = c.part(c.expect(r.value, want_elem));
+                if (x.ty == .unit) return c.fail("TYP_NO_VALUE", r.value.span, "there is no value here", .{});
+                const elem = if (want_elem == .hole or s.types.mentions(want_elem, .hole)) x.ty else want_elem;
+                return c.array(elem, len orelse return c.bad(e.span), e.span, .{ .repeat = c.settle(x, elem) });
             },
             .lambda => |l| return c.lambda(l, want, e.span),
             .neg => |x| {
@@ -1526,6 +1613,12 @@ const Ctx = struct {
         }
     }
 
+    fn array(c: *Ctx, elem: Type, len: u32, span: Span, kind: Node.Kind) *const Node {
+        const ty = c.s.types.get(.{ .array = .{ .elem = elem, .len = len } });
+        c.s.widen(ty, span);
+        return c.node(ty, span, kind);
+    }
+
     /// Fills in what was not known about a part when it was checked.
     fn settle(c: *Ctx, n: *const Node, ty: Type) *const Node {
         return if (c.s.types.mentions(n.ty, .hole)) c.retype(n, ty) else n;
@@ -1553,10 +1646,13 @@ const Ctx = struct {
                 if (k.value.ty == n.ty) k.value = c.retype(k.value, ty);
                 k.other = c.settle(k.other, ty);
             },
-            .vec_new => |xs| if (s.types.kind(ty) == .vec) {
+            .vec_new => |xs| if (s.elemOf(ty)) |elem| {
                 const out = c.list(*const Node, xs.len);
-                for (xs, out) |x, *o| o.* = c.settle(x, s.types.kind(ty).vec);
+                for (xs, out) |x, *o| o.* = c.settle(x, elem);
                 kind = .{ .vec_new = out };
+            },
+            .repeat => |x| if (s.elemOf(ty)) |elem| {
+                kind = .{ .repeat = c.settle(x, elem) };
             },
             .struct_new => |fs| if (s.adtOf(ty)) |a| {
                 const out = c.list(tir.FieldInit, fs.len);
@@ -1732,7 +1828,7 @@ const Ctx = struct {
         };
         for (arms, out) |a, o| {
             // A pattern that is wrong counts as one that takes everything.
-            if (n.ty != .err and !wrong) for (rows.items) |r| if (covers(r, o.pattern)) {
+            if (n.ty != .err and !wrong) for (rows.items) |r| if (c.covers(r, o.pattern)) {
                 s.diags.err("PAT_UNREACHABLE", a.pattern.span, "an arm above already matches {s}", .{if (r.kind == .wildcard or r.kind == .bind) "everything" else "this"});
                 break;
             };
@@ -1868,6 +1964,7 @@ const Ctx = struct {
         if (lacking.items.len > 0) return c.fail("TYP_MISSING_FIELDS", span, "`{s}` also needs: {s}", .{ d.name, lacking.items });
         if (count < out.len) return c.bad(span);
         const ty = s.types.get(.{ .adt = .{ .id = id, .args = slots[0..n] } });
+        if (n > 0) s.widen(ty, span);
         for (out) |*o| o.node = c.settle(o.node, s.types.subst(d.fields[o.index].ty, slots[0..n]));
         return c.settled(c.node(ty, span, .{ .struct_new = out[0..count] }));
     }
@@ -1925,6 +2022,7 @@ const Ctx = struct {
             if (o.*.ty == .unit and p != .unit and s.types.subst(p, slots[0..n]) != .unit) _ = c.fail("TYP_NO_VALUE", a.expr.span, "there is no value here", .{});
         }
         const ty = s.types.get(.{ .adt = .{ .id = id, .args = slots[0..n] } });
+        if (n > 0) s.widen(ty, span);
         for (out, payload) |*o, p| {
             const whole = s.types.subst(p, slots[0..n]);
             o.* = c.settle(o.*, whole);
@@ -2042,7 +2140,7 @@ const Ctx = struct {
                 const prim = if (ty == .bool_) "bool" else @tagName(ty);
                 if (s.core_methods.get(s.diags.print("{s}.{s}", .{ prim, name }))) |id| return .{ .fn_ = id };
             },
-            .fn_ => {},
+            .array, .fn_ => {},
         }
         for (s.impls.items) |im| if (im.target == ty) for (s.traits.items[im.trait].methods, im.methods) |m, id| {
             if (id != 0 and std.mem.eql(u8, m.name, name)) return .{ .fn_ = id };
@@ -2056,6 +2154,7 @@ const Ctx = struct {
             for (args) |a| _ = c.expr(a.expr, .err);
             return if (obj.ty == .never) obj else c.bad(span);
         }
+        if (s.types.kind(obj.ty) == .array) if (c.arrayMethod(obj, name, args, span)) |n| return n;
         const m = c.method(obj.ty, name.text) orelse {
             s.use(.{ .span = name.span, .def = null, .what = .{ .value = .{ .name = name.text, .ty = obj.ty } } });
             if (s.adtOf(obj.ty)) |a| if (s.adts.items[a.id].field(name.text) != null) return c.callValue(c.fieldOf(obj, name, name.span), args, span);
@@ -2105,9 +2204,40 @@ const Ctx = struct {
         }
     }
 
+    /// `a.len()` and `a.to_vec()`.
+    fn arrayMethod(c: *Ctx, obj: *const Node, name: ast.Name, args: []const ast.Arg, span: Span) ?*const Node {
+        const s = c.s;
+        const a = s.types.kind(obj.ty).array;
+        const counts = std.mem.eql(u8, name.text, "len");
+        if (!counts and !std.mem.eql(u8, name.text, "to_vec")) return null;
+        const list_ = s.types.get(.{ .vec = a.elem });
+        s.use(.{ .span = name.span, .def = null, .what = .{ .value = .{ .name = name.text, .ty = if (counts) .i64 else list_ } } });
+        if (args.len != 0) {
+            for (args) |x| _ = c.expr(x.expr, .hole);
+            return c.fail("TYP_ARITY", span, "`{s}` takes nothing", .{name.text});
+        }
+        if (!counts) {
+            c.alloc(span, "making a `Vec`");
+            const out = c.list(tir.Arg, 1);
+            out[0] = .{ .node = obj, .is_mut = false };
+            return c.node(list_, span, .{ .call = .{ .inst = c.instance(s.core_methods.get("Vec._from_array").?, &.{ a.elem, obj.ty }), .args = out } });
+        }
+        const n = c.node(.i64, span, .{ .int = a.len });
+        var at = obj;
+        while (at.kind == .field) at = at.kind.field.obj;
+        if (at.kind == .local or at.kind == .const_) return n;
+        // What gives the array still has to run.
+        const id: u32 = @intCast(c.locals.items.len);
+        c.locals.append(s.arena, .{ .name = "_", .ty = obj.ty, .kind = .let_, .span = span }) catch @panic("out of memory");
+        const stmts = c.list(tir.Stmt, 1);
+        stmts[0] = .{ .let_ = .{ .local = id, .value = obj } };
+        return c.node(.i64, span, .{ .block = .{ .stmts = stmts, .value = n } });
+    }
+
     fn noMethod(c: *Ctx, ty: Type, name: ast.Name) *const Node {
         const s = c.s;
         const hint: []const u8 = blk: {
+            if (s.types.kind(ty) == .array and s.core_methods.get(s.diags.print("Vec.{s}", .{name.text})) != null) break :blk "; `.to_vec()` makes a `Vec`, which has one";
             if (s.adtOf(ty)) |a| {
                 if (a.id == s.option) if (c.method(a.args[0], name.text) != null) break :blk "; it may be empty, look inside first: `if let .some(x) = ...`, or `??`";
                 if (a.id == s.result) if (c.method(a.args[0], name.text) != null) break :blk "; it may be an error, use `?` first";

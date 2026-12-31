@@ -1,6 +1,7 @@
 //! What the program declares: types, functions, traits, constants, and which name means what where.
 //! Bodies are checked in check.sq.
 import "./check"
+import "./constants"
 import "./diag"
 import "./tir"
 import "./tree"
@@ -39,6 +40,8 @@ pub const ORD = 4
 pub const SHOW = 8
 /// How deep one type may be inside another. More comes only from code that never stops.
 pub const MAX_DEPTH = 60
+/// How many bytes a value with an array in it may take, so that a stack has room for many. Also how many elements there can be.
+pub const MAX_BYTES = 65536
 /// The bit of trait number 0.
 pub const FIRST_TRAIT = 4
 
@@ -102,7 +105,16 @@ pub struct Const {
     body: Option(tir.Body) = .none
     /// See constants.sq.
     needs: Option(Vec(i64)) = .none
+    known: Option(Option(Whole)) = .none
 }
+
+pub struct Whole { value: i64, ty: i64 }
+
+/// How many bytes a value takes in C where pointers have eight, on what it is aligned, and whether it has an array in it.
+pub struct Size { bytes: i64, unit: i64, array: bool = false }
+
+/// A place where a constant without a value is taken as a length.
+struct Unknown { id: i64, span: tree.Span }
 
 pub struct Trait { module: i64, name: str, decl: tree.Decl, methods: Vec(Fn) = [] }
 pub struct Impl { of: i64, target: i64, methods: Vec(i64), span: tree.Span }
@@ -140,6 +152,12 @@ pub struct Sema {
     open_defaults: Vec(tree.Span) = []
     /// Key types written down, looked at once every type is known.
     keys: Vec(Key) = []
+    /// Where types stand that may have an array in them, for `check_sizes`.
+    wide: Vec(Key) = []
+    sizes: HashMap(i64, Size) = HashMap.new()
+    /// There was a mistake in one of them.
+    bad_constants: bool = false
+    unknown_lengths: Vec(Unknown) = []
     main: Option(i64) = .none
     /// The module with `main`.
     root: i64
@@ -187,6 +205,8 @@ pub fn Sema.run(mut self) !alloc !panic {
     for i in 0..self.traits.len() { self.resolve_trait(i) }
     for m in 0..self.modules.len() { self.resolve_fns(m) }
     check.all(mut self)
+    if self.types.arrays { self.check_sizes() }
+    self.check_lengths()
     if self.target.is_wasm() { self.check_target() }
     for k in self.keys {
         if !self.satisfies(k.ty, HASH) { self.diags.err("TYP_BAD_KEY", k.span, "${self.show_type(k.ty)} cannot be a key: ${self.why_not(k.ty, HASH)}") }
@@ -413,6 +433,7 @@ fn Sema.has_end(mut self, id: i64) !alloc {
 fn Sema.inside(mut self, ty: i64, mut seen: Seen, flat: bool) !alloc {
     match self.types.kind(ty) {
         .vec(e) => if !flat { self.add_inside(e, mut seen, flat) }
+        .array(e, _) => self.add_inside(e, mut seen, flat)
         .map(k, v) => if !flat {
             self.add_inside(k, mut seen, flat)
             self.add_inside(v, mut seen, flat)
@@ -428,6 +449,130 @@ fn Sema.inside(mut self, ty: i64, mut seen: Seen, flat: bool) !alloc {
 
 fn Sema.add_inside(mut self, ty: i64, mut seen: Seen, flat: bool) !alloc {
     if seen.add(ty) && flat && self.types.depth(ty) <= MAX_DEPTH { self.inside(ty, mut seen, flat) }
+}
+
+const ONE: Size = Size { bytes: 8, unit: 8 }
+
+pub fn Sema.size_of(mut self, t: i64) !alloc -> Size {
+    match self.types.kind(t) {
+        .simple => {
+            if t == types.STR { Size { bytes: 24, unit: 8 } }
+            else if types.is_int(t) { Size { bytes: types.bits(t) / 8, unit: types.bits(t) / 8 } }
+            else if t == types.F64 || t == types.PTR || t == types.HANDLE { ONE }
+            else { Size { bytes: 1, unit: 1 } }
+        }
+        .param(_, _, _) => Size { bytes: 1, unit: 1 }
+        .vec(_) | .map(_, _) => ONE
+        .func(_) => Size { bytes: 16, unit: 8 }
+        .array(elem, n) => {
+            let e = if n == 0 { Size { bytes: 1, unit: 1 } } else { self.size_of(elem) }
+            Size { bytes: min(1 << 40, e.bytes * max(1, n)), unit: e.unit, array: true }
+        }
+        .adt(id, args) => {
+            if let .some(x) = self.sizes.get(t) { return x }
+            let d = self.adts[id]
+            let all = Size { bytes: 0, unit: if d.is_enum { 4 } else { 1 } }
+            for f in d.fields { all.grow(self.size_of(self.types.subst(f.ty, args))) }
+            let most = 0
+            for v in d.variants {
+                let one = Size { bytes: 0, unit: 1 }
+                for p in v.payload {
+                    let ty = self.types.subst(p, args)
+                    one.grow(if self.boxed(t, ty) { ONE } else { self.size_of(ty) })
+                }
+                most = max(most, one.bytes)
+                all.unit = max(all.unit, one.unit)
+                all.array = all.array || one.array
+            }
+            if d.is_enum { all.bytes = all.unit + most }
+            all.bytes = (all.bytes + all.unit - 1) / all.unit * all.unit
+            self.sizes[t] = all
+            all
+        }
+    }
+}
+
+fn Size.grow(mut self, x: Size) {
+    self.bytes = min(1 << 40, (self.bytes + x.unit - 1) / x.unit * x.unit + x.bytes)
+    self.unit = max(self.unit, x.unit)
+    self.array = self.array || x.array
+}
+
+/// Whether it has an array in it and takes too many bytes. The tag of an enum does not count.
+fn Sema.too_wide(mut self, t: i64) !alloc -> bool {
+    let x = self.size_of(t)
+    let tag = if let .some(a) = self.adt_of(t) && self.adts[a.id].is_enum { x.unit } else { 0 }
+    x.array && x.bytes - tag > MAX_BYTES
+}
+
+/// Notes a type that may be too wide.
+pub fn Sema.widen(mut self, ty: i64, span: tree.Span) !alloc { if self.types.arrays { self.wide.push(Key { ty, span }) } }
+
+fn Sema.check_sizes(mut self) !alloc {
+    for i, a in self.adts { if a.type_params.is_empty() { self.widen(self.types.get(.adt(i, [])), a.decl.name.span) } }
+    let seen: HashSet(i64) = HashSet.new()
+    for x in self.wide {
+        if self.types.mentions(x.ty, .err) || self.types.mentions(x.ty, .param) || self.types.mentions(x.ty, .hole) || !self.too_wide(x.ty) { continue }
+        if seen.contains(x.ty) { continue }
+        seen.insert(x.ty)
+        if self.wide_inside(x.ty) { continue }
+        self.diags.err("TYP_TOO_WIDE", x.span, "${self.show_type(x.ty)} takes ${self.size_of(x.ty).bytes} bytes; with an array in it a value can have ${MAX_BYTES} at most, so use a `Vec`")
+    }
+}
+
+/// Mistakes in the constants themselves come first: they may be why one has no value.
+fn Sema.check_lengths(mut self) !alloc {
+    if self.bad_constants { return }
+    for x in self.unknown_lengths {
+        self.diags.err("TYP_ARRAY_LENGTH", x.span, "`${self.consts[x.id].name}` cannot be a length: it has to be a whole number made of numbers and other constants")
+    }
+}
+
+/// Whether a part is too wide by itself, which is said where that part is.
+fn Sema.wide_inside(mut self, t: i64) !alloc -> bool {
+    match self.types.kind(t) {
+        .array(e, _) => self.too_wide(e)
+        .adt(id, args) => {
+            let d = self.adts[id]
+            for f in d.fields { if self.too_wide(self.types.subst(f.ty, args)) { return true } }
+            for v in d.variants { for p in v.payload { if self.too_wide(self.types.subst(p, args)) { return true } } }
+            false
+        }
+        _ => false
+    }
+}
+
+/// The length in `[T; N]` and `[x; N]`: a number or the name of a constant.
+pub fn Sema.array_len(mut self, m: i64, e: tree.Expr) !alloc -> Option(i64) {
+    let value: Option(i64) = .none
+    if let .int(v) = e.kind { value = .some(if v > 9223372036854775807 { 9223372036854775807 } else { v.wrap_i64() }) }
+    if let .some(id) = constants.named(self, m, e) {
+        let k = self.consts[id]
+        let at = e.span
+        if let .field(obj, name) = e.kind && let .ident(q) = obj.kind && let .some(im) = self.modules[m].imports.get(q) {
+            at = name.span
+            self.modules[m].imports[q].used = true
+            self.use(obj.span, .none, .module(im.module))
+            if !k.decl.is_pub { self.diags.err("NAM_PRIVATE", at, "`${k.name}` is private to `${self.modules[im.module].name}`; put `pub` before it there") }
+        }
+        self.use(at, .some(k.decl.name.span), .symbol(.constant(id)))
+        let .some(x) = constants.known(mut self, id) else {
+            self.unknown_lengths.push(Unknown { id, span: e.span })
+            return .none
+        }
+        value = .some(x.value)
+    }
+    let .some(n) = value else { return self.no_length(e.span) }
+    if n < 0 || n > MAX_BYTES {
+        self.diags.err("TYP_ARRAY_LENGTH", e.span, "an array has 0 to ${MAX_BYTES} elements, not ${n}; more fit in a `Vec`")
+        return .none
+    }
+    value
+}
+
+pub fn Sema.no_length(mut self, span: tree.Span) !alloc -> Option(i64) {
+    self.diags.err("TYP_ARRAY_LENGTH", span, "the length of an array is a number, or the name of a constant: `const SIZE = ...`; for one that only the running program knows there is `Vec.filled(n, x)`")
+    .none
 }
 
 /// What the names in a type mean.
@@ -450,6 +595,13 @@ fn Sema.resolve_type(mut self, scope: Scope, t: tree.TypeExpr, allow_any: bool) 
             let effects = self.effect_set(f.effects, allow_any)
             let ret = if let .some(r) = f.ret { self.resolve(scope, r) } else { types.UNIT }
             self.types.get(.func(types.FnKind { params, effects, ret }))
+        }
+        .array(e, len) => {
+            let elem = self.resolve(scope, e)
+            let .some(n) = self.array_len(scope.module, len) else { return types.ERR }
+            let ty = self.types.get(.array(elem, n))
+            self.widen(ty, t.span)
+            ty
         }
         .named(n) => self.resolve_named(scope, t.span, n)
     }
@@ -489,7 +641,9 @@ fn Sema.resolve_named(mut self, scope: Scope, span: tree.Span, n: tree.NamedType
             let args: Vec(i64) = []
             for x in n.args { args.push(self.resolve(scope, x)) }
             if short { args.push(self.types.get(.adt(self.core_adt("Error"), []))) }
-            self.types.get(.adt(id, args))
+            let ty = self.types.get(.adt(id, args))
+            if !args.is_empty() { self.widen(ty, span) }
+            ty
         }
         .traits(_) => {
             self.diags.err("TYP_TRAIT_AS_TYPE", span, "`${name}` is a trait, not a type; write `<T: ${name}>` and use `T`")
@@ -741,13 +895,23 @@ fn Sema.any_err(self, f: Fn) !alloc -> bool { f.params.any(|p| self.types.mentio
 pub fn Sema.option_of(mut self, ty: i64) !alloc -> i64 { self.types.get(.adt(self.option, [ty])) }
 pub fn Sema.result_of(mut self, ok: i64, e: i64) !alloc -> i64 { self.types.get(.adt(self.result, [ok, e])) }
 
+/// What a `Vec` or an array has in it.
+pub fn Sema.elem_of(self, ty: i64) -> Option(i64) {
+    match self.types.kind(ty) {
+        .vec(e) => .some(e)
+        .array(e, _) => .some(e)
+        _ => .none
+    }
+}
+
 pub fn Sema.adt_of(self, ty: i64) -> Option(Owner) {
     if let .adt(id, args) = self.types.kind(ty) { .some(Owner { id, args }) } else { .none }
 }
 
 /// A payload that would make its own enum endless lives in a block of its own.
 pub fn Sema.boxed(mut self, choice: i64, payload: i64) !alloc -> bool {
-    if self.adt_of(payload).is_none() { return false }
+    let array = if let .array(_, _) = self.types.kind(payload) { true } else { false }
+    if self.adt_of(payload).is_none() && !array { return false }
     let seen: HashSet(i64) = HashSet.new()
     self.holds(payload, choice, mut seen)
 }
@@ -762,6 +926,7 @@ pub fn Sema.hollow(self, payload: i64) -> Option(i64) {
 /// Whether a `t` holds a `target` without a heap block in between.
 fn Sema.holds(mut self, t: i64, target: i64, mut seen: HashSet(i64)) !alloc -> bool {
     if t == target { return true }
+    if let .array(e, _) = self.types.kind(t) { return self.holds(e, target, mut seen) }
     let .some(a) = self.adt_of(t) else { return false }
     if seen.contains(t) { return false }
     seen.insert(t)
@@ -821,6 +986,7 @@ fn Sema.structural(mut self, ty: i64, bit: i64, mut seen: HashSet(i64)) !alloc -
         .param(_, _, bounds) => bounds & bit != 0
         .func(_) => false
         .vec(e) => bit != ORD && self.structural(e, bit, mut seen)
+        .array(e, _) => bit != ORD && self.structural(e, bit, mut seen)
         .map(k, v) => bit != ORD && bit != HASH && self.structural(k, bit, mut seen) && self.structural(v, bit, mut seen)
         .adt(id, args) => {
             if bit == ORD { return false }
@@ -873,6 +1039,7 @@ pub fn Sema.show_plain(self, ty: i64) !alloc -> str {
         .simple => types.NAMES[ty]
         .param(name, _, _) => name
         .vec(e) => "Vec(${self.show_plain(e)})"
+        .array(e, n) => "[${self.show_plain(e)}; ${n}]"
         .map(k, v) => "HashMap(${self.show_plain(k)}, ${self.show_plain(v)})"
         .adt(id, args) => {
             let name = self.adts[id].name

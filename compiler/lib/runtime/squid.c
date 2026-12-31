@@ -954,12 +954,14 @@ void sq_show(SqStr *b, const void *p, const SqType *t, bool inner) {
     case SQ_U64: return sq_show_u64(b, *(const uint64_t *)p);
     case SQ_F64: return sq_show_f64(b, *(const double *)p);
     case SQ_STR: return inner ? sq_show_quoted(b, *(const SqStr *)p) : sq_str_append(b, *(const SqStr *)p);
-    case SQ_VEC: {
-        const SqVec *v = *(SqVec *const *)p;
+    case SQ_VEC: case SQ_ARRAY: {
+        const SqVec *v = t->kind == SQ_VEC ? *(SqVec *const *)p : NULL;
+        const char *data = v ? v->data : p;
+        int64_t n = v ? v->len : t->n;
         sq_str_append(b, SQ_LIT("["));
-        for (int64_t i = 0; i < sq_vec_len(v); i++) {
+        for (int64_t i = 0; i < n; i++) {
             if (i) sq_str_append(b, SQ_LIT(", "));
-            sq_show(b, v->data + i * t->elem->size, t->elem, true);
+            sq_show(b, data + i * t->elem->size, t->elem, true);
         }
         return sq_str_append(b, SQ_LIT("]"));
     }
@@ -1142,6 +1144,14 @@ static SqVec *sqx_Vec_filled(int64_t n, const void *x, const SqType *t, const Sq
         sq_retain_as(t, x);
     }
     if (v) v->len = n;
+    return v;
+}
+static SqVec *sqx_Vec__from_array(const void *a, const SqType *t, const SqType *whole) {
+    SqVec *v = sq_vec_with(whole->n, t);
+    if (!v) return v;
+    memcpy(v->data, a, (size_t)whole->n * t->size);
+    v->len = whole->n;
+    sq_retain_as(whole, a);
     return v;
 }
 static void sqx_Vec_clear(SqVec **v, const SqType *t) {
@@ -2096,6 +2106,7 @@ static uint64_t sq_number(const SqType *t) {
 }
 // Choose a finite constructor even when the first alternative is recursive.
 static bool sq_finite(const SqType *t, const SqType **path, int depth, int *tag) {
+    if (t->kind == SQ_ARRAY && t->n) return sq_finite(t->elem, path, depth, NULL);
     if (t->kind != SQ_ENUM && t->kind != SQ_STRUCT) return true;
     for (int i = 0; i < depth; i++) if (path[i] == t) return false;
     if (depth == 128) return false;
@@ -2154,6 +2165,18 @@ static void sq_draw_part(void *p, const SqType *t, int depth, const SqType **pat
         free(b);
         return;
     }
+    case SQ_ARRAY:
+        // The numbers for a test do not last for many: then it repeats.
+        for (int i = 0; i < t->n; i++) {
+            char *at = (char *)p + i * t->elem->size;
+            if (i < 64) sq_draw_part(at, t->elem, depth + 1, path, ancestors);
+            else {
+                memcpy(at, at - 64 * t->elem->size, t->elem->size);
+                sq_retain_as(t->elem, at);
+            }
+        }
+        sq_length = t->n;
+        return;
     case SQ_STRUCT: case SQ_ENUM: {
         // Keep the path used by sq_finite while materializing its choice.
         // Restarting the search at each field could alternate A -> B -> A.

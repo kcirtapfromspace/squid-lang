@@ -45,8 +45,14 @@ pub fn startsTypes(tokens: []const Token, at: usize) bool {
     var i = at + 1;
     var depth: u32 = 0;
     while (i + 1 < tokens.len) : (i += 1) switch (tokens[i].tag) {
-        .ident, .dot, .comma, .kw_fn, .kw_mut, .arrow, .bang => {},
-        .l_paren => depth += 1,
+        .ident, .dot, .comma, .kw_fn, .kw_mut, .arrow, .bang, .semicolon => {},
+        .l_paren, .l_bracket => depth += 1,
+        // `[T; 4]`, `[T; N]`, `[T; sizes.N]`, and not `xs[i]`.
+        .int => if (tokens[i - 1].tag != .semicolon) return false,
+        .r_bracket => {
+            if (depth == 0 or tokens[i - 2].tag != .semicolon and !(tokens[i - 2].tag == .dot and tokens[i - 4].tag == .semicolon)) return false;
+            depth -= 1;
+        },
         .r_paren => {
             if (depth == 0) return false;
             depth -= 1;

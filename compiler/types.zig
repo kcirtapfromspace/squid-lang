@@ -78,6 +78,7 @@ pub const Kind = union(enum) {
     /// A type parameter, while generic code is checked by itself.
     param: struct { name: []const u8, index: u32, bounds: u64 },
     vec: Type,
+    array: struct { elem: Type, len: u32 },
     map: struct { key: Type, value: Type },
     adt: struct { id: u32, args: []const Type },
     fn_: struct { params: []const FnParam, effects: Effects, ret: Type },
@@ -93,6 +94,8 @@ pub const Types = struct {
     sizes: std.ArrayList(struct { depth: u32, parts: u32 }) = .empty,
     /// Someone asked for a type with too many parts and got `err`. Whoever sees this reports it.
     too_big: bool = false,
+    /// There is an array somewhere.
+    arrays: bool = false,
     index: std.HashMapUnmanaged(Type, void, Ctx, 80) = .empty,
 
     const Ctx = struct {
@@ -125,6 +128,10 @@ pub const Types = struct {
                 h.update(std.mem.asBytes(&p.bounds));
             },
             .vec => |t| h.update(std.mem.asBytes(&t)),
+            .array => |a| {
+                h.update(std.mem.asBytes(&a.elem));
+                h.update(std.mem.asBytes(&a.len));
+            },
             .map => |m| {
                 h.update(std.mem.asBytes(&m.key));
                 h.update(std.mem.asBytes(&m.value));
@@ -151,6 +158,7 @@ pub const Types = struct {
             .simple => false,
             .param => |p| p.index == b.param.index and p.bounds == b.param.bounds and std.mem.eql(u8, p.name, b.param.name),
             .vec => |t| t == b.vec,
+            .array => |x| x.elem == b.array.elem and x.len == b.array.len,
             .map => |m| m.key == b.map.key and m.value == b.map.value,
             .adt => |x| x.id == b.adt.id and std.mem.eql(Type, x.args, b.adt.args),
             .fn_ => |f| blk: {
@@ -190,6 +198,7 @@ pub const Types = struct {
         switch (own) {
             .simple, .param => {},
             .vec => |e| t.add(e, &depth_, &parts),
+            .array => |a| t.add(a.elem, &depth_, &parts),
             .map => |m| for ([_]Type{ m.key, m.value }) |x| t.add(x, &depth_, &parts),
             .adt => |a| for (a.args) |x| t.add(x, &depth_, &parts),
             .fn_ => |f| {
@@ -202,6 +211,7 @@ pub const Types = struct {
             t.index.removeByPtr(found.key_ptr);
             return .err;
         }
+        if (own == .array) t.arrays = true;
         const ty: Type = @enumFromInt(t.kinds.items.len);
         try t.kinds.append(t.arena, own);
         try t.sizes.append(t.arena, .{ .depth = depth_ + 1, .parts = parts });
@@ -215,6 +225,7 @@ pub const Types = struct {
             .simple => return ty,
             .param => |p| return if (p.index < args.len) args[p.index] else ty,
             .vec => |e| return t.get(.{ .vec = t.subst(e, args) }),
+            .array => |a| return t.get(.{ .array = .{ .elem = t.subst(a.elem, args), .len = a.len } }),
             .map => |m| return t.get(.{ .map = .{ .key = t.subst(m.key, args), .value = t.subst(m.value, args) } }),
             .adt => |a| {
                 if (a.args.len == 0) return ty;
@@ -247,6 +258,7 @@ pub const Types = struct {
             .simple => return (what == .hole and ty == .hole) or (what == .err and ty == .err),
             .param => return what == .param,
             .vec => |e| return t.mentions(e, what),
+            .array => |a| return t.mentions(a.elem, what),
             .map => |m| return t.mentions(m.key, what) or t.mentions(m.value, what),
             .adt => |a| {
                 for (a.args) |x| if (t.mentions(x, what)) return true;
@@ -269,6 +281,7 @@ pub const Types = struct {
                 slots[p.index] = actual;
             },
             .vec => |e| if (t.kind(actual) == .vec) t.infer(e, t.kind(actual).vec, slots),
+            .array => |a| if (t.kind(actual) == .array and t.kind(actual).array.len == a.len) t.infer(a.elem, t.kind(actual).array.elem, slots),
             .map => |m| if (t.kind(actual) == .map) {
                 t.infer(m.key, t.kind(actual).map.key, slots);
                 t.infer(m.value, t.kind(actual).map.value, slots);

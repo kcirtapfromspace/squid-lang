@@ -1,7 +1,10 @@
-//! Which constant needs which, also through functions and through the `show` of what they print.
+//! Which constant needs which, also through functions and through the `show` of what they print. And the values of those
+//! that are plain whole numbers, which the length of an array needs before anything is checked.
 import "./check"
 import "./sema"
 import "./tir"
+import "./tree"
+import "./types"
 
 /// The constants that must be ready before `id`: those it reads, and those read by what it calls.
 pub fn needs(mut s: sema.Sema, id: i64) !alloc !panic -> Vec(i64) {
@@ -16,7 +19,10 @@ pub fn needs(mut s: sema.Sema, id: i64) !alloc !panic -> Vec(i64) {
 /// Reports constants that need themselves. Every body is checked by now, without a mistake.
 pub fn cycles(mut s: sema.Sema) !alloc !panic {
     for id in 0..s.consts.len() {
-        if needs_itself(mut s, id) { s.diags.err("CST_CYCLE", s.consts[id].decl.name.span, "the constant `${s.consts[id].name}` needs itself, through what it calls") }
+        if needs_itself(mut s, id) {
+            s.bad_constants = true
+            s.diags.err("CST_CYCLE", s.consts[id].decl.name.span, "the constant `${s.consts[id].name}` needs itself, through what it calls")
+        }
     }
 }
 
@@ -34,6 +40,142 @@ fn needs_itself(mut s: sema.Sema, id: i64) !alloc !panic -> bool {
         k += 1
     }
     false
+}
+
+/// The value of a constant that is made of whole numbers and other constants, exactly as the program would work it out.
+/// None is no mistake yet: perhaps the program stops there, or this here does not know how.
+pub fn known(mut s: sema.Sema, id: i64) !alloc -> Option(sema.Whole) {
+    let k = s.consts[id]
+    if let .some(x) = k.known { return x }
+    // One that needs itself has no value.
+    s.consts[id].known = .some(.none)
+    let .constant(d) = k.decl.kind else { return .none }
+    let want = types.HOLE
+    if let .some(t) = d.ty {
+        let .named(n) = t.kind else { return .none }
+        if n.module.is_some() { return .none }
+        want = types.primitive(n.name.text)?
+        if !types.is_int(want) { return .none }
+    }
+    let x = whole(mut s, k.module, d.value, want)?
+    s.consts[id].known = .some(.some(x))
+    .some(x)
+}
+
+/// The value of an expression that is a number or such a constant.
+pub fn number(mut s: sema.Sema, n: tir.Node) !alloc -> Option(i64) {
+    match n.kind {
+        .int(v) => if types.is_signed(n.ty) || v <= MOST { .some(v.wrap_i64()) } else { .none }
+        .constant(id) => .some(known(mut s, id)?.value)
+        _ => .none
+    }
+}
+
+const MOST: u64 = 9223372036854775807
+
+/// The constant that `N` or `mod.N` names in module `m`.
+pub fn named(s: sema.Sema, m: i64, e: tree.Expr) -> Option(i64) {
+    let sym = match e.kind {
+        .ident(name) => s.modules[m].names.get(name)?
+        .field(obj, name) => {
+            let .ident(q) = obj.kind else { return .none }
+            s.modules[s.modules[m].imports.get(q)?.module].names.get(name.text)?
+        }
+        _ => return .none
+    }
+    if let .constant(id) = sym { .some(id) } else { .none }
+}
+
+fn whole(mut s: sema.Sema, m: i64, e: tree.Expr, want: i64) !alloc -> Option(sema.Whole) {
+    let own = if want == types.HOLE { types.I64 } else { want }
+    match e.kind {
+        .int(v) => if v <= MOST { fits(v.wrap_i64(), own) } else { .none }
+        .neg(x) => {
+            if let .int(v) = x.kind { return if v <= MOST { fits(-v.wrap_i64(), own) } else { .none } }
+            let v = whole(mut s, m, x, want)?
+            if v.value == LEAST { .none } else { fits(-v.value, v.ty) }
+        }
+        .ident(_) | .field(_, _) => {
+            let x = known(mut s, named(s, m, e)?)?
+            if want == types.HOLE || want == x.ty { .some(x) } else { .none }
+        }
+        .binary(op, _, lhs, rhs) => {
+            let shift = op == .shl || op == .shr
+            if bare(lhs) && !bare(rhs) && !shift {
+                let r = whole(mut s, m, rhs, want)?
+                let l = whole(mut s, m, lhs, r.ty)?
+                return fits(work_out(op, l.value, r.value, l.ty)?, l.ty)
+            }
+            let l = whole(mut s, m, lhs, want)?
+            let r = whole(mut s, m, rhs, if shift && is_name(rhs) { types.HOLE } else { l.ty })?
+            fits(work_out(op, l.value, r.value, l.ty)?, l.ty)
+        }
+        _ => .none
+    }
+}
+
+fn is_name(e: tree.Expr) -> bool {
+    match e.kind {
+        .ident(_) | .field(_, _) => true
+        _ => false
+    }
+}
+
+const LEAST: i64 = -9223372036854775807 - 1
+
+/// None where the program would stop, and where the way there needs more than an `i64`.
+fn work_out(op: tree.BinOp, x: i64, y: i64, ty: i64) -> Option(i64) {
+    let bits = types.bits(ty)
+    match op {
+        .add => {
+            let r = x.wrapping_add(y)
+            if (r < x) == (y < 0) { .some(r) } else { .none }
+        }
+        .sub => {
+            let r = x.wrapping_sub(y)
+            if (r > x) == (y < 0) { .some(r) } else { .none }
+        }
+        .mul => times(x, y)
+        .div => if y == 0 || y == -1 && x == LEAST { .none } else { .some(x / y) }
+        .rem => if y == 0 { .none } else { .some(x % y) }
+        .bit_and => .some(x & y)
+        .bit_or => .some(x | y)
+        .bit_xor => .some(x ^ y)
+        .shl => {
+            if y < 0 || y >= bits || y > 62 { return .none }
+            // Bits move out of a number without a sign.
+            times(if types.is_signed(ty) || bits == 64 { x } else { x & ((1 << (bits - y)) - 1) }, 1 << y)
+        }
+        .shr => if y < 0 || y >= bits { .none } else { .some(x >> y) }
+        _ => .none
+    }
+}
+
+fn times(x: i64, y: i64) -> Option(i64) {
+    if x == 0 { return .some(0) }
+    if x == -1 && y == LEAST { return .none }
+    let r = x.wrapping_mul(y)
+    if r / x == y { .some(r) } else { .none }
+}
+
+/// Whether a number takes its type from what is next to it.
+fn bare(e: tree.Expr) -> bool {
+    match e.kind {
+        .int(_) => true
+        .neg(x) => bare(x)
+        .binary(op, _, lhs, rhs) => bare(lhs) && (op == .shl || op == .shr || bare(rhs))
+        _ => false
+    }
+}
+
+fn fits(value: i64, ty: i64) -> Option(sema.Whole) {
+    let bits = types.bits(ty)
+    if !types.is_signed(ty) && value < 0 { return .none }
+    if bits < 64 {
+        let end = 1 << (if types.is_signed(ty) { bits - 1 } else { bits })
+        if value >= end || value < -end { return .none }
+    }
+    .some(sema.Whole { value, ty })
 }
 
 struct Walk {
@@ -73,6 +215,7 @@ fn Walk.show_of(mut self, mut s: sema.Sema, ty: i64) !alloc !panic {
     self.shown.insert(ty)
     match s.types.kind(ty) {
         .vec(e) => self.show_of(mut s, e)
+        .array(e, _) => self.show_of(mut s, e)
         .map(k, v) => {
             self.show_of(mut s, k)
             self.show_of(mut s, v)

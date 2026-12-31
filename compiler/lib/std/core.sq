@@ -456,6 +456,9 @@ pub extern fn Vec.slice<T>(self: Vec(T), from: i64, to: i64) !alloc -> Vec(T) fr
 pub extern fn Vec.reverse<T>(mut self: Vec(T)) !alloc from "squid"
 
 /// Element `i` of the result is `self[order[i]]`.
+/// `to_vec` of an array: `A` is `[T; N]`.
+extern fn Vec._from_array<T, A>(a: A) !alloc -> Vec(T) from "squid"
+
 extern fn Vec._reorder<T>(mut self: Vec(T), order: Vec(i64)) !alloc from "squid"
 
 /// Smallest first, NaN last. Equal elements keep their order.

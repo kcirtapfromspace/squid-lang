@@ -72,7 +72,10 @@ pub enum Kind {
     struct_new(Vec(FieldInit))
     /// variant, payload
     enum_new(i64, Vec(Node))
+    /// `[a, b]`: a `Vec` or an array, as the type says.
     vec_new(Vec(Node))
+    /// An array with this in every place.
+    repeat(Node)
     neg(Node)
     not(Node)
     bit_not(Node)
@@ -129,6 +132,7 @@ pub fn Node.parts(self) !alloc -> Vec(Node) {
     match self.kind {
         .field(x, _) => [x]
         .cell(x) => [x]
+        .repeat(x) => [x]
         .neg(x) => [x]
         .not(x) => [x]
         .bit_not(x) => [x]
