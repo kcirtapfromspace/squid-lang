@@ -2421,7 +2421,10 @@ fn Fun.statement(mut self, mut g: Gen, s: tir.Stmt, stream: str) !alloc !panic {
         // A loop stops before each round, and what is put off when it runs.
         .loop(_, _, _) | .later(_) => {}
         .bind(id, _) => self.stop(mut g, self.body.locals[id].span, .statement)
-        .expr(n) => self.stop_in(mut g, n)
+        .expr(n) => {
+            if let .block(_, _) = n.kind { self.stop(mut g, n.span, .silent) }
+            self.stop_in(mut g, n)
+        }
         _ => self.stop(mut g, at, .statement)
     }
     let here = self.now

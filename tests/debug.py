@@ -35,6 +35,22 @@ def session(path, way):
     return f"exit {code}\n" + "".join(difflib.unified_diff(want.splitlines(True), got.splitlines(True), "wanted", "got"))
 
 
+def book(way):
+    """The sessions that stand in the documents, each with the program before it."""
+    docs, bad, n = HERE.parent / "docs", "", 0
+    for doc in [*docs.glob("*.md"), *docs.glob("book/*.md")]:
+        if doc.name == "duck-log.md": continue
+        text = doc.read_text()
+        for m in re.finditer(r"^```text\n\$ squidc debug (\S+)\n(.*?)^```\n", text, re.M | re.S):
+            n += 1
+            program = re.findall(r"^```squid\n(.*?)^```\n", text[:m.start()], re.M | re.S)[-1]
+            with tempfile.TemporaryDirectory() as tmp:
+                (pathlib.Path(tmp) / m[1]).write_text(program)
+                got, _ = piped(m[1], re.findall(r"^\(squid\) (.*)$", m[2], re.M), way, tmp)
+            if got.rstrip("\n") != m[2].rstrip("\n"): bad += f"{doc.name} has\n{m[2]}and it is\n{got}"
+    return bad or (None if n else "there is no session in the documents")
+
+
 def write():
     for path in sorted((HERE / "debug").glob("*.sq")):
         typed = path.with_suffix(".in")
@@ -265,6 +281,36 @@ def a_thread_ends(tmp, way):
     assert code == 0 and out.endswith("(squid) next\n2\nThe program has ended.\n(squid) \n"), out
 
 
+DROPPING = """import "std/task"
+import "std/time"
+
+fn main() !alloc !io !thread !time {
+    let go: task.Channel(i64) = task.Channel.new(0)
+    let other = task.spawn(|| {
+        let n = go.receive() ?? 0
+        time.sleep(0.005)
+        n + 1
+    })
+    {
+        let big: Vec(str) = []
+        for i in 0..3000000 { big.push("a string that needs a block of its own: ${i}") }
+        let _ = go.send(big.len())
+    }
+    print(other.join())
+}
+"""
+
+
+def dropping(tmp, way):
+    """Somebody else stops while a large value is being given back: its name is gone by then."""
+    (tmp / "dropping.sq").write_text(DROPPING)
+    out, code = piped("dropping.sq", ["break 9", "run", "thread 1", "where", "locals", "continue"], way, tmp)
+    said = out.split("(squid) ")
+    assert code == 0 and "breakpoint 1" in said[2] and "3000001" in said[6], out
+    assert "> 0  main at dropping.sq:11\n" in said[4], out
+    assert "big" not in said[5] and "go = " in said[5], out
+
+
 # ---- an editor
 
 class Editor:
@@ -419,14 +465,30 @@ fn main() !alloc !io !proc {
 def editor_flood(tmp, way):
     """More than any pipe holds, and all of it is there before the program stops."""
     program = tmp / "flood.sq"
-    program.write_text('fn main() !alloc !io {\n    let line = "é".repeat(5000)\n    for i in 0..300 { print(line) }\n    print("done")\n}\n')
+    program.write_text('import "std/io"\n\nfn main() !alloc !io {\n    let line = "é".repeat(5000)\n    for i in 0..300 { print(line) }\n    let _ = io.write_bytes("no end".bytes())\n    print("done")\n}\n')
     e = Editor(way, cwd=tmp)
     try:
-        e.begin(program, [{"line": 4}])
+        e.begin(program, [{"line": 7}])
         e.event("stopped")
-        assert e.said == ("é" * 5000 + "\n") * 300, (len(e.said), e.said.count("\ufffd"))
+        assert e.said == ("é" * 5000 + "\n") * 300 + "no end", (len(e.said), e.said.count("\ufffd"))
         e.ask("disconnect")
         assert e.p.wait(LONG) == 0
+    finally: e.end()
+
+
+def editor_entry(tmp, way):
+    """Held at the first statement, with arguments, from a folder of its own."""
+    program = tmp / "entry.sq"
+    program.write_text('import "std/env"\n\nfn main() !alloc !env !io {\n    let all = env.args()\n    print(all)\n}\n')
+    e = Editor(way, cwd="/")
+    try:
+        e.begin(program, stopOnEntry=True, args=["ä b", "2"])
+        assert e.event("stopped")["reason"] == "entry" and e.frame()["line"] == 4
+        e.ask("next", threadId=1)
+        assert e.event("stopped")["reason"] == "step"
+        assert '"ä b", "2"]' in e.names(e.frame())["all"]["value"]
+        e.ask("continue", threadId=1)
+        assert e.event("exited")["exitCode"] == 0
     finally: e.end()
 
 
@@ -480,8 +542,9 @@ def main():
     only = [a for a in sys.argv[1:] if not a.startswith("-")]
     jobs = []
     for way in WAYS:
+        jobs.append((f"book, {way}", lambda way=way: book(way)))
         for p in sorted((HERE / "debug").glob("*.sq")): jobs.append((f"session {p.stem}, {way}", lambda p=p, way=way: session(p, way)))
-        for f in (terminal, keys, left_alone, threads, a_thread_ends, editor, editor_input, editor_flood, editor_mistake, untouched):
+        for f in (terminal, keys, left_alone, threads, a_thread_ends, dropping, editor, editor_input, editor_flood, editor_entry, editor_mistake, untouched):
             def one(f=f, way=way):
                 with tempfile.TemporaryDirectory() as tmp:
                     try: return f(pathlib.Path(tmp).resolve(), way)

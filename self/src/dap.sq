@@ -294,7 +294,8 @@ fn Adapter.words(self) !alloc -> str { if self.s.words.len() > 2 { self.s.words[
 
 fn Adapter.tell(mut self) !alloc !io {
     let s = self.s
-    let reason = match s.why { .breakpoint => "breakpoint", .trap | .fault => "exception", .pause | .waiting => "pause", .start => "entry", _ => "step" }
+    let reason = match s.why { .breakpoint => "breakpoint", .trap | .fault => "exception", .pause | .waiting => "pause", .start => "entry", _ => if self.stop_on_entry { "entry" } else { "step" } }
+    self.stop_on_entry = false
     let words = if s.why == .waiting { "waiting for something, or busy in the library" } else { self.words() }
     self.event("stopped", Stopped { reason, description: if s.why == .trap || s.why == .fault { "Stopped by a trap" } else { "Stopped" }, text: words, threadId: s.thread, allThreadsStopped: true, hitBreakpointIds: s.hit })
 }

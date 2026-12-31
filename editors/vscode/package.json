@@ -7,7 +7,8 @@
   "license": "(MIT OR Apache-2.0)",
   "engines": { "vscode": "^1.82.0" },
   "main": "./extension.js",
-  "categories": ["Programming Languages"],
+  "activationEvents": ["onDebugResolve:squid"],
+  "categories": ["Programming Languages", "Debuggers"],
   "contributes": {
     "languages": [{
       "id": "squid",
@@ -19,6 +20,24 @@
       "language": "squid",
       "scopeName": "source.squid",
       "path": "./syntaxes/squid.tmLanguage.json"
+    }],
+    "breakpoints": [{ "language": "squid" }],
+    "debuggers": [{
+      "type": "squid",
+      "label": "Squid",
+      "languages": ["squid"],
+      "configurationAttributes": {
+        "launch": {
+          "required": ["program"],
+          "properties": {
+            "program": { "type": "string", "description": "The file with main, or a folder with a squid.toml." },
+            "args": { "type": "array", "items": { "type": "string" }, "description": "What the program gets as arguments." },
+            "cwd": { "type": "string", "description": "The folder that the program runs in." },
+            "stopOnEntry": { "type": "boolean", "default": false, "description": "Stop at the first statement of main." }
+          }
+        }
+      },
+      "initialConfigurations": [{ "type": "squid", "request": "launch", "name": "Squid", "program": "${file}", "cwd": "${workspaceFolder}" }]
     }],
     "configuration": {
       "title": "Squid",

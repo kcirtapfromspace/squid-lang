@@ -52,7 +52,7 @@ A program without `!fs` needs a few files to work at all: its own, those in `/us
   The filter names what is forbidden, and refuses every system call that is newer than itself. On a kernel without Landlock (before 5.13, or switched off) the program can
   read files, but not write them.
 - **macOS**: the system's sandbox. It needs about 4 ms, more than twice what an empty program takes, so there only programs that contain something the
-  compiler has not checked are held: C, a `trusted fn`, or a library that is linked. `--confined` holds every one, and so does `squidc run`. Code that a library runs when it is loaded comes first and is free.
+  compiler has not checked are held: C, a `trusted fn`, or a library that is linked. `--confined` holds every one, and so do `squidc run` and `squidc debug`. Code that a library runs when it is loaded comes first and is free.
 - **Not held**: `squidc test`, `--sanitize` and `squidc profile`, a program that already runs inside of a sandbox on a Mac, 32-bit systems, WebAssembly (which has its own walls).
 
 `squidc build --confined` makes a program that stops with a message where it cannot be held, and also if it may start others. Without it, such a program runs as any other

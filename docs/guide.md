@@ -40,6 +40,8 @@ test "parse" {
 compiler suggests, such as missing effects), `squidc fmt`, `squidc doc std/fs`. `squidc profile file.sq`
 runs a program and says which functions and lines take the time and the memory, where a value was copied
 because something else held it, and which `Mutex` threads wait for; stop a server with Ctrl-C to read it.
+`squidc debug file.sq` holds a program at a trap, at a breakpoint (`break 12 if n > 3`) or on Ctrl-C, steps through it and
+prints what its variables have; `squidc debug --dap` does it for [editors](../editors/README.md).
 
 ## Tests with inputs
 
