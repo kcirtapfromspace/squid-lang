@@ -233,6 +233,13 @@ const App = struct {
         fatal("no WebAssembly C compiler found; install zig or wasi-sdk (set WASI_SDK_PATH), or set SQUID_WASM_CC", .{});
     }
 
+    /// The C compiler that came with squidc, LLVM in a folder of its own. It knows no libraries of the system, only C itself.
+    fn ownCc(app: *App, p: *project.Project) ?[]const u8 {
+        const home = app.env.get("SQUID_HOME") orelse p.diags.print("{s}/.local/share/squid", .{app.env.get("HOME") orelse ""});
+        const cc = p.diags.print("{s}/llvm/cc", .{home});
+        return if (p.exists(cc)) cc else null;
+    }
+
     /// Runs the C compiler unless the same code was built before. Gives the program's path.
     fn compile(app: *App, p: *project.Project, s: *sema.Sema, options: codegen.Options) ![]const u8 {
         var opts = options;
@@ -254,7 +261,8 @@ const App = struct {
             }
             if (app.sanitize) try argv.append(app.a, "-DSQ_LEAKS");
         } else {
-            cc_name = app.env.get("SQUID_CC") orelse app.env.get("CC") orelse "cc";
+            const alone = c.libs.len == 0 and !app.sanitize and !app.thread_sanitize and !options.lines;
+            cc_name = app.env.get("SQUID_CC") orelse app.env.get("CC") orelse (if (alone) app.ownCc(p) else null) orelse "cc";
             try argv.appendSlice(app.a, &.{ cc_name, "-std=gnu17", if (app.release) "-O3" else "-O1", "-fno-strict-aliasing", "-fno-finite-loops", "-ffp-contract=off", "-w", "-pthread", "-fno-omit-frame-pointer" });
             if (!app.release) try argv.appendSlice(app.a, &.{ "-DSQ_DEV", "-fno-optimize-sibling-calls" });
             if (@import("builtin").os.tag == .linux) {

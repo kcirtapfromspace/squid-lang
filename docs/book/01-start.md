@@ -1,6 +1,6 @@
 # Getting started
 
-Squid compiles to C and builds native binaries through the system C compiler. One program, `squidc`, handles running,
+Squid compiles to C and builds native binaries through a C compiler. One program, `squidc`, handles running,
 testing, checking, formatting, docs and editor support.
 
 ## Installing squidc
@@ -12,7 +12,8 @@ curl -fsSL https://squid-lang.org/install.sh | sh
 ```
 
 The script fetches the latest release, compares its checksum and puts `squidc` in `~/.local/bin`. `SQUID_BIN` names another
-folder, `SQUID_VERSION=v0.2.0` another release. You also need a C compiler: `xcode-select --install` on a Mac,
+folder, `SQUID_VERSION=v0.2.0` another release. Up to 0.2.0 you also need a C compiler; from 0.3.0 on
+one comes along, for all but programs that link libraries of the system: `xcode-select --install` on a Mac,
 `apt install clang` on Debian.
 
 To build it yourself you need Zig 0.16 as well. Clone the branch `v1`, since `main` holds the first Squid, another language:
@@ -30,7 +31,8 @@ directory to your `PATH`, in the file your shell starts with:
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-`squidc` does not need Zig for native programs. It calls `cc`, or the compiler named in `SQUID_CC`. Standard
+`squidc` does not need Zig for native programs. It calls the C compiler that came along, `cc` where there is none, or the one named in
+`SQUID_CC`. Standard
 library modules that wrap C libraries link them only when a program imports them: `std/http` needs `libcurl`,
 `std/sqlite` needs `libsqlite3`, `std/gzip` needs `zlib`, and `std/postgres` needs `libpq`. Encrypted connections in
 `std/net` use `libcurl` as well.

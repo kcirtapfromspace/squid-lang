@@ -41,7 +41,9 @@ line or stands at column zero. Keep that convention when changing the backend.
 
 Under the existing cache's `build/objects`, each object key includes the source and common
 header bytes, compiler path and file metadata, compiler arguments and relevant environment.
-`SQUID_CC` takes precedence over `CC`, then `cc`. Link keys include the ordered objects and
+`SQUID_CC` takes precedence over `CC`, then the compiler that came along (`$SQUID_HOME/llvm/cc`, by default below
+`~/.local/share/squid`), then `cc`. The one that came along is left aside for programs that link a library of the system, for
+sanitizers and for the profiler: it knows C and nothing else. `tools/llvm.sh` packs it from Zig, pinned in `tools/llvm.sums`. Link keys include the ordered objects and
 link arguments. A builder locks just the entry it is filling and checks again after locking.
 It renames a completed output into place, then records its size. A missing or short file is a
 miss. Each compiler runs in a process group so interruption can stop its descendants too.

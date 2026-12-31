@@ -138,8 +138,8 @@ test "labels" {
 
 ## Tools
 
-`squidc new | check | build | run | test | fmt | fix | lsp | doc | add | fetch`. One C compiler is needed
-to build (`cc`, or `$SQUID_CC`). `squid.toml` holds name, entry, dependencies (path or git, locked by
+`squidc new | check | build | run | test | fmt | fix | lsp | doc | add | fetch`. A C compiler is needed
+to build: since 2026-12-30 one comes along (LLVM), and `cc` or `$SQUID_CC` do as well. `squid.toml` holds name, entry, dependencies (path or git, locked by
 commit) and what each may do.
 
 ## Library

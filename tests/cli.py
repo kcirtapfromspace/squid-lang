@@ -97,16 +97,16 @@ with tempfile.TemporaryDirectory() as tmp:
         check("parallel parts", build.wait(timeout=60) == 0, build.stderr.read())
         if not build.returncode:
             check("linked parts", subprocess.check_output([tmp / out]) == b"2640\n")
-    before = {p: p.stat().st_mtime_ns for p in cache.rglob("*.o")}
+    before = {p: p.stat().st_mtime_ns for p in (cache / "build").rglob("*.o")}
     check("multiple program parts", len(before) >= 3, str(before))
     parts(2)
     squidc("build", source, "-o", "edited", cwd=tmp)
-    after = set(cache.rglob("*.o"))
+    after = set((cache / "build").rglob("*.o"))
     check("one object rebuilt", len(after - before.keys()) == 1)
     check("reused objects", all(p.stat().st_mtime_ns == t for p, t in before.items()))
     for obj in after - before.keys():
         obj.write_bytes(b"cut")
-    for binary in cache.rglob("program"):
+    for binary in (cache / "build").rglob("program"):
         binary.write_bytes(b"cut")
     squidc("build", source, "-o", "repaired", cwd=tmp)
     check("cache repair", subprocess.check_output([tmp / "repaired"]) == b"2641\n")
@@ -191,6 +191,28 @@ fn main() !alloc !io !proc -> Result(i64) {
         del ENV["SQUID_CC"]
     else:
         ENV["SQUID_CC"] = old_cc
+
+    # The C compiler that came along is for programs that need no library of the system, and only where nobody chose another.
+    chosen = {name: ENV.pop(name) for name in ("SQUID_CC", "CC", "SQUID_HOME") if name in ENV}
+    own, used = tmp / "home/llvm/cc", tmp / "used"
+    own.parent.mkdir(parents=True)
+    own.write_text(f'#!/bin/sh\necho >> "{used}"\nexec {shutil.which(chosen.get("SQUID_CC", "cc"))} "$@"\n')
+    own.chmod(0o755)
+    (tmp / "plain.sq").write_text('fn main() !io { print("own") }\n')
+    (tmp / "zlib.sq").write_text('import "std/gzip"\n\nfn main() !io !alloc { print(gzip.compress("a".bytes()).len() > 0) }\n')
+    ENV["SQUID_HOME"] = str(tmp / "home")
+    for args, wanted in [(("run", "plain.sq"), True), (("run", "--sanitize", "plain.sq"), False), (("run", "zlib.sq"), False)]:
+        used.unlink(missing_ok=True)
+        squidc(*args, cwd=tmp)
+        check(f"own C compiler: {args}", used.exists() == wanted)
+    ENV["SQUID_CC"] = chosen.get("SQUID_CC", "cc")
+    used.unlink(missing_ok=True)
+    (tmp / "plain.sq").write_text('fn main() !io { print("chosen") }\n')
+    squidc("run", "plain.sq", cwd=tmp)
+    check("a chosen C compiler comes first", not used.exists())
+    for name in ("SQUID_CC", "SQUID_HOME"):
+        del ENV[name]
+    ENV.update(chosen)
 
     # Close the reader before the compiler starts so even a short write must fail.
     for args, reason in [(("version",), "BrokenPipe"), (("doc",), "WriteFailed"), (("lsp",), "BrokenPipe")]:

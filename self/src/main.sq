@@ -223,7 +223,8 @@ fn App.compile(mut self, mut f: Program, options: codegen.Options) !alloc !env !
         cc = wcc.name
         flags = wcc.argv
     } else {
-        cc = env.get("SQUID_CC") ?? env.get("CC") ?? "cc"
+        let alone = c.libs.len() == 0 && !self.sanitize && !self.thread_sanitize && !options.lines
+        cc = env.get("SQUID_CC") ?? env.get("CC") ?? (if alone { own_cc() } else { .none }) ?? "cc"
         flags = [cc, "-std=gnu17", if self.release { "-O3" } else { "-O1" }, "-fno-strict-aliasing", "-fno-finite-loops", "-ffp-contract=off", "-w", "-pthread", "-fno-omit-frame-pointer"]
         if !self.release { flags.extend(["-DSQ_DEV", "-fno-optimize-sibling-calls"]) }
         if !macos() {
@@ -291,6 +292,13 @@ fn App.compile(mut self, mut f: Program, options: codegen.Options) !alloc !env !
     if !options.lines { ensure(fs.rename(fresh, bin)) }
     ensure(fs.write_text(key_path, key))
     bin
+}
+
+/// The C compiler that came with squidc, LLVM in a folder of its own. It knows no libraries of the system, only C itself.
+fn own_cc() !alloc !env !fs -> Option(str) {
+    let home = env.get("SQUID_HOME") ?? "${env.get("HOME") ?? ""}/.local/share/squid"
+    let cc = home + "/llvm/cc"
+    if fs.exists(cc) { .some(cc) } else { .none }
 }
 
 fn process_error(e: proc.ProcError) -> str {

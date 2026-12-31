@@ -20,7 +20,7 @@ jobs:
         with:
           name: dist
           path: dist
-      - run: gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "$TAG" --notes "See CHANGELOG.md." dist/*.tar.gz dist/SHA256SUMS
+      - run: gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "$TAG" --notes "See CHANGELOG.md." dist/*.tar.gz dist/*.tar.xz dist/SHA256SUMS
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
