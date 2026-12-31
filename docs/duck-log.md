@@ -19641,3 +19641,53 @@ were kept, confine, docs, libs, libs_media, libs_services, std, audit, postgres,
 tls, ws and http_stress. This sandbox denies local sockets, writing under the
 home directory for confine, and downloading Unicode data for libs_media.
 With squidc-self the same 14 of 26 suites passed in 123 s under the lock.
+### Round 24, tasks that end together: built by Codex, reviewed by Claude
+
+The sandbox had refused every listener, so the coordinator ran what needs one. What came of the review:
+
+- *A group kept each of its threads until its own end.* 6,000 tasks that had ended and that nobody joined held 6,004 stacks and 99 MB. A server lives in a group for months. Those that have ended leave now whenever their number has doubled: 37 stacks, 2.6 MB.
+- *A request in a group opened a connection of its own*, 20 for 20, since its curl handle was new each time. Handles are kept in pairs now, inside of groups and outside: one connection.
+- *A test expected too much.* A WebSocket whose time runs out in the middle of a message is closed, today as before; between two messages it goes on. Both are tested now.
+- The first form of the test for the threads waited for a line that `print` had kept back.
+
+Codex's account:
+
+Who owns a thread? The innermost group on the calling thread, including for plain
+spawn and map workers. Outside a group nothing changes. Group.spawn checks that
+the receiver is current. A copied group can signal stop later but cannot reopen
+a scope. A group owns a reference to each thread handle, never its result.
+Return a Task and join it later as often as usual. Join always waits, even on
+stop. There is no substitute value of T.
+
+When does it end? The callback runs in the group too. A deferred finish sets
+stop, drains the list one join at a time outside its lock, then restores the
+parent. Only members can add work, so once the last join returns nobody can
+append. A thread borrows the group until then. Nested groups borrow their
+parents and check atomic stop flags up the chain. Deadlines use monotonic time.
+A failed result only matters when the callback returns it.
+
+How to wake? Bound grouped waits to 10 ms and recheck, including after a
+condition timeout. A stop between check and sleep costs one slice at most
+plus scheduling. This costs up to 100 wakeups/s per blocked thread but no
+descriptors, timer threads, registration locks or races over waiter lifetime.
+Keep ordinary waits intact. Drive grouped curl transfers with the multi API.
+Ready channel values and set events still win. Locks, foreign calls including
+blocking DNS, and unlimited process waits can hold up exit. No forced unwind.
+
+#### Review and checks
+
+The sandbox refused the separate Codex CLI. A read-only Codex reviewer checked
+the design and diff. Took the points about retaining the original handle across
+a mutable callback, publishing only after pthread_create, full channels, timers,
+HTTP workers and takeover threads, and retry budgets. Kept Event for signals
+with a separate lifetime. Map already joins and now inherits its caller's group.
+Blocking library calls can
+still take longer than one slice.
+
+Median of seven runs of the same ungrouped build on Apple silicon, before and
+after, in ms: 500,000 integers over a 64-place channel between two threads
+44.55 to 42.96, 50 maps of 10,000 integers adding one 139.07 to 134.30.
+No claim of a speedup. The sandbox refused listen for http_stress. Run that,
+ws and tls outside it, including with ThreadSanitizer. The old compiler rejected
+each new program and gave NAM_UNKNOWN instead of TGT_NO_THREADS on Wasm.
+Disabling grouped sleep in generated C also made the first check hang past 1 s.

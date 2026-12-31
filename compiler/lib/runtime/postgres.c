@@ -109,13 +109,14 @@ static void pg_cond_init(pthread_cond_t *c) {
 }
 
 static bool pg_cond_wait(pthread_cond_t *c, pthread_mutex_t *lock, double until) {
-    if (isinf(until)) {
+    if (sq_stopping()) return false;
+    if (!sq_group && isinf(until)) {
         pthread_cond_wait(c, lock);
         return true;
     }
     double left = until - sq_seconds();
     if (left <= 0) return false;
-    double step = left > 1000.0 ? 1000.0 : left;
+    double step = fmin(left, sq_group ? SQ_SLICE_MS * .001 : 1000.0);
 #ifdef __APPLE__
     struct timespec ts = {(time_t)step, (long)((step - floor(step)) * 1e9)};
     int rc = pthread_cond_timedwait_relative_np(c, lock, &ts);
@@ -139,7 +140,8 @@ static int pg_poll_fd(int fd, short events, double until, short *revents) {
             if (ms < 1) ms = 1;
         }
         struct pollfd pfd = {fd, events, 0};
-        int r = poll(&pfd, 1, ms);
+        if (sq_stopping()) return 0;
+        int r = poll(&pfd, 1, sq_slice(ms));
         if (r < 0 && errno == EINTR) continue;
         if (r < 0) return -1;
         if (r > 0) {

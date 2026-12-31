@@ -3,6 +3,7 @@ program or across modules. Run after zig build."""
 import concurrent.futures
 import contextlib
 import email.utils
+import http.server
 import os
 from pathlib import Path
 import resource
@@ -646,11 +647,102 @@ def programs(tmp):
         assert r.returncode == 1 and b"cannot start a process" in r.stdout, r
 
 
+GROUP_CLIENTS = """
+import "std/task"
+import "std/time"
+import "std/net"
+import "std/http"
+import "std/ws"
+
+fn main() !alloc !thread !time !net !panic -> Result(unit) {
+    let listener = net.listen("127.0.0.1", 0)?
+    let port = listener.port()
+    let conn = net.connect("127.0.0.1", port, 1.0)?
+    let peer = listener.accept()?
+    conn.set_timeout(60.0)?
+    let start = time.monotonic()
+    task.group_within(0.2, |mut g| {
+        let read = g.spawn(|| conn.read(1))
+        let get = g.spawn(|| http.get("http://127.0.0.1:${port}/"))
+        let tls = g.spawn(|| net.connect_tls("127.0.0.1", port, 60.0, net.Tls {}))
+        let ws_client = g.spawn(|| ws.connect("ws://127.0.0.1:${port}/"))
+        assert(read.join().is_err())
+        assert(get.join().is_err())
+        assert(tls.join().is_err())
+        assert(ws_client.join().is_err())
+    })
+    assert(time.monotonic() - start < 1.0)
+    peer.write_text("x")?
+    assert_eq(conn.read(1)?, "x".bytes())
+
+    let service = http.listen(http.Server { host: "127.0.0.1", port: 0, threads: 1 })?
+    let entered = task.Event.new()
+    let ended = task.Event.new()
+    task.group(|mut g| {
+        let _ = g.spawn(|| service.run(|_| {
+            entered.set()
+            time.sleep(60.0)
+            ended.set()
+            http.empty(204)
+        }).unwrap())
+        let _ = g.spawn(|| http.get("http://127.0.0.1:${service.port()}/"))
+        assert(entered.wait(5.0))
+    })
+    assert(ended.is_set())
+    .ok
+}
+"""
+
+
+REUSE = """
+import "std/env"
+import "std/http"
+import "std/task"
+
+fn main() !env !alloc !thread !net !panic {
+    let url = env.args()[0]
+    task.group(|mut _| { for _ in 0..20 { http.get(url).unwrap() } })
+    for _ in 0..20 { http.get(url).unwrap() }
+}
+"""
+
+
+def reuse(tmp):
+    """Requests in a group and after it go over one connection."""
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            self.send_response(204)
+            self.end_headers()
+
+        def log_message(self, *_): pass
+
+    class Server(http.server.ThreadingHTTPServer):
+        seen = 0
+
+        def process_request(self, *args):
+            self.seen += 1
+            super().process_request(*args)
+
+    source = Path(tmp, "reuse.sq")
+    source.write_text(REUSE.replace("http.get(url).unwrap()", "assert(http.get(url).is_ok())"))
+    with Server(("127.0.0.1", 0), Handler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        subprocess.run([SQUIDC, "run", source, "--", f"http://127.0.0.1:{server.server_port}/"], check=True, timeout=30)
+        server.shutdown()
+    assert server.seen == 1, f"40 requests opened {server.seen} connections"
+
+
 def main():
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     if soft < 1024:
         resource.setrlimit(resource.RLIMIT_NOFILE, (1024, hard))
     with tempfile.TemporaryDirectory() as tmp:
+        clients = Path(tmp, "group_clients.sq")
+        clients.write_text(GROUP_CLIENTS)
+        subprocess.run([SQUIDC, "run", *SAN, clients], check=True, timeout=30)
+        reuse(tmp)
         streams(tmp)
         programs(tmp)
         slow(tmp)

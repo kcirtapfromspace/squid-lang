@@ -29,7 +29,7 @@ static void net_drop(SqHandle *h) {
     NetSocket *s = (void *)h;
 #ifdef SQ_TLS
     if (s->tls) {
-        curl_easy_cleanup(s->tls);
+        tls_cleanup(s->tls);
         curl_slist_free_all(s->route);
         pthread_mutex_destroy(&s->io);
     } else
@@ -53,6 +53,20 @@ static int net_flags(int fd) {
 static int net_wait(int fd, short events, int ms) {
     struct pollfd p = {fd, events, 0};
     int r;
+    if (sq_group) {
+        double end = sq_seconds() + ms * .001;
+        for (;;) {
+            if (sq_stopping()) return ETIMEDOUT;
+            r = poll(&p, 1, sq_slice(ms));
+            if (r > 0) return 0;
+            if (r < 0 && errno != EINTR) return errno;
+            if (ms >= 0) {
+                double left = end - sq_seconds();
+                if (left <= 0) return ETIMEDOUT;
+                ms = (int)ceil(left * 1000);
+            }
+        }
+    }
     do r = poll(&p, 1, ms);
     while (r < 0 && errno == EINTR);
     return r > 0 ? 0 : r == 0 ? ETIMEDOUT : errno;
@@ -114,6 +128,7 @@ static int net_unsent(int fd) {
 }
 static int net_open(SqStr host, int64_t *port, int ms, bool server, int *out) {
     if ((uint64_t)*port > 65535 || ms == -2) return EINVAL;
+    if (!server && sq_stopping()) return ETIMEDOUT;
     char service[8];
     snprintf(service, sizeof service, "%d", (int)*port);
     char *name = sq_cstr(host);
@@ -124,6 +139,7 @@ static int net_open(SqStr host, int64_t *port, int ms, bool server, int *out) {
     if (e) return e - 10000;
     e = EADDRNOTAVAIL;
     for (struct addrinfo *a = list; a; a = a->ai_next) {
+        if (!server && sq_stopping()) { e = ETIMEDOUT; break; }
         int type = SOCK_STREAM;
 #ifdef __linux__
         type |= SOCK_CLOEXEC;
@@ -214,7 +230,7 @@ static SqHandle *sqx_net__tls(SqStr host, int64_t port, double timeout, SqStr ca
         s->fd = -1;
         sq_handle_drop(&s->h);
     }
-    if (tls) curl_easy_cleanup(tls);
+    if (tls) tls_cleanup(tls);
     curl_slist_free_all(route);
     return NULL;
 }

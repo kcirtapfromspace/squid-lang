@@ -35,6 +35,6 @@ Rust has nearly all of this, the last row above all. Where that matters, take Ru
    has read its arguments, and the kernel should hold it to that.
 2. **Arrays of fixed size**, `[i64; 4]`, inside a struct and not behind it. The one large loss in the last blind trial.
 3. **A debugger**: breakpoints, steps and variables by the names in the source.
-4. **HTTP/2, and tasks that end together.**
+4. **HTTP/2 and HTTP/3**, with TLS in the server.
 
 Not planned: Windows, windows and buttons, graphics cards, a registry before there are packages.

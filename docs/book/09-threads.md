@@ -183,31 +183,63 @@ processed 110
 `receive_within(seconds)` waits at most that many seconds and returns `.none` if nothing arrives in time or if the
 channel is closed and empty.
 
-## Events and stopping
+## Tasks that end together
 
-`task.Event.new()` makes a one-shot signal shared by copies. `set` turns it on and wakes every thread waiting in
-`wait(seconds)`. Once an event is set it stays set, so a thread that calls `wait` afterwards returns `true` at once.
-`is_set` checks the flag without waiting.
+Use a group when the work belongs to one call. Here the second thread waits a minute for a message.
+The first has already found a problem. As soon as `?` returns that error from the closure, the group
+asks the other thread to stop and waits for its `defer` to run.
 
 ```squid
 import "std/task"
 
+fn lookup() -> Result(i64, str) { .err("unknown user") }
+
 fn main() !io !alloc !thread {
-    let stop = task.Event.new()
-    let workers = [1, 2].map(|_| task.spawn(|| stop.wait(5.0)))
-    stop.set()
-    let stopped = workers.count(|w| w.join())
-    print("${stopped} stopped")
+    let inbox: task.Channel(str) = task.Channel.new(1)
+    let result: Result(i64, str) = task.group(|mut g| {
+        let user = g.spawn(|| lookup())
+        let news = g.spawn(|| {
+            defer print("finished reading")
+            inbox.receive_within(60.0)
+        })
+        let id = user.join()?
+        let _ = news.join()
+        .ok(id)
+    })
+    if let .err(message) = result { print(message) }
 }
 ```
 
 ```output
-2 stopped
+finished reading
+unknown user
 ```
 
-Closing a `Channel` tells worker loops that no more jobs will arrive; setting an `Event` tells background threads to
-finish their current step and leave. Call `join` on every worker before `main` returns. A `Task` dropped without `join`
-runs detached, and when `main` exits the process ends right away without waiting for detached threads to finish.
+The group returns the closure's result, whether it came from the last line, `return` or `?`. A thread
+returning an error by itself leaves the others running. Join the task whose answer you need first.
+You can also call `g.stop()` or use `task.group_within(0.5, |mut g| ...)` to ask for a stop after half
+a second. The deadline applies to the closure too. It still has to return a result.
+
+Inside the group, even plain `task.spawn` belongs to it, including calls from a worker. Use `g.spawn`
+only while `g` is the current group. Nested groups see a stop from above. Stopping an inner group leaves
+the outer one alone. `join` always waits. A `Task` returned from a group is complete and can still be joined.
+
+A stop looks like a timeout. An empty channel gives `.none`, a send to a full one gives `false`, an unset
+event gives `false` and `time.sleep` returns. Queued values and set events are still there. Socket waits,
+HTTP requests, WebSockets and commands with a time limit take their usual timeout paths. In a loop that
+doesn't wait, check `task.stopping()` and finish the work needed to leave things in order.
+
+The group waits for locks, SQLite queries, blocking name lookup, `io.read_line`, calls into C and commands
+without a limit. Any of these can delay its return past a deadline. Avoid holding a lock while leaving a
+group if a worker needs it. A trap still ends the program.
+
+## Events
+
+Use an `Event` for a one-time signal such as "the server is ready". Calling `set` wakes every thread
+in `wait(seconds)`. Once set, it stays set. Later waits return `true` at once. `is_set` checks without waiting.
+
+Outside a group, dropping a `Task` without joining it leaves the thread running. When `main` returns,
+the process exits without waiting for those threads.
 
 ## How many threads
 

@@ -75,7 +75,7 @@ fn timer(rule: Rule, o: Options, stop: task.Event, f: fn() !any) !alloc !thread 
     defer reap(mut active, true)
     let due = time.monotonic()
     let wall = time.now_ms()
-    while !stop.is_set() {
+    while !task.stopping() && !stop.is_set() {
         match rule._kind {
             .interval(ms) => {
                 let period = ms.to_f64() / 1000.0
@@ -85,7 +85,7 @@ fn timer(rule: Rule, o: Options, stop: task.Event, f: fn() !any) !alloc !thread 
                 while true {
                     let delay = due - time.monotonic()
                     if delay <= 0.0 { break }
-                    if stop.wait(delay) { return .ok }
+                    if task.stopping() || stop.wait(delay) { return .ok }
                 }
             }
             .calendar(_, _) => {
@@ -94,12 +94,12 @@ fn timer(rule: Rule, o: Options, stop: task.Event, f: fn() !any) !alloc !thread 
                 while true {
                     let wait = (wall.to_f64() - time.now_ms().to_f64()) / 1000.0
                     if wait <= 0.0 { break }
-                    if stop.wait(if wait > 1.0 { 1.0 } else { wait }) { return .ok }
+                    if task.stopping() || stop.wait(if wait > 1.0 { 1.0 } else { wait }) { return .ok }
                 }
             }
         }
         reap(mut active, false)
-        if stop.is_set() { break }
+        if task.stopping() || stop.is_set() { break }
         if active.len() < o.parallelism {
             let done = task.Event.new()
             let job = task.spawn(|| {

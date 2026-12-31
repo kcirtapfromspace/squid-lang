@@ -7,6 +7,8 @@
 - **No C compiler to install.** The installer fetches one, LLVM as the Zig project builds it (50 MB, from ziglang.org), and `squidc` uses it for every program that needs no library of the system. `SQUID_CC` and `CC` still come first.
   `cc` is still needed for programs with curl, SQLite, zlib, PostgreSQL or C libraries of your own, for `--sanitize` and for `squidc profile`. `SQUID_LLVM=no` leaves it out.
 - **What compiled with 0.2.0 compiles with this one**, as it is or after `squidc fix`: 156 programs and 1,402 signatures of the library are checked with every change. `docs/book/15-packages.md` says what is promised from now on and what is not.
+- **Tasks that end together.** `task.group(|mut g| ...)` returns when every thread started in it has ended. Once it has its result, by the last line, `return` or `?`, it asks the rest to stop; `group_within(seconds, ...)` also does so
+  when time is up. A stopped task sees what it sees when a time limit has passed, so there is nothing new to handle.
 
 ## 0.2.0 (2026-12-30)
 

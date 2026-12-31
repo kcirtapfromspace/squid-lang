@@ -147,7 +147,7 @@ def trial(root, mode):
     names = []
     context.set_servername_callback(lambda sock, name, ctx: names.append(name))
     with socket.create_server(("127.0.0.1", 0)) as listener:
-        listener.settimeout(8)
+        listener.settimeout(30) # A Mac looks at a new program before it lets it start.
         cmd = [root / "client", mode, str(listener.getsockname()[1]), root / "ca.pem"]
         with subprocess.Popen(cmd) as client:
             try:

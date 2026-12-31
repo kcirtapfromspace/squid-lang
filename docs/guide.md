@@ -220,6 +220,17 @@ Declare exactly what the body does, itself or through what it calls; `squidc fix
 parameter written `f: fn(T) !any -> U` accepts any function; what it does counts where it is given.
 Tests may do anything.
 
+## Threads that end together
+
+`task.group(|mut g| ...)` runs the closure and returns its value. On any return, including `?`, it asks
+all threads started inside to stop and joins them. This includes `g.spawn`, plain `task.spawn` and work
+started by those threads. Outside the group a thread can still outlive its caller.
+
+`g.stop()` asks earlier. `task.group_within(seconds, ...)` also asks when time runs out. A stop goes down
+into nested groups. Timed waits expire and sleep returns. Check `task.stopping()` in long loops.
+`join` waits even then, and a returned task keeps its result. A group can wait past its deadline for
+locks, SQLite, standard input, foreign calls or commands without a limit. See [threads](book/09-threads.md).
+
 ## Text, lists, maps
 
 ```squid
@@ -259,7 +270,7 @@ A finished program can do only what its `main` says, C code included: the kernel
 | `json` `toml` `yaml` `csv` `xml` | reading and writing text formats; `json.encode(x)` takes any value, `json.decode<T>(text)` makes one |
 | `cbor` `msgpack` `proto` `bytes` | binary formats, Protocol Buffers, numbers and Base64 in bytes |
 | `gzip` `zip` `tar` `png` | compression, archives with limits against bombs and `../`, pictures |
-| `task` `metrics` `lru` | `spawn`, `join`, `Mutex`, `Channel`, `Event`, `map` over many threads; Prometheus metrics; a cache with a limit |
+| `task` `metrics` `lru` | `group`, `group_within`, `spawn`, `join`, `Mutex`, `Channel`, `Event`, `map` over many threads; Prometheus metrics; a cache with a limit |
 | `regex` `diff` `semver` | `regex.compile("(\\d+)-(\\d+)")?`, then `find`, `find_all`, `replace`, `split`, in time that grows with the text only; edits and patches; versions and ranges |
 | `math` `decimal` `hash` `jwt` | functions and constants, amounts of money, SHA-256, HMAC and others, signed tokens |
 | `explore` | goes through every order of events: broken rules, deadlocks, states with no way to a goal |
@@ -284,7 +295,7 @@ const app = await load({ print: text => console.log(text) })
 app.greet("Ann")
 ```
 
-WebAssembly has no `http`, `ws`, `net`, `sqlite`, `postgres`, `gzip`, `proc` and `task.spawn`: the compiler says so. With
+WebAssembly has no `http`, `ws`, `net`, `sqlite`, `postgres`, `gzip`, `proc`, task groups or `task.spawn`. With
 `--target wasm`, files are those of the folder where the program starts, whose name is `/`, and `/tmp`. With
 `--target web` there are none, waiting blocks the page, and calls go only as deep as the browser allows. The
 last digit of `exp`, `tan` and the like may differ from one system to another, here as elsewhere.

@@ -18,6 +18,57 @@ static void tls_error(SqStr *err, const char *msg) {
     *err = sq_str_lossy(msg, strlen(msg));
 }
 
+// CONNECT_ONLY needs its multi handle until the socket is done.
+static void tls_cleanup(CURL *c) {
+    char *owner = NULL;
+    curl_easy_getinfo(c, CURLINFO_PRIVATE, &owner);
+    if (owner) {
+        curl_multi_remove_handle((CURLM *)owner, c);
+        curl_multi_cleanup((CURLM *)owner);
+    }
+    curl_easy_cleanup(c);
+}
+/// `curl_easy_perform`, but it can be stopped. The connections belong to `m`. On success `c` stays in it.
+static CURLcode tls_perform(CURL *c, CURLM *m) {
+    CURLcode rc = CURLE_FAILED_INIT;
+    if (!curl_multi_add_handle(m, c)) {
+        for (;;) {
+            if (sq_stopping()) {
+                rc = CURLE_OPERATION_TIMEDOUT;
+                break;
+            }
+            int running;
+            if (curl_multi_perform(m, &running)) break;
+            if (!running) {
+                int left;
+                CURLMsg *msg = curl_multi_info_read(m, &left);
+                if (msg && msg->msg == CURLMSG_DONE) rc = msg->data.result;
+                break;
+            }
+#if LIBCURL_VERSION_NUM >= 0x074200
+            if (curl_multi_poll(m, NULL, 0, sq_slice(1000), NULL)) break;
+#else
+            int ready;
+            if (curl_multi_wait(m, NULL, 0, sq_slice(1000), &ready)) break;
+            if (!ready) nanosleep(&(struct timespec){0, 1000000}, NULL);
+#endif
+        }
+        if (rc) curl_multi_remove_handle(m, c);
+    }
+    return rc;
+}
+/// For a connection that stays open.
+static CURLcode tls_open(CURL *c) {
+    if (!sq_group) return curl_easy_perform(c);
+    CURLM *m = curl_multi_init();
+    if (!m) return CURLE_OUT_OF_MEMORY;
+    CURLcode rc = tls_perform(c, m);
+    if (!rc && !(rc = curl_easy_setopt(c, CURLOPT_PRIVATE, m))) return rc;
+    curl_multi_remove_handle(m, c);
+    curl_multi_cleanup(m);
+    return rc;
+}
+
 // Hold the connection's I/O lock for one call only. Poll without it so the other direction can progress.
 static CURLcode tls_send(CURL *c, const void *p, size_t len, size_t *n) {
     // One record at a time. Otherwise curl can send a part and report nothing sent.
@@ -82,7 +133,7 @@ static CURL *tls_connect(const char *u, int ms, SqStr ca, struct curl_slist *rou
 #endif
     }
 #undef TLS_SET
-    rc = curl_easy_perform(c);
+    rc = tls_open(c);
     if (rc) goto fail;
     curl_socket_t sock = CURL_SOCKET_BAD;
     rc = curl_easy_getinfo(c, CURLINFO_ACTIVESOCKET, &sock);
@@ -97,6 +148,6 @@ static CURL *tls_connect(const char *u, int ms, SqStr ca, struct curl_slist *rou
 fail:
     tls_error(err, curl_easy_strerror(rc));
 cleanup:
-    curl_easy_cleanup(c);
+    tls_cleanup(c);
     return NULL;
 }
