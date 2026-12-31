@@ -197,12 +197,14 @@ const runs = {
       await page.evaluate(() => scrollTo({ top: 0, behavior: 'instant' })); await page.waitForTimeout(400); want(who + 'who goes away stops it', page.workers().length === 0, page.workers().length); await page.locator('#threads .pair').scrollIntoViewIfNeeded(); await page.waitForTimeout(200); await ready(); want(who + 'and it begins again', await page.locator('.paintings svg').nth(2).locator('path').count() === 1344)
       want(who + 'no errors', !bad.length && !got.some(x => /threads-\d+\.svg/.test(x)), bad.join(' | ').slice(0, 300)); await browser.close()
     }
+    // The first number of the recording, as the page has it before any script has run.
+    const first = (await (await fetch(at + '/tour/')).text()).match(/<figcaption><b>(\d+\.\d s)<\/b> one thread/)[1], recorded = new RegExp(first.replace('.', '\\.'))
     const lost = await open([1440, 900]); await lost.page.route('**/hand.js', r => r.abort()); await lost.page.goto(at + '/tour/', { waitUntil: 'commit' }); await lost.page.locator('.paintings').scrollIntoViewIfNeeded(); await lost.page.locator('#threads .pair').scrollIntoViewIfNeeded(); await lost.page.waitForTimeout(1200)
-    want('the threads do not come: the recorded runs', await lost.page.locator('.paintings img').count() === 3 && /12\.6 s/.test(await lost.page.locator('.paintings').innerText()) && await lost.page.locator('.was').isVisible()); await lost.browser.close()
+    want('the threads do not come: the recorded runs', await lost.page.locator('.paintings img').count() === 3 && recorded.test(await lost.page.locator('.paintings').innerText()) && await lost.page.locator('.was').isVisible()); await lost.browser.close()
     // One that breaks at its first cell, and one that says nothing more.
     await Promise.all([['breaks', 'postMessage([-2, "broken"])', 1500], ['is silent', 'close()', 17500]].map(async ([what, does, wait]) => {
       const { browser, page } = await open([1440, 900]); await page.route('**/hand.js', r => r.fulfill({ contentType: 'text/javascript', body: 'onmessage = () => ' + does + '; postMessage([-1, 2e-9])' })); await page.goto(at + '/tour/', { waitUntil: 'commit' }); await page.locator('#threads .pair').scrollIntoViewIfNeeded(); await page.waitForTimeout(wait)
-      want('a thread ' + what + ': the recorded runs', await page.locator('.paintings img').count() === 3 && /^12\.6 s/.test(await page.locator('.paintings').innerText()) && page.workers().length === 0, (await page.locator('.paintings').innerText()).slice(0, 20)); await browser.close()
+      want('a thread ' + what + ': the recorded runs', await page.locator('.paintings img').count() === 3 && recorded.test(await page.locator('.paintings').innerText()) && page.workers().length === 0, (await page.locator('.paintings').innerText()).slice(0, 20)); await browser.close()
     }))
     const front = await open([1440, 900]); await visit(front.page, 300); await front.page.locator('.workers').scrollIntoViewIfNeeded(); await front.page.waitForTimeout(500)
     want('the front page has the recorded ones', await front.page.locator('.workers img').first().evaluate(i => i.naturalWidth > 0 && i.clientWidth > 100)); await front.browser.close()
