@@ -12,7 +12,7 @@ web pages, and work with time zones and threads.
 | Building from nothing, as a release | 0.61 s |
 | Binary, with the libcurl and SQLite of the system | 0.63 MB |
 | Replaying recorded traffic | 0.02 s |
-| Memory while serving | 16 MB |
+| Memory while serving | 17 MB |
 
 Requests a second on 31 December 2026, medians of five rounds of a second, asked by [`evals/load.c`](../evals/load.c):
 

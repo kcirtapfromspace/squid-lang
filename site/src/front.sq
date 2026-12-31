@@ -75,7 +75,7 @@ fn requests() !alloc -> str { rate("A health page", 227000.0) + rate("A list pag
 
 fn building() !alloc -> str {
     row("Building it from nothing", pictures.bar(0.61, 0.02, 0.61, "squid"), "0.6 s") + row("The program", pictures.bar(0.63, 0.02, 0.63, "squid"), "0.6 MB")
-        + row("Memory while it serves", pictures.bar(16.0, 0.5, 16.0, "squid"), "16 MB")
+        + row("Memory while it serves", pictures.bar(16.6, 0.5, 16.6, "squid"), "17 MB")
 }
 
 fn glyphs() !alloc -> str {

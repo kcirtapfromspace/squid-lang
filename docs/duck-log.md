@@ -20588,3 +20588,5 @@ The test turns the large pages off, as it is about our store: 16 MB before, 2.2 
 
 **A second look by Codex** at what came after the first: three points, all taken. The question what the C compiler builds for left out `SQUID_CFLAGS`, where a `--target` may stand. `docs/internals.md` said "never through `realloc`", which is not so with `--sanitize`.
 And I had put the pages of 2 MB down to glibc 2.43 on ARM as such, while its manual gives 0 as the default. What is known: on Ubuntu 26.04 for ARM the setting reads 0, and setting it to 0 takes 48 threads from 96 MB to 2. Why unset is not the same as 0 there, we have not found out.
+
+**Measured again on the last state**: six runs held 16.1 to 16.8 MB, so the pages say 17 and not 16. Built from another folder, the program is 0.64 MB: the places in the source then carry their whole path.
