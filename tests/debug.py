@@ -647,6 +647,47 @@ def editor_nonsense(tmp, way):
         assert (p.returncode, p.stdout, p.stderr) == (0, b"", b""), p
 
 
+def editor_at_once(tmp, way):
+    """Whoever has told of a stop is held from then on: its values are shown by their own `show`, however soon one asks."""
+    (tmp / "own.sq").write_text("""import "std/task"
+
+struct Hot { of: i64 }
+
+fn Hot.show(self) !alloc -> str { "${self.of} °C" }
+
+fn busy(on: task.Mutex(bool)) !thread -> i64 {
+    let n = 0
+    while n % 1000 != 0 || on.get() { n += 1 }
+    n
+}
+
+fn main() !alloc !io !thread {
+    let on = task.Mutex.new(true)
+    // They all want to stop at the same moment.
+    let others: Vec(task.Task(i64)) = []
+    for _ in 0..12 { others.push(task.spawn(|| busy(on))) }
+    let sum = 0
+    for i in 0..300 {
+        let h = Hot { of: i }
+        sum += h.of
+    }
+    on.set(false)
+    for t in others { let _ = t.join() }
+    print(sum)
+}
+""")
+    e = Editor(way, cwd=tmp)
+    try:
+        e.begin(tmp / "own.sq", [{"line": 21}])
+        for i in range(300):
+            e.event("stopped")
+            got = e.ask("evaluate", expression="h", frameId=0)["result"]
+            assert got == f"{i} °C", got
+            e.ask("continue", threadId=1)
+        e.event("exited")
+    finally: e.end()
+
+
 def editor_flood(tmp, way):
     """More than any pipe holds, and all of it is there before the program stops."""
     program = tmp / "flood.sq"
@@ -737,7 +778,7 @@ def main():
     for way in WAYS:
         jobs.append((f"book, {way}", lambda way=way: book(way)))
         for p in sorted((HERE / "debug").glob("*.sq")): jobs.append((f"session {p.stem}, {way}", lambda p=p, way=way: session(p, way)))
-        for f in (terminal, deep_condition, keys, ended_by_others, pause_and_condition, folder_std, left_alone, threads, a_thread_ends, dropping, editor, editor_input, editor_busy, editor_noise, editor_counts, editor_nonsense, editor_flood, editor_entry, editor_mistake, untouched):
+        for f in (terminal, deep_condition, keys, ended_by_others, pause_and_condition, folder_std, left_alone, threads, a_thread_ends, dropping, editor, editor_input, editor_busy, editor_noise, editor_counts, editor_nonsense, editor_at_once, editor_flood, editor_entry, editor_mistake, untouched):
             def one(f=f, way=way):
                 with tempfile.TemporaryDirectory() as tmp:
                     try: return f(pathlib.Path(tmp).resolve(), way)

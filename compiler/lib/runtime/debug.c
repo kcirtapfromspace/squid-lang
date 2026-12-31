@@ -147,6 +147,8 @@ static void db_park(DbThread *t) {
 /// This thread is the one that stopped. With the lock, and nobody else has.
 static void db_halt(DbThread *t, int64_t why, int64_t extra) {
     db.halted = true;
+    // From here on it changes nothing, though it has yet to say so.
+    t->parked = true;
     db.told = false;
     db.pausing = false;
     db.stepper = 0;

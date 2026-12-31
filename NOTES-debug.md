@@ -98,7 +98,8 @@ slower, which no test is for. For the last one, output that never ends, I found 
 Rights: `sq_may` is the same with and without the debugger for the 67 programs of `tests/run`, `examples`, `self` and `site`.
 
 By hand: the extension in a real VS Code (F5 without a `launch.json`, a condition, a step, a trap, output, stop); a web server with a breakpoint in its
-handler; `squidc debug self`. Not tried: Neovim and Helix. Their settings are from their documentation.
+handler; `squidc debug self`; on Alpine, with the settings from `editors/README.md`, Neovim 0.12 with nvim-dap (condition, step, trap, output) and Helix
+25.07 (start, breakpoint, stop; no further, its keys were hard to press from a script).
 
 Found on the way by running it elsewhere: on Intel with glibc the value of a `Mutex` was read 8 bytes too far (by way of C only); and under emulation, so
 slowly that it showed, ^C right before `squidc` began to wait was not noticed until the next key.
