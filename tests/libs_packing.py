@@ -2237,11 +2237,9 @@ fn main() !alloc !fs !io !panic -> Result(unit) {
     assert len(run_lines(binary, [f"log {Path(folder) / 'shallow'}"])[0].split("|")) == 1
 
     # Compare refs
-    want_refs = sorted(
-        f"{line.split()[1]}={line.split()[0]}"
-        for line in git_out(repo, "show-ref").decode().splitlines()
-        if line.strip()
-    )
+    # By name alone: "v0" comes before "v0.2.0", "v0=…" would not.
+    pairs = (line.split() for line in git_out(repo, "show-ref").decode().splitlines() if line.strip())
+    want_refs = [f"{name}={oid}" for name, oid in sorted((name, oid) for oid, name in pairs)]
     got_refs = run_lines(binary, [f"refs {repo}"])[0].split(",")
     assert got_refs == want_refs, f"refs mismatch: {got_refs} != {want_refs}"
 
