@@ -8,6 +8,7 @@ const tir = @import("tir.zig");
 const check = @import("check.zig");
 const constants = @import("constants.zig");
 const web = @import("web.zig");
+const manifest = @import("manifest.zig");
 const Allocator = std.mem.Allocator;
 const Type = types.Type;
 const Effects = types.Effects;
@@ -20,6 +21,8 @@ pub const Package = struct {
     trusted: bool,
     /// What its functions may do; null for no limit.
     allowed: ?Effects = null,
+    /// Of the program's own package: what the finished program may reach.
+    limits: manifest.Limits = .{},
     is_std: bool = false,
 };
 
@@ -209,7 +212,7 @@ pub const Sema = struct {
     }
 
     fn unsupportedWasm(name: []const u8) bool {
-        for ([_][]const u8{ "std/http", "std/net", "std/sqlite", "std/gzip", "std/proc", "std/postgres", "std/ws", "std/native", "std/term" }) |u| {
+        for ([_][]const u8{ "std/http", "std/net", "std/sqlite", "std/gzip", "std/proc", "std/postgres", "std/ws", "std/native", "std/term", "std/limits" }) |u| {
             if (std.mem.eql(u8, name, u)) return true;
         }
         return false;
@@ -220,6 +223,8 @@ pub const Sema = struct {
         if (unsupportedWasm(root_mod.name)) {
             s.diags.err("TGT_UNSUPPORTED", .{ .file = root_mod.file }, "{s} does not work in WebAssembly", .{root_mod.name});
         }
+        const limits = s.packages[1].limits;
+        if (limits.files or limits.network) s.diags.err("TGT_UNSUPPORTED", .{ .file = root_mod.file }, "nobody holds `[limits]` in squid.toml in WebAssembly; there the host decides", .{});
         for (s.modules, 0..) |*m, i| {
             if (s.isStd(@intCast(i))) continue;
             for (m.imports.values()) |*im| {

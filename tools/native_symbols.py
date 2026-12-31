@@ -8,7 +8,7 @@ import sys
 rt = Path("compiler/lib/runtime")
 optional = {"gzip", "sqlite", "postgres", "http", "tls", "ws", "debug"}
 modules = sorted(p for p in rt.glob("*.c")
-                 if p.stem not in optional | {"runner", "trace", "squid", "profile", "confine"})
+                 if p.stem not in optional | {"runner", "trace", "squid", "profile", "confine", "gate", "dial"})
 includes = ''.join(f'#include "{p.name}"\n' for p in modules)
 # Only expand project macros. Platform headers, compiler attributes and line
 # markers should have no bearing on the set of import names.
@@ -26,7 +26,7 @@ names = {n for n in names if n.startswith('sqx_') or n in core or
 names.update(re.findall(r'\bconst SqType (sq_t_\w+)\b', c))
 names.update(re.findall(r'^extern [^;\n]*?\b(sq_\w+);', c, re.M))
 names.update(['sq_rejected', 'memcpy', 'memset', 'memcmp', 'free', 'puts'])
-names -= {'sq_block_new', 'sq_site', 'sq_thread_pool', 'sq_group', 'sq_confine'}
+names -= {'sq_block_new', 'sq_site', 'sq_thread_pool', 'sq_group', 'sq_confine', 'sq_narrow_files', 'sq_narrow_net', 'sq_dial', 'sq_gated'}
 table = ''.join(f'ENTRY({n}),\n' for n in sorted(names))
 table += '{"sqx_Vec_push", (uintptr_t)&sq_vec_push},\n'
 abi = hashlib.sha256(source.encode() + table.encode()).hexdigest()[:15]

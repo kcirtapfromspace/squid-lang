@@ -95,6 +95,7 @@ pub struct Session {
     dir: str = ""
     image: Vec(u8) = []
     may: i64 = 0
+    limits: str = ""
     args: Vec(str)
     /// The folder that it runs in, if not ours.
     cwd: str = ""
@@ -269,7 +270,7 @@ pub fn Session.printed(mut self) !alloc !io !proc -> Vec(u8) {
 /// `how`: 0 shares our output, 1 has a terminal of its own, 2 has pipes. Then it waits before its first statement. Gives why not.
 pub fn Session.start(mut self, how: i64) !alloc !env !fs !io !proc -> Option(str) {
     self.end()
-    let why = native.debug_start(self.program, self.dir, self.image, self.may, self.args, self.cwd, how)
+    let why = native.debug_start(self.program, self.dir, self.image, self.may, self.limits, self.args, self.cwd, how)
     if why != "" { return .some(why) }
     self.alive = true
     while !self._gone {

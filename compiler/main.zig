@@ -178,6 +178,11 @@ const App = struct {
         if (options.target == .native) try c.appendSlice(app.a, noInclude(project.trace_c));
         try c.appendSlice(app.a, noInclude(project.runtime_c));
         if (options.lines) try c.appendSlice(app.a, noInclude(project.profile_c));
+        const dials = for (p.modules.items) |m| {
+            if (std.mem.eql(u8, m.name, "std/net") or std.mem.eql(u8, m.name, "std/postgres")) break true;
+        } else false;
+        if (options.target == .native and (dials or out.may >= 64)) try c.appendSlice(app.a, noInclude(project.dial_c));
+        if (out.may >= 64) try c.appendSlice(app.a, noInclude(project.gate_c));
         if (options.target == .native) try c.appendSlice(app.a, noInclude(project.confine_c));
         try c.appendSlice(app.a, "\n// native modules\n");
         const runtime_end = c.items.len;

@@ -603,7 +603,7 @@ typedef struct {
     char **argv;
 } NbStart;
 
-static bool nb_prepare(NbBuild *b, NbStart *s, SqStr runner, SqStr dir, SqVec *image, int64_t may, SqVec *args) {
+static bool nb_prepare(NbBuild *b, NbStart *s, SqStr runner, SqStr dir, SqVec *image, int64_t may, SqStr limits, SqVec *args) {
     int64_t n = sq_vec_len(args);
     char **given = nb_args(b, args);
     *s = (NbStart){{-1, -1}, -1, nb_alloc(b, (size_t)(n + 4) * sizeof(char *))};
@@ -619,7 +619,8 @@ static bool nb_prepare(NbBuild *b, NbStart *s, SqStr runner, SqStr dir, SqVec *i
     if (s->image < 0 || pipe(s->policy)) return false;
     s->policy[0] = nb_above(s->policy[0]);
     s->policy[1] = nb_above(s->policy[1]);
-    if (s->policy[0] < 0 || s->policy[1] < 0 || write(s->policy[1], words, sizeof words) != sizeof words) return false;
+    if (s->policy[0] < 0 || s->policy[1] < 0 || write(s->policy[1], words, sizeof words) != sizeof words ||
+        (limits.len && write(s->policy[1], limits.ptr, (size_t)limits.len) != limits.len)) return false;
     const char *p = (const char *)image->data;
     for (int64_t left = sq_vec_len(image); left > 0;) {
         ssize_t k = write(s->image, p, (size_t)left);
@@ -644,10 +645,10 @@ static void nb_unprepare(NbStart *s) {
     errno = e;
 }
 
-static SqStr sqx_native_start(SqStr runner, SqStr dir, SqVec *image, int64_t may, SqVec *args) {
+static SqStr sqx_native_start(SqStr runner, SqStr dir, SqVec *image, int64_t may, SqStr limits, SqVec *args) {
     NbBuild b = {0};
     NbStart s;
-    if (nb_prepare(&b, &s, runner, dir, image, may, args)) {
+    if (nb_prepare(&b, &s, runner, dir, image, may, limits, args)) {
         sq_flush(0);
         execv(s.argv[0], s.argv);
     }
@@ -772,14 +773,14 @@ static void nd_size(bool tell) {
 }
 
 /// `how`: 0 shares our output and reads nothing, 1 gets a terminal of its own, 2 gets pipes. Gives why not, or nothing.
-static SqStr sqx_native_debug_start(SqStr runner, SqStr dir, SqVec *image, int64_t may, SqVec *args, SqStr cwd, int64_t how) {
+static SqStr sqx_native_debug_start(SqStr runner, SqStr dir, SqVec *image, int64_t may, SqStr limits, SqVec *args, SqStr cwd, int64_t how) {
     NbBuild b = {0};
     NbStart s;
     int talk[2] = {-1, -1}, in[2] = {-1, -1}, out[2] = {-1, -1}, err[2] = {-1, -1};
     sqx_native_debug_end();
     nd_listen();
     signal(SIGPIPE, SIG_IGN);
-    bool ok = nb_prepare(&b, &s, runner, dir, image, may, args) && !socketpair(AF_UNIX, SOCK_STREAM, 0, talk);
+    bool ok = nb_prepare(&b, &s, runner, dir, image, may, limits, args) && !socketpair(AF_UNIX, SOCK_STREAM, 0, talk);
     if (ok) ok = (talk[1] = nb_above(talk[1])) >= 0;
     if (ok && how == 0) ok = (in[0] = open("/dev/null", O_RDONLY | O_CLOEXEC)) >= 0;
     if (ok && how == 1) ok = nd_terminal(out);

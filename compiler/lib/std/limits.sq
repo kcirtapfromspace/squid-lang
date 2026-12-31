@@ -1,0 +1,56 @@
+/// Give up files and addresses that the program will not need, once it knows which it does.
+///
+///     import "std/env"
+///     import "std/limits"
+///     fn main() !alloc !env !fs !io -> Result(unit) {
+///         let folder = env.args()[0]
+///         limits.files([folder], [])?
+///         print("from here on, nothing but ${folder} can be read")
+///         .ok
+///     }
+///
+/// The kernel holds the whole program to it: every thread, C code, and the programs that it starts from then on. Nothing takes it back.
+/// What is known before the program starts belongs under `[limits]` in squid.toml; the two together allow what both allow.
+/// Tests and `--unconfined` are not held.
+
+/// Why the program is not held. Nothing was given up then.
+pub struct LimitError { message: str }
+
+/// The cause.
+pub fn LimitError.show(self: LimitError) -> str { self.message }
+
+extern fn _files(read: Vec(str), write: Vec(str)) !alloc !fs -> str from "squid:files"
+
+/// From here on, the program reads only what is in `read` and changes only what is in `write`: files, or folders with all that is
+/// in them. Both can be empty. What is open stays open. A second call is an error.
+pub fn files(read: Vec(str), write: Vec(str)) !alloc !fs -> Result(unit, LimitError) {
+    let why = _files(read, write)
+    if why == "" { .ok } else { .err(LimitError { message: why }) }
+}
+
+extern fn _network(listen: Vec(str), connect: Vec(str)) !alloc !net -> str from "squid:network"
+
+/// From here on, the program listens only on the ports in `listen`, where 0 is any free one, and connects only to the hosts in
+/// `connect`: `"example.com:443"`, `"127.0.0.1:5432"`, or `"*:443"` for every host. Both can be empty.
+/// `std/net`, `std/http` and `std/ws` do that, and on Linux `std/postgres`. Other C code gets no connection of its own any more.
+/// What is open stays open. A second call is an error.
+pub fn network(listen: Vec(i64), connect: Vec(str)) !alloc !net -> Result(unit, LimitError) {
+    let why = _network(listen.map(|x| "${x}"), connect)
+    if why == "" { .ok } else { .err(LimitError { message: why }) }
+}
+
+test "a host has a port" {
+    assert(network([8080, 0], ["example.com:443", "[::1]:80", "*:25", "*"]).is_ok())
+    for x in ["example.com", "example.com:0", ":80", "https://example.com:443", "a b:1", "example.com:65536", "[abc]:443", "127.1:443", "300.1.1.1:443", "01.2.3.4:443", "[::ffff:01.2.3.4]:443", "[00000::1]:443"] {
+        let .err(e) = network([], [x]) else { panic(x) }
+        assert(e.show().starts_with("connect: ${x}: "))
+    }
+    assert(network([-1], []).is_err() && network([65536], []).is_err())
+}
+
+test "a path has to be there" {
+    assert(files(["/"], ["/"]).is_ok())
+    let .err(wrong) = files([], ["/nothing/is/here"]) else { panic("it is not there") }
+    assert(wrong.show().starts_with("write: /nothing/is/here: "))
+    assert(files([""], []).is_err())
+}

@@ -92,6 +92,7 @@ PROBES = {
     "markdown": 'render("")',
     "merkle": 'root_of([])',
     "jwt": 'verify("", [], jwt.Options { now: 0 })',
+    "limits": 'files([], [])',
     "uuid": 'v4()',
     "semver": 'parse("1.0.0")',
     "snappy": 'decompress([])',

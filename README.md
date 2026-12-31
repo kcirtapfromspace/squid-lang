@@ -117,7 +117,7 @@ in the documents, and puts the server under load. It passes on macOS and Linux.
 ## What is not there
 
 It is young: nobody but its makers has used it. There is no package registry and few packages, no async,
-no debugger support beyond C's, no Windows, and no graphics. WebAssembly has no threads and no network. The
+no Windows, and no graphics. WebAssembly has no threads and no network. The
 HTTP server speaks HTTP/1.1 and leaves TLS to a proxy. `Mutex` can make a cycle, which leaks. `squidc prove` looks at one
 function at a time and cannot show "for all" and "there is"; what it leaves open is checked when the program runs.
 

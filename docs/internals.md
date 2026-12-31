@@ -224,12 +224,16 @@ pseudo-terminal of its own so that ^C and typed lines go where they are meant to
 
 ## Held to its signature
 
-`may()` in `codegen.zig`, and in `codegen.sq`, sums up what `main` says and what the program contains in six bits, `sq_may`. `runtime/confine.c`, compiled at the end of each native
+`may()` in `codegen.zig`, and in `codegen.sq`, sums up what `main` says and what the program contains in ten bits, `sq_may`, and beside it stand the limits of `squid.toml` as text, `sq_limits`. `runtime/confine.c`, compiled at the end of each native
 program, makes a seccomp filter and Landlock rules from them, or a sandbox profile on a Mac. What users see is in [confinement.md](confinement.md).
 
 - On Linux with glibc it runs from `.preinit_array`, before the start code of any library. musl ignores that, so there `main` begins with it, and a Mac has nothing like it.
 - What a libc needs to live is found out by trying: after a change run `tests/confine.py` on macOS, with glibc and with musl, and once in a container whose seccomp profile
   refuses `landlock_*`.
+- `runtime/gate.c` is there only if the program has limits (`sq_may >= 64`), and always in the runner. The gate is a process that starts before anything is given up, and ends when the program's end of a socket is closed. It opens connections:
+  each wish goes over a pair of sockets of its own, whose other end the program sends there, and the connection comes back the same way. curl gets it from `tls_gate` in `tls.c`. `dial.c` is what both the gate and an unlimited program connect with.
+- On a Mac a process has one sandbox for its life. So for `limits.files` and `limits.network` the profile allows files and TCP to whoever holds an *extension*; the program begins with one for everything, and gives it back. Narrow ones for folders come from a second gate, which makes them once.
+- `tests/confine/older.c` makes a new kernel say that its Landlock is an old one.
 - `SQ_LAST_CALL` is the newest Linux system call that was looked at. Look at the new ones before you raise it.
 
 ## Native traps

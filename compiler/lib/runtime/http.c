@@ -60,6 +60,8 @@ static bool http_line(SqStr *out, const SqType *t, char *f, bool server) {
 static pthread_mutex_t http_pool_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct { CURL *curl; CURLM *multi; } http_pool[8]; // The connections are kept in `multi`.
 static int http_count;
+/// The connections in there are from when the program could reach what it could at this turn.
+static int http_pool_turn;
 
 typedef struct {
     CURL *curl;
@@ -118,6 +120,7 @@ static int64_t sqx_http__send(SqStr url, SqStr method, SqVec *headers, SqVec *bo
     struct curl_slist *list = NULL;
     long status = 0;
     int ms = net_ms(timeout);
+    const int turn = sq_net_turn;
     CURLcode rc = tls_start();
     CURL *c = NULL;
     CURLM *multi = NULL;
@@ -146,6 +149,13 @@ static int64_t sqx_http__send(SqStr url, SqStr method, SqVec *headers, SqVec *bo
         list = next;
     }
     pthread_mutex_lock(&http_pool_lock);
+    if (turn != http_pool_turn) {
+        while (http_count) {
+            curl_easy_cleanup(http_pool[--http_count].curl);
+            curl_multi_cleanup(http_pool[http_count].multi);
+        }
+        http_pool_turn = turn;
+    }
     if (http_count) c = http_pool[--http_count].curl, multi = http_pool[http_count].multi;
     pthread_mutex_unlock(&http_pool_lock);
     if (!c) c = curl_easy_init(), multi = curl_multi_init();
@@ -193,16 +203,20 @@ static int64_t sqx_http__send(SqStr url, SqStr method, SqVec *headers, SqVec *bo
         }
     }
 #undef HTTP_SET
-    rc = tls_perform(c, multi);
+    TlsGate gate;
+    rc = tls_gate(&gate, c, NULL, ms);
     if (!rc) {
-        curl_multi_remove_handle(multi, c);
-        rc = curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
+        rc = tls_perform(c, multi);
+        if (!rc) curl_multi_remove_handle(multi, c);
     }
+    const char *why = tls_gate_done(&gate, c, rc);
+    if (!d.error) d.error = why;
+    if (!rc) rc = curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
 done:
     if (c && multi) {
         curl_easy_reset(c);
         pthread_mutex_lock(&http_pool_lock);
-        if (http_count < 8) {
+        if (http_count < 8 && turn == sq_net_turn) {
             http_pool[http_count].curl = c;
             http_pool[http_count++].multi = multi;
             c = NULL;

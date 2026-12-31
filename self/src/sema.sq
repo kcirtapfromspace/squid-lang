@@ -3,6 +3,7 @@
 import "./check"
 import "./constants"
 import "./diag"
+import "./manifest"
 import "./tir"
 import "./tree"
 import "./types"
@@ -15,6 +16,8 @@ pub struct Package {
     is_trusted: bool
     /// What its functions may do; none for no limit.
     allowed: Option(i64) = .none
+    /// Of the program's own package: what the finished program may reach.
+    limits: manifest.Limits = manifest.Limits {}
     is_std: bool = false
 }
 
@@ -233,11 +236,13 @@ fn Sema.core_adt(self, name: str) !alloc !panic -> i64 {
     if let .some(.adt(id)) = self.modules[0].names.get(name) { id } else { panic("std/core has no ${name}") }
 }
 
-const NOT_IN_WASM = ["std/http", "std/net", "std/sqlite", "std/gzip", "std/proc", "std/postgres", "std/ws", "std/native", "std/term"]
+const NOT_IN_WASM = ["std/http", "std/net", "std/sqlite", "std/gzip", "std/proc", "std/postgres", "std/ws", "std/native", "std/term", "std/limits"]
 
 fn Sema.check_target(mut self) !alloc {
     let root = self.modules[self.root]
     if NOT_IN_WASM.contains(root.name) { self.diags.err("TGT_UNSUPPORTED", tree.Span { file: root.file }, "${root.name} does not work in WebAssembly") }
+    let limits = self.packages[1].limits
+    if limits.files || limits.network { self.diags.err("TGT_UNSUPPORTED", tree.Span { file: root.file }, "nobody holds `[limits]` in squid.toml in WebAssembly; there the host decides") }
     for i, m in self.modules {
         if self.is_std(i) { continue }
         for key, im in m.imports {

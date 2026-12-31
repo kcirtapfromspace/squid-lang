@@ -429,7 +429,7 @@ pub fn text(m: ir.Module, may: i64) !alloc -> str {
     let tests = m.imports.any(|x| x == "sq_run_tests")
     let end = if tests { "return (int)F${m.main}();" } else { "sq_leaks_from_here(); int64_t r = F${m.main}(); return sq_finish(r >= 0 && r <= 255 ? (int)r : 255);" }
     t.out += "int main(int argc, char **argv) { ${if tests { "" } else { "sq_confine(); " }}sq_start(argc, argv); F${m.init}(); ${end} }\n"
-    t.out += "const uint32_t sq_may = ${may};\nconst SqTraceName sq_trace_names[] = {\n"
+    t.out += "const uint32_t sq_may = ${may};\nconst char sq_limits[] = \"\";\nconst SqTraceName sq_trace_names[] = {\n"
     for i, f in m.funcs { if f.name != "" { t.out += "    {\"F${i}\", \"${f.name.replace("\\", "\\\\").replace("\"", "\\\"")}\"},\n" } }
     "\n// types\n" + MORE + PRELUDE + types + t.out + "    {0, 0}\n};\n"
 }

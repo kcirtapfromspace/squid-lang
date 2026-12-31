@@ -42,7 +42,7 @@ static void net_drop(SqHandle *h) {
 }
 static SqStr sqx_net__message(int64_t e) {
     char buf[256];
-    const char *p = e < 0 ? gai_strerror((int)(e + 10000)) : sq_errno_text((int)e, buf, sizeof buf);
+    const char *p = e == SQ_LIMITED ? "the limits of this program do not name that address" : e < 0 ? gai_strerror((int)(e + 10000)) : sq_errno_text((int)e, buf, sizeof buf);
     return sq_str_lossy(p, strlen(p));
 }
 static int net_ms(double s) { return s >= 0 && s <= INT_MAX / 1000.0 ? (s == 0 ? -1 : (int)ceil(s * 1000)) : -2; }
@@ -129,53 +129,12 @@ static int net_unsent(int fd) {
 static int net_open(SqStr host, int64_t *port, int ms, bool server, int *out) {
     if ((uint64_t)*port > 65535 || ms == -2) return EINVAL;
     if (!server && sq_stopping()) return ETIMEDOUT;
-    char service[8];
-    snprintf(service, sizeof service, "%d", (int)*port);
     char *name = sq_cstr(host);
     if (!name) return EINVAL;
-    struct addrinfo hints = {.ai_socktype = SOCK_STREAM, .ai_flags = AI_NUMERICSERV}, *list;
-    int e = getaddrinfo(name, service, &hints, &list);
+    int at = (int)*port;
+    const int e = sq_dial(name, &at, ms, false, server, out);
+    *port = at;
     free(name);
-    if (e) return e - 10000;
-    e = EADDRNOTAVAIL;
-    for (struct addrinfo *a = list; a; a = a->ai_next) {
-        if (!server && sq_stopping()) { e = ETIMEDOUT; break; }
-        int type = SOCK_STREAM;
-#ifdef __linux__
-        type |= SOCK_CLOEXEC;
-#endif
-        int fd = socket(a->ai_family, type, 0);
-        if (fd < 0) {
-            e = errno;
-            continue;
-        }
-        e = net_flags(fd);
-        if (!e && server) {
-            int one = 1;
-            struct sockaddr_storage addr;
-            socklen_t n = sizeof addr;
-            if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) < 0 ||
-                bind(fd, a->ai_addr, a->ai_addrlen) < 0 || listen(fd, SOMAXCONN) < 0 ||
-                getsockname(fd, (void *)&addr, &n) < 0)
-                e = errno;
-            else
-                *port = ntohs(addr.ss_family == AF_INET ? ((struct sockaddr_in *)&addr)->sin_port
-                                                        : ((struct sockaddr_in6 *)&addr)->sin6_port);
-        } else if (!e && connect(fd, a->ai_addr, a->ai_addrlen) < 0) {
-            e = errno;
-            if (e == EINPROGRESS || e == EINTR) {
-                e = net_wait(fd, POLLOUT, ms);
-                socklen_t n = sizeof e;
-                if (!e && getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &n) < 0) e = errno;
-            }
-        }
-        if (!e) {
-            *out = fd;
-            break;
-        }
-        close(fd);
-    }
-    freeaddrinfo(list);
     return e;
 }
 static SqHandle *sqx_net__open(SqStr host, int64_t *port, double timeout, bool server, int64_t *code, SqStr *peer) {

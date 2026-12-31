@@ -752,6 +752,19 @@ extern int sq_argc;
 extern char **sq_argv;
 void sq_start(int argc, char **argv);
 void sq_confine(void);
+const char *sq_narrow_files(const char *limits);
+const char *sq_narrow_net(const char *limits);
+/// Opens a connection, or listens. In a program whose network is limited, `sq_gated`, another process does it.
+/// `ms` is for each address, or there with `all` for everything, the lookup of the name included.
+int sq_dial(const char *host, int *port, int ms, bool all, bool server, int *out);
+bool sq_gated(void);
+/// Grows when the program gives up addresses. A connection from before is not used for something new.
+extern _Atomic int sq_net_turn;
+enum { SQ_LIMITED = 1 << 20, SQ_LIMITS_ROOM = 8192 };
+/// The bits of `sq_may`.
+enum { SQ_MAY_FILES = 1, SQ_MAY_NET = 2, SQ_MAY_PROGRAMS = 4, SQ_MAY_LOCAL = 8, SQ_MAY_SIGNAL = 16, SQ_HAS_C = 32,
+    // `[limits]` in squid.toml says something about files, about the network; and `std/limits` can do that later.
+    SQ_LIMIT_FILES = 64, SQ_LIMIT_NET = 128, SQ_NARROW_FILES = 256, SQ_NARROW_NET = 512 };
 int sq_finish(int code);
 typedef struct {
     const char *name;

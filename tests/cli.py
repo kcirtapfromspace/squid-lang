@@ -423,6 +423,16 @@ fn main() !io !alloc {
         except subprocess.TimeoutExpired:
             pass
 
+    # Built again while it runs: both go on, the old one and the new.
+    def waits(word):
+        (tmp / "waits.sq").write_text(f'import "std/io"\n\nfn main() !alloc !io {{\n    eprint("{word}")\n    let _ = io.read_line()\n}}\n')
+        squidc("build", "waits.sq", "-o", "waits", cwd=tmp)
+        p = subprocess.Popen(["./waits"], cwd=tmp, stdin=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        return p, p.stderr.readline().strip()
+    both = [waits("old"), waits("new")]
+    for p, _ in both: p.communicate("\n")
+    check("a program is built again while it runs", [(said, p.returncode) for p, said in both] == [("old", 0), ("new", 0)], [(said, p.returncode) for p, said in both])
+
     import json
     check("sample data", "3 passed" in squidc("test", HERE / "samples.sq", cwd=tmp))
     args = ("test", HERE / "shrink.sq", "--seed", "5d1f", "--json")

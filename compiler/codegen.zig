@@ -30,6 +30,8 @@ pub const Output = struct {
     libs: []const []const u8,
     /// What each C function is called in the program; only with `lines`.
     names: std.StringHashMapUnmanaged(Name),
+    /// `sq_may`.
+    may: u32 = 0,
 };
 pub const Name = struct { name: []const u8, path: []const u8, line: u32, std_: bool };
 
@@ -46,9 +48,10 @@ pub fn generate(s: *Sema, options: Options) Output {
         "\n// functions\n", g.protos.items,    "\n",                                g.sites.items,
         g.descs.items,      "\n// bodies\n",   g.bodies.items,
     }) |part| out.appendSlice(s.arena, part) catch oom();
-    if (options.target == .native) g.put(&out, "const uint32_t sq_may = {d};\n", .{g.may(options.tests)});
+    const may = if (options.target == .native) g.may(options.tests) else 0;
+    if (options.target == .native) g.put(&out, "const uint32_t sq_may = {d};\nconst char sq_limits[] = {s};\n", .{ may, g.cString(if (may >= 64) s.packages[1].limits.text else "") });
     if (options.target == .native) g.put(&out, "const SqTraceName sq_trace_names[] = {{\n{s}    {{0, 0}}\n}};\n", .{g.trace_names.items});
-    return .{ .code = out.items, .libs = g.libs.keys(), .names = g.names };
+    return .{ .code = out.items, .libs = g.libs.keys(), .names = g.names, .may = may };
 }
 
 /// Whether a C type is passed as a copy in memory.
@@ -84,6 +87,8 @@ const Gen = struct {
     /// The program calls C that is not ours, or can start other programs, which C says with `!proc` in its own signature: for `may`.
     foreign: bool = false,
     spawns: bool = false,
+    /// The calls of `std/limits` that are in the program, as bits of `sq_may`.
+    narrows: u32 = 0,
     /// It has a `trusted fn` of its own or of a package, whose effects nobody checked.
     believed: bool = false,
     lines: bool,
@@ -927,8 +932,10 @@ const Gen = struct {
         const proc = has(e, "proc");
         const c = g.foreign or g.believed or g.libs.count() > 0 or g.uses(&.{ "std/http", "std/ws", "std/sqlite", "std/postgres", "std/gzip" });
         const local = net and (g.foreign or g.uses(&.{"std/postgres"}));
+        const limits = g.s.packages[1].limits;
         return @as(u32, @intFromBool(has(e, "fs") or has(e, "db"))) | @as(u32, @intFromBool(net)) << 1 | @as(u32, @intFromBool(proc and g.spawns)) << 2 |
-            @as(u32, @intFromBool(local)) << 3 | @as(u32, @intFromBool(proc)) << 4 | @as(u32, @intFromBool(c)) << 5;
+            @as(u32, @intFromBool(local)) << 3 | @as(u32, @intFromBool(proc)) << 4 | @as(u32, @intFromBool(c)) << 5 |
+            @as(u32, @intFromBool(limits.files)) << 6 | @as(u32, @intFromBool(limits.network)) << 7 | g.narrows;
     }
 
     fn uses(g: *Gen, names: []const []const u8) bool {
@@ -2908,6 +2915,8 @@ const Fun = struct {
             return f.result(n, g.fmt("x_{s}({s})", .{ info.name, out.items }));
         }
         if (std.mem.indexOf(u8, lib, ":spawn") != null) g.spawns = true;
+        if (std.mem.eql(u8, lib, "squid:files")) g.narrows |= 256;
+        if (std.mem.eql(u8, lib, "squid:network")) g.narrows |= 512;
         if (std.mem.eql(u8, lib, "squid:tls")) g.libs.put(g.a, "curl", {}) catch oom();
         // The runtime: a value of type `T` goes as a pointer, and types follow the arguments.
         const moves = std.mem.indexOf(u8, lib, ":move") != null;

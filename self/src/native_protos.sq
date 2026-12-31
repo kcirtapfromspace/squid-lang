@@ -186,6 +186,10 @@ pub const PROTOS = """
     char **sq_argv;
     void sq_start(int argc, char **argv);
     void sq_confine(void);
+    const char *sq_narrow_files(const char *limits);
+    const char *sq_narrow_net(const char *limits);
+    int sq_dial(const char *host, int *port, int ms, bool all, bool server, int *out);
+    bool sq_gated(void);
     int sq_finish(int code);
     const SqSite *sq_failed_at;
     void sq_test_fail(SqStr msg);
@@ -464,13 +468,15 @@ pub const PROTOS = """
     bool sqx_io_is_terminal(void);
     int64_t sqx_json__decode(SqStr text, SqVec **out, SqStr *msg, SqStr *path, const SqType *t);
     SqStr sqx_json__encode(const void *p, bool pretty, const SqType *t);
+    SqStr sqx_limits__files(const SqVec *read, const SqVec *write);
+    SqStr sqx_limits__network(const SqVec *listen, const SqVec *connect);
     SqStr sqx_native_compile(SqStr dir, SqStr code, SqVec *flags, SqVec *libs);
     SqStr sqx_native_compile_one(SqStr dir, SqStr code, SqVec *flags, SqVec *libs);
     SqStr sqx_native_machine(void);
-    SqStr sqx_native_start(SqStr runner, SqStr dir, SqVec *image, int64_t may, SqVec *args);
+    SqStr sqx_native_start(SqStr runner, SqStr dir, SqVec *image, int64_t may, SqStr limits, SqVec *args);
     void sqx_native_debug_keys(bool raw);
     int64_t sqx_native_debug_end(void);
-    SqStr sqx_native_debug_start(SqStr runner, SqStr dir, SqVec *image, int64_t may, SqVec *args, SqStr cwd, int64_t how);
+    SqStr sqx_native_debug_start(SqStr runner, SqStr dir, SqVec *image, int64_t may, SqStr limits, SqVec *args, SqStr cwd, int64_t how);
     bool sqx_native_debug_send(SqVec *bytes);
     void sqx_native_debug_feed(SqVec *bytes);
     void sqx_native_debug_signal(int64_t sig);

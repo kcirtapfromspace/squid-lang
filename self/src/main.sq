@@ -206,6 +206,8 @@ fn with_runtime(s: sema.Sema, out: codegen.Output, options: codegen.Options) !al
     code += no_include(library.runtime("squid.c").unwrap())
     if options.lines { code += no_include(library.runtime("profile.c").unwrap()) }
     if options.debug { code += no_include(library.runtime("debug.c").unwrap()) }
+    if options.target == .native && (out.may >= 64 || s.modules.any(|m| m.name == "std/net" || m.name == "std/postgres")) { code += no_include(library.runtime("dial.c").unwrap()) }
+    if out.may >= 64 { code += no_include(library.runtime("gate.c").unwrap()) }
     if options.target == .native { code += no_include(library.runtime("confine.c").unwrap()) }
     code += "\n// native modules\n"
     let modules = ""
@@ -237,7 +239,7 @@ fn App.machine(self, s: sema.Sema, out: codegen.Output, cache: str) !alloc !env 
     args.extend(self.rest)
     let why = match self.runner(s, out, cache, false) {
         .err(e) => e
-        .ok(r) => "the runner cannot be started: ${native.start(r.program, r.dir, r.image, out.may, args)}"
+        .ok(r) => "the runner cannot be started: ${native.start(r.program, r.dir, r.image, out.may, out.limits, args)}"
     }
     if wish == "only" { fatal("this has no machine code of ours: ${why}") }
 }
@@ -555,7 +557,7 @@ fn App.held(mut self, mut f: Program) !alloc !env !fs !io !panic !proc -> sessio
     if wish != "no" {
         match self.runner(f.s, out, f.p.cache, true) {
             .err(e) => { why = e }
-            .ok(r) => return session.Session { program: r.program, dir: r.dir, image: r.image, may: out.may, args, tables: x.tables, diags: x.diags }
+            .ok(r) => return session.Session { program: r.program, dir: r.dir, image: r.image, may: out.may, limits: out.limits, args, tables: x.tables, diags: x.diags }
         }
     }
     if wish == "only" { fatal("this has no machine code of ours: ${why}") }
