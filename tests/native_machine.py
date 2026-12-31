@@ -1,15 +1,17 @@
-"""Forced native tests on Apple silicon and System V x86-64. Run from the repository root."""
+"""Forced native tests on Apple and Linux arm64 and System V x86-64. Run from the repository root."""
 import sys
 import platform
 import os
 import re
 import struct
+import shutil
 import subprocess
 from pathlib import Path
 
-tmp = Path(".cache/native").resolve()
+tmp = Path(".cache/native")
 tmp.mkdir(parents=True, exist_ok=True)
 os.environ["SQUID_CACHE"] = str(tmp)
+os.environ["SQUID_JOBS"] = str(min(4, int(os.environ.get("SQUID_JOBS", "4"))))
 root = Path(__file__).resolve().parents[1]
 worktrees = root.parent if root.parent.name == "wt" else root / ".tools/wt"
 sc = worktrees / "self/zig-out/bin/squidc-self"
@@ -76,7 +78,22 @@ fs.write("{tmp}/bytes",out).unwrap()
 
 
 def generate(x64):
-    run(sc, "run", "self/tests/arm.sq", "--", "x64" if x64 else "arm64")
+    run(sc, "run", "self/tests/arm.sq", "--", "x64" if x64 else "arm64" if mac else "linux")
+
+
+nested = "--unconfined" in sys.argv  # Where the system refuses confinement: inside of another sandbox, or an emulator.
+
+
+def launch(exe, path, may=63 if nested else 0, policy=None, closed=False):
+    r, w = os.pipe()
+    os.write(w, struct.pack("<QQ", 0x31594c4f505153, may) if policy is None else policy)
+    os.close(w)
+    try:
+        with open(path, "rb") as f:
+            return subprocess.run([exe, str(r), str(f.fileno()), path], capture_output=True,
+                                  pass_fds=(f.fileno(),) if closed else (r, f.fileno()), timeout=15)
+    finally:
+        os.close(r)
 
 
 def execute():
@@ -86,18 +103,58 @@ def execute():
     if not mac:
         flags.extend(["-pthread", "-lm"])
         flags.remove("-Werror")
+    flags.extend(["-Wno-unused-function", "-Wno-string-plus-int"])
     run(*flags, "-o", runner)
-    header = Path("self/tests/arm_abi.h").resolve()
+    header = "../../../self/tests/arm_abi.h"
     run(*flags, f'-DSQ_RUNNER_TEST="{header}"', "-o", tester)
+    leaks = tmp / "test-runner"
+    run(*flags, "-DSQ_LEAKS", "-o", leaks)
+    launcher = tmp / "launch"
+    run("cc", "-Wall", "-Wextra", "-Werror", "tools/native_launch.c", "-o", launcher)
     generate(intel)
-    assert subprocess.check_output([runner, tmp / "plain.bin"], timeout=10) == b"42\n"
+    plain = tmp / "plain.bin"
+    assert subprocess.run([runner, plain], capture_output=True).returncode == 126
+    assert launch(runner, plain, policy=b"").returncode == 126
+    full = struct.pack("<QQ", 0x31594c4f505153, 63)
+    for malformed in (full[:-1], full + b"x", bytes(16), full[:8] + bytes([64]) + bytes(7)):
+        assert launch(runner, plain, policy=malformed).returncode == 126
+    assert launch(runner, plain, closed=True).returncode == 126
+    p = launch(runner, plain)
+    assert p.returncode == 0 and p.stdout == b"42\n", p
+    launch_image = tmp / "launch.bin"
+    shutil.copyfile(plain, launch_image)
+    assert subprocess.check_output([launcher, runner, launch_image, "63" if nested else "0"], timeout=10) == b"42\n"
+    if nested:
+        denied = launch(runner, plain, 0)
+        assert denied.returncode == 126 and b"confinement failed" in denied.stderr, denied
+        print("Nested sandbox refused confinement. Skipping kernel comparison.")
+    for may in ((63,) if nested else (0, 1)):
+        p = launch(tester, tmp / "policy.bin", may)
+        assert p.returncode == 2 * (may & 1), p
     for name in ("numbers", "abi", "pressure", "far", "calls", "edges"):
-        run(tester, tmp / f"{name}.bin")
+        p = launch(tester, tmp / f"{name}.bin")
+        assert p.returncode == 0, p
 
     def result(path, status, message):
-        p = subprocess.run([runner, path], capture_output=True, timeout=10)
+        p = launch(runner, path)
         assert p.returncode == status and message in p.stderr, p
 
+    previous = os.environ.get("SQ_TEST_TIMEOUT_MS")
+    os.environ["SQ_TEST_TIMEOUT_MS"] = "500"
+    p = launch(leaks, tmp / "tests.bin", 63)
+    if previous is None:
+        del os.environ["SQ_TEST_TIMEOUT_MS"]
+    else:
+        os.environ["SQ_TEST_TIMEOUT_MS"] = previous
+    assert p.returncode == 1, p
+    for expected in (b"ok   passes", b"FAIL traps", b"tests.sq:10", b"| trap: traps",
+                     b"| leak: 1 blocks", b"| timed out", b"1 passed, 3 failed"):
+        assert expected in p.stdout, p
+    result(tmp / "tls.bin", 0, b"")
+    result(tmp / "worker.bin", 134, b"thread.sq:17: trap: deep\n  in deep\n  from worker")
+    p = launch(runner, tmp / "overflow.bin")
+    assert p.returncode != 0 and b"trap: stack overflow" in p.stderr, p
+    assert b"from deep" in p.stderr and b"from worker" in p.stderr, p
     result(tmp / "sum.bin", 42, b"")
     assert struct.unpack_from("<Q", (tmp / "calls.bin").read_bytes(), 40)[0] == 1
     result(tmp / "trace.bin", 134, b"trap: deliberate\n  from inner\n  from main\n")
@@ -114,6 +171,8 @@ def execute():
         struct.pack_into("<Q", buf, at, value)
         bad.write_bytes(buf)
         result(bad, 126, reason)
+    bad.write_bytes(trace[:-8] + bytes(8))
+    result(bad, 126, b"runtime ABI")
     bad.write_bytes(trace[:-1])
     result(bad, 126, b"short image")
     print("native execution, trap frames and loader checks passed")
@@ -249,15 +308,100 @@ def roundtrip():
         print(name, len(instructions), "instructions reassembled")
 
 
+def combined(names):
+    folder = tmp / "combined"
+    folder.mkdir(exist_ok=True)
+    for source in src.glob("native_*.sq"):
+        shutil.copyfile(source, folder / source.name)
+    for name in ("native_read.sq", "native_lower.sq"):
+        if not (src / name).exists():
+            shutil.copyfile(worktrees / "native/self/src" / name, folder / name)
+    shutil.copyfile("tools/native_emit.sq", folder / "main.sq")
+    (folder / "host.sq").write_text(
+        f"pub const APPLE = {str(mac).lower()}\npub const X64 = {str(intel).lower()}\n"
+        + "pub const IMPORTS = [" + ", ".join(f'"{s}"' for s in sorted(names)) + "]\n")
+    run(sc, "build", folder / "main.sq", "-o", tmp / "emit")
+    program = folder / "sample.sq"
+    program.write_text("""import "std/task"
+
+fn work() !alloc !thread -> i64 {
+    let result = task.spawn(|| 42)
+    let xs: Vec(i64) = []
+    xs.push(result.join())
+    xs[0]
+}
+
+fn main() !alloc !thread !io { print(work()) }
+test "worker returned" { assert(work() == 42) }
+""")
+    for mode in ("build", "test"):
+        source = folder / (mode + ".c")
+        run(sc, mode, "--emit-c", program, "-o", source)
+        data = subprocess.check_output([tmp / "emit"], input=source.read_bytes(), timeout=30)
+        image = folder / (mode + ".bin")
+        image.write_bytes(data)
+        runner = "runner" if mode == "build" else "test-runner"
+        p = launch(tmp / runner, image, 63 if mode == "test" or nested else 0)
+        assert p.returncode == 0 and (b"42" if mode == "build" else b"1 passed") in p.stdout, p
+    # Exercise the compiler handoff too. Pack the library in the cache and
+    # disable C fallback in the driver under test.
+    compiler = tmp / "compiler/src"
+    compiler.mkdir(parents=True, exist_ok=True)
+    for source in src.glob("*.sq"):
+        shutil.copyfile(source, compiler / source.name)
+    pack = tmp / "pack.sq"
+    pack.write_text(Path("self/pack.sq").read_text().replace("self/src/library.sq", str(compiler / "library.sq")))
+    run(sc, "run", pack)
+    driver = tmp / "driver"
+    run(sc, "build", compiler / "main.sq", "-o", driver)
+    env = dict(os.environ, SQUID_NATIVE_TOOLS=str(tmp), SQUID_CC="")
+    p = subprocess.run([driver, "test", program], env=env, capture_output=True, timeout=30)
+    assert p.returncode == 0 and b"1 passed" in p.stdout, p
+    p = subprocess.run([driver, "run", program], env=env, capture_output=True, timeout=30)
+    if nested:
+        assert p.returncode == 126 and b"confinement failed" in p.stderr, p
+    else:
+        assert p.returncode == 0 and p.stdout == b"42\n", p
+    print("combined lowering, compiler handoff, task and program tests passed")
+
+
 def main():
+    run(sys.executable, "tools/native_symbols.py", "--check")
+    names = set(re.findall(r"\bsqx?_\w+", Path("compiler/lib/runtime/native_symbols.inc").read_text()))
+    emitted = set(re.findall(r"\bsqx?_\w+", (src / "codegen.sq").read_text()))
+    emitted = {x for x in emitted if not x.startswith("sq_web_")}
+    emitted -= {"sq_trace_names", "sq_may", "sq_confine", "sq_site", "sq_neg_", "sq_to_", "sq_show_", "sq_t_", "sqx_line_"}
+    emitted.update(["sq_set_site", "sq_site_addr", "sq_main_error", "sq_thread_pool_addr"])
+    for t in ("i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"):
+        emitted.add("sq_t_" + t)
+        emitted.update(f"sq_{op}_{t}" for op in "add sub div mul rem shl shr".split())
+        emitted.update(f"sq_to_{t}_{suffix}" for suffix in "suf")
+        if t.startswith("i"):
+            emitted.add("sq_neg_" + t)
+    # Extern calls use the module stem and full name, with dots replaced by underscores.
+    for module in Path("compiler/lib/std").glob("*.sq"):
+        if module.stem in {"http", "ws", "sqlite", "postgres", "gzip"}:
+            continue
+        prefix = "" if module.stem == "core" else module.stem + "_"
+        for name in re.findall(r"^(?:pub )?extern fn ([\w.]+)", module.read_text(), re.M):
+            emitted.add("sqx_" + prefix + name.replace(".", "_"))
+    emitted.discard("sqx_net__tls")
+    emitted.update("sqx_line_" + t for t in "bool i64 u64 str f64".split())
+    emitted.add("sq_t_f64")
+    emitted.update("sq_show_" + t for t in "i64 u64 f64".split())
+    assert emitted <= names, emitted - names
     if mac:
         if not intel:
             encoder()
+            run(sc, "run", "self/tests/arm.sq", "--", "linux")
+            assert (tmp / "abi.bin").read_bytes()[:8] == b"SQLNX001"
         generate(True)
         x64_encoder()
         if "--roundtrip" in sys.argv:
             roundtrip()
     execute()
+    if "--combined" in sys.argv:
+        combined(names)
 
 
 if __name__ == "__main__":

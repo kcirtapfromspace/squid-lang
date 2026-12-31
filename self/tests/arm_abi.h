@@ -61,7 +61,28 @@ static uint64_t rollback(uint64_t a, uint64_t b, uint64_t c, uint64_t d,
     expect(big.c, 10);
     return last;
 }
-#define TEST_ENTRIES ENTRY(rollback), ENTRY(mappings), ENTRY(expect), ENTRY(oracle), ENTRY(plus_one), ENTRY(negate), ENTRY(twice), ENTRY(swap_words), ENTRY(change), ENTRY(check_value), ENTRY(stack_mix), ENTRY(callbacks),
+static int64_t probe_policy(void) {
+    assert(fcntl(atoi(sq_argv[-2]), F_GETFD) == -1 && errno == EBADF);
+    assert(fcntl(atoi(sq_argv[-1]), F_GETFD) == -1 && errno == EBADF);
+#ifdef __linux__
+    // A program that may start others is not confined.
+    if (!(sq_may & SQ_MAY_PROGRAMS)) {
+    assert(prctl(PR_GET_NO_NEW_PRIVS,0,0,0,0) == 1);
+    assert(mmap(NULL,4096,PROT_READ|PROT_EXEC,MAP_PRIVATE|MAP_ANON,-1,0) == MAP_FAILED);
+    void *mem = mmap(NULL,4096,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0);
+    assert(mem != MAP_FAILED && mprotect(mem,4096,PROT_READ|PROT_EXEC) == -1);
+    munmap(mem,4096);
+    if (!(sq_may & SQ_MAY_NET)) assert(socket(AF_INET, SOCK_STREAM, 0) == -1);
+    }
+#endif
+    char file[] = ".cache/native/probe-XXXXXX";
+    int fd = mkstemp(file);
+    if (fd < 0) return 0;
+    close(fd);
+    unlink(file);
+    return 1;
+}
+#define TEST_ENTRIES ENTRY(probe_policy), ENTRY(rollback), ENTRY(mappings), ENTRY(expect), ENTRY(oracle), ENTRY(plus_one), ENTRY(negate), ENTRY(twice), ENTRY(swap_words), ENTRY(change), ENTRY(check_value), ENTRY(stack_mix), ENTRY(callbacks),
 
 #ifdef __APPLE__
 static void protection(uintptr_t ptr, vm_prot_t expected) {
@@ -73,6 +94,7 @@ static void protection(uintptr_t ptr, vm_prot_t expected) {
     assert(mach_vm_region(mach_task_self(),&addr,&length,VM_REGION_BASIC_INFO_64,
                           (vm_region_info_t)&info,&count,&object)==KERN_SUCCESS);
     assert(ptr>=addr && ptr-addr<length && info.protection==expected);
+    assert(info.max_protection == expected);
     if (object) mach_port_deallocate(mach_task_self(),object);
 }
 #else

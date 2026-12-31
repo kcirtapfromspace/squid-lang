@@ -318,12 +318,12 @@ pub fn patch(mut bytes: Vec(u8), at: i64, value: i64) !alloc {
     for i in 0..4 { bytes[at + i] = (value >> (i * 8)).wrap_u8() }
 }
 
-pub fn finish(m: ir.Module, mut code: Vec(u8), mut relocs: Vec(Reloc), names: Vec(ir.Named), intel: bool) !alloc -> Result(ir.Blob, ir.Unsupported) {
+pub fn finish(m: ir.Module, mut code: Vec(u8), mut relocs: Vec(Reloc), names: Vec(ir.Named), intel: bool, boundary: i64) !alloc -> Result(ir.Blob, ir.Unsupported) {
     let constants: Vec(u8) = []
     let data: Vec(u8) = []
     let fixes: Vec(ir.BlobFix) = []
     let offsets: Vec(i64) = []
-    let ro = align(code.len(), 16384)
+    let ro = align(code.len(), boundary)
     for i, _ in m.imports {
         fixes.push(ir.BlobFix { at: ro + constants.len(), outside: .some(i), plus: 0 })
         for _ in 0..8 { constants.push(0) }
@@ -341,7 +341,7 @@ pub fn finish(m: ir.Module, mut code: Vec(u8), mut relocs: Vec(Reloc), names: Ve
             constants.extend(item.bytes)
         }
     }
-    let rw = ro + align(constants.len(), 16384)
+    let rw = ro + align(constants.len(), boundary)
     for i, item in m.data {
         if item.writable { offsets[i] += rw }
         for fix in item.fixes {

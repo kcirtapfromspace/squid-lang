@@ -24,6 +24,7 @@ pub struct Options {
 pub struct Name { name: str, path: str, line: i64, is_std: bool }
 
 pub struct Output {
+    may: i64 = 0
     code: str
     libs: Vec(str)
     /// What each C function is called in the program; only with `lines`.
@@ -46,12 +47,13 @@ pub fn generate(mut s: sema.Sema, options: Options) !alloc !panic -> Output {
         + g.descs
         + "\n// bodies\n"
         + g.bodies
-    if options.target == .native { code += "const uint32_t sq_may = ${g.may(options.tests)};\n" }
+    let may = if options.target == .native { g.may(options.tests) } else { 0 }
+    if options.target == .native { code += "const uint32_t sq_may = ${may};\n" }
     if options.target == .native { code += "const SqTraceName sq_trace_names[] = {\n" + g.trace_names + "    {0, 0}\n};\n" }
     let libs = g.libs.items()
     let names = g.names
     s = g.s
-    Output { code, libs, names }
+    Output { code, libs, names, may }
 }
 
 struct Gen {

@@ -8,9 +8,40 @@ the one built beside this worktree.
 Without that sibling worktree the script uses SQUIDC_SELF or
 `self/zig-out/bin/squidc-self` in the checkout. Outputs live in `.cache/native`.
 
-## What ran
+Use `--combined` to build the optional compiler tools and exercise actual
+Squid source. It copies the reader and lowering into the cache from this
+tree or the sibling native worktree. The resulting driver is
+`.cache/native/driver`. Set `SQUID_NATIVE_TOOLS=.cache/native` and
+`SQUID_CACHE=.cache/native` for its development run and test commands.
+The compiler in the sibling self worktree built the fixtures and the driver.
+Set `SQUID_JOBS` to limit compilation. The suite caps it at four.
 
-- **Apple arm64** ran all nine generated images including the intentional
+## This revision
+
+- `python3 tests/native_machine.py --unconfined --combined` passed on
+  Apple arm64. All 14 machine fixtures ran, including the expected faults.
+  The 72 arm64 and 120 x86-64 assembler comparisons passed. New arm64 code
+  sizes in bytes were 120 for the permission probe, 228 for the test
+  table, 272 for TLS isolation, 324 for the worker trap and 252 for stack
+  overflow. No new timing study was made.
+- With C compilation disabled in the rebuilt driver, a real test spawned
+  and joined a task, pushed its result into a vector and passed. A separate
+  deliberate worker panic reported its source location and closure in
+  spawn. The hand-built table reported one pass and three failures, with
+  captured trap text, one leaked block and a timeout. The worker overflow
+  trace included deep and worker. Mach queries checked current and maximum
+  RX, R and RW protections. The ordinary runner linked only libSystem.
+- **Confinement ran outside of a sandbox** on this Mac and on Linux arm64
+  (Debian 13 in a container, kernel with Landlock): both policies, and an
+  image that brings its own sq_may. `--unconfined` is for places where the
+  system refuses, such as another sandbox or an emulator.
+- **Linux arm64 and x86-64 ran** the whole suite on 2026-12-30, the second
+  one in an emulator and with `--unconfined`. Still never run: Intel Macs,
+  real Intel processors, and pages of 64 KiB.
+
+## Earlier measurements and checks
+
+- **Apple arm64** ran the original nine generated images including the intentional
   trap, plus malformed-image tests. The suite builds the IR in self/tests/arm.sq
   and runs the bytes with compiler/lib/runtime/runner.c. No C fallback.
   The plain runner printed 42. The checked list sum returned 42.
@@ -31,11 +62,8 @@ Without that sibling worktree the script uses SQUIDC_SELF or
   Generated instructions are uninstrumented. Squid fmt --check passed.
   Normal and test runner objects cross-compiled with -Wall -Wextra -Werror
   for Intel macOS with Apple cc and Linux x86-64 with Zig cc.
-- **Never run here** — any emitted x86-64 code, either Intel runner,
-  Linux mapping and trace checks, or the Intel C ABI tests. CI still needs
-  to run the shared suite on both hosts. The Linux protection test reads
-  /proc/self/maps. Cross-assembly alone cannot establish ABI correctness.
-  There is no integrated lowering, bootstrap or confinement test here.
+- The timings below predate descriptor handoff, ABI validation and
+  confinement. They measure the earlier loader only.
 
 ## Apple arm64 measurements
 
@@ -120,17 +148,20 @@ After (11 instructions)
 
 ## Interfaces and limits
 
-- Use native_arm64.emit(m) with native_blob.write(b), or native_x64.emit(m)
-  with native_blob.write_x64(b). Both require !alloc. native_ir.sq is
-  unchanged. The runner accepts SQARM001 on arm64 and SQX64001 on x86-64.
-  Compile with -O1 -fno-omit-frame-pointer and add -pthread -lm on Linux.
-  Pass the image first. Its path becomes argv[0].
+- native_ir.sq is unchanged. Use native_arm64.emit_for with APPLE and
+  native_blob.write for SQARM001, or LINUX and native_blob.write_linux
+  for SQLNX001. The old emit entry chooses Apple. Use native_x64.emit
+  with native_blob.write_x64 for SQX64001. Build the runner with -O1
+  -fno-omit-frame-pointer and add -pthread -lm on Linux.
 - Fields are little-endian 64-bit words. Code, constants and data lengths,
   import, fix and name counts, then init and main offsets follow the magic.
-  Sections travel without padding. In memory each starts at a 16,384-byte
-  boundary relative to the mapping. Import names are length-prefixed.
+  Sections travel without padding. In memory each starts at a 16 KiB
+  boundary relative to the mapping, or 64 KiB for Linux ARM64 so both
+  4 KiB and 64 KiB pages work. Import names are length-prefixed.
   Fixes use -1 for image-relative pointers. Names contain start, end and
   a length-prefixed string. All offsets include in-memory padding.
+  A final ABI word covers the runtime sources and import table. Older
+  images must be regenerated.
 - Supply both entries. The runner calls sq_start, init, sq_leaks_from_here,
   a no-argument main returning i64, then sq_finish. Invalid status values
   become 255. Unit returns zero. Lower Result handling, test dispatch and
@@ -141,12 +172,13 @@ After (11 instructions)
   rematerialize small block-local literals, fold immediate right operands
   and use indexed branch tables for six or more cases spanning at most
   twice their count. Sparse switches use comparisons. No interval splitting.
-- Apple arm64 uses BL for local calls and refuses branches or calls outside
+- Arm64 uses BL for local calls and refuses branches or calls outside
   the signed 26-bit word range. ADRP uses 4 KiB units. ADD completes local
   addresses and LDR reads runtime cells before BLR. Direct pointers in
   initialized data still require their own fixes. x8 carries sret, saved
-  before use. A leaf can then reuse x8. The Apple stack argument rules
-  are selected in native_arm64.sq.
+  before use. A leaf can then reuse x8. Both targets leave x18 alone.
+  Linux uses eight-byte stack slots and extends narrow inputs on receipt.
+  Apple packs stack arguments by size. The choice is per emission.
 - System V x86-64 uses rel32 calls, RIP-relative addresses and indirect
   import calls. Out-of-range displacements are refused. Integer homes use
   rbx and r12–r15. xmm8–13 hold short intervals and floats across calls
@@ -159,9 +191,51 @@ After (11 instructions)
   before sq_start. The pointer defaults to NULL. Misses fall through to the
   platform lookup. Preprocessing trace.c without the define confirmed the
   hook is absent from ordinary builds.
-- Development only. This executes trusted local code with full permissions.
-  The emitter assumes typed, well-formed IR. It checks indices, alignment,
-  selected ranges and data fix bounds, without validating every size,
-  signature or use before definition. The loader rejects unknown imports
-  and checks section and fix bounds. Optional libraries, thread-local
-  sq_site and C macros still need separate integration.
+
+## Runtime and authority
+
+Run `python3 tools/native_symbols.py` after runtime changes. The generator
+expands the header macros and scans core and module definitions, including
+static functions. Taking an inline function's address gives it a callable
+body with the same sq_threads atomic path. Vec push uses the element type's
+size, and the reader can also expand it into sq_vec_put. sq_set_site and
+the TLS address accessors resolve the current thread on each call. The
+runner uses task.c's own thread entry and alternate signal stack. Compile
+time checks include the native reader's 112-byte lock storage and offset
+144 for SqMutex.value on every target. The suite checks the generated
+files, direct codegen names, arithmetic families and standard externs.
+
+Optional modules use the existing C fallback. HTTP, WebSocket, net TLS,
+SQLite, gzip and PostgreSQL bring their own libraries there. This avoids
+loading curl, sqlite3, zlib or libpq on startup and maintaining another
+native runtime variant. Unsupported imports or lowering return 8 from the
+encoder before launch. Explicit confinement modes, sanitizer builds,
+release builds and profiling also stay on the ordinary compiler path.
+Loader or confinement failure never triggers fallback.
+
+The compiler keeps codegen.Output.may separate from the encoder response.
+Its launch helper opens and unlinks the temporary image, writes a magic
+word and six permission bits in two 64-bit words to a pipe, and execs
+the runner with both descriptor numbers followed by the program argv.
+The runner validates and closes both streams, finishes relocation and
+page protection, installs the trace lookup and calls confine.c before
+sq_start or init. The policy channel assumes a trusted parent. It does
+not authenticate the parent or verify arbitrary machine instructions.
+
+Linux uses NO_NEW_PRIVS, Landlock and seccomp in that order. As in
+confine.c, without Landlock the filter still limits writes but reads can
+succeed. The runner filter also denies executable mmap, mprotect,
+pkey_mprotect where available, and executable shared memory. macOS
+lowers the Mach maximum protections and requires sandbox_init even for
+pure Squid. It has no equivalent general ban here on fresh executable
+mappings. As in the C backend, a program allowed to start other programs
+and the compiler's full test policy skip kernel confinement. That also
+means no seccomp ban on new executable memory in those runs.
+
+The test table is an ordinary relocated SqTest array. Generated main
+calls sq_run_tests, so sampling, output and fork isolation stay shared.
+The test runner enables SQ_LEAKS block counting without ASan's allocation
+size checks. The old ordinary fork loop waited indefinitely. It now
+accepts SQ_TEST_TIMEOUT_MS, with a 60-second default for the runner and
+the old unlimited default for ordinary C. The fixture uses 500 ms.
+The parent kills and reaps an overdue test and reports it in table order.

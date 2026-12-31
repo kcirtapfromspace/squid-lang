@@ -9,14 +9,14 @@ import "../src/native_x64" as intel
 fn x64() !env !alloc -> bool { env.args().contains("x64") }
 
 fn emit(m: ir.Module) !env !alloc -> Result(ir.Blob, ir.Unsupported) {
-    if x64() { intel.emit(m) } else { arm.emit(m) }
+    if x64() { intel.emit(m) } else { arm.emit_for(m, if env.args().contains("linux") { arm.LINUX } else { arm.APPLE }) }
 }
 
 fn save(name: str, funcs: Vec(ir.Func), data: Vec(ir.Data), imports: Vec(str)) !env !io !fs !alloc !panic {
     let b = emit(ir.Module { funcs, data, imports, init: 0, main: 1 }).unwrap()
     if name == "far" { assert(b.code.len() >= 5242880) }
     print("${name} ${b.code.len()} bytes")
-    fs.write(".cache/native/${name}.bin", if x64() { blob.write_x64(b) } else { blob.write(b) }).unwrap()
+    fs.write(".cache/native/${name}.bin", if x64() { blob.write_x64(b) } else if env.args().contains("linux") { blob.write_linux(b) } else { blob.write(b) }).unwrap()
 }
 
 fn init() !alloc -> ir.Func {
@@ -177,7 +177,14 @@ fn abi() !env !io !fs !alloc !panic {
 }
 
 fn main() !env !io !fs !alloc !panic {
+    let setup = init()
+    setup.blocks = [ir.Block { insts: [.call(.runtime(0), [], .word(0)), .address(1, .data(0), 0), .store(1, 0, 0, .u64)], last: .give_nothing }]
+    setup.regs = [.word, .word]
+    let probe = main_fn([.word, .word, .word], [ir.Block { insts: [.call(.runtime(0), [], .word(0)), .address(1, .data(0), 0), .load(2, 1, 0, .u64), .op(.add, 0, 0, 2)], last: .give(.word(0)) }])
+    save("policy", [setup, probe], [ir.Data { name: "sq_may", align: 8, writable: true, bytes: [63, 0, 0, 0, 0, 0, 0, 0] }], ["probe_policy"])
     plain()
+    program_tests()
+    workers()
     samples()
     edges()
     refusals()
@@ -338,4 +345,72 @@ fn reuse() !env !alloc !panic {
     let frame = layout.Frame {}
     frame.layout(f, x64())
     assert(frame.fault == "" && frame.frame > 0 && frame.frame <= 272)
+}
+
+// The same layout as codegen.program's static const SqTest[].
+fn program_tests() !env !io !fs !alloc !panic {
+    let entry = main_fn([.word, .word], [ir.Block { insts: [
+        .address(0, .data(0), 0), .int(1, 4),
+        .call(.runtime(0), [.word(0), .small(1, .i32)], .small(0, .i32))
+    ], last: .give(.word(0)) }])
+    let funcs = [init(), entry]
+    let table = ir.Data { name: "tests", bytes: Vec.filled(128, 0), align: 8, writable: false }
+    let data = [table]
+    for i, name in ["passes", "traps", "leaks", "spins"] {
+        data.push(ir.Data { name, bytes: (name + "\0").bytes(), align: 1, writable: false })
+        table.fixes.push(ir.Fix { at: i * 32, to: .data(i + 1), plus: 0 })
+        table.fixes.push(ir.Fix { at: i * 32 + 8, to: .data(5), plus: 0 })
+        table.fixes.push(ir.Fix { at: i * 32 + 16, to: .func(i + 2), plus: 0 })
+        let f = init()
+        f.name = name
+        f.regs = [.word, .word]
+        if i == 1 {
+            f.blocks = [ir.Block { insts: [.int(0, 0), .address(1, .data(2), 0), .call(.runtime(1), [.word(0), .word(1)], .nothing)] }]
+        }
+        if i == 2 {
+            f.blocks = [ir.Block { insts: [.int(0, 24), .call(.runtime(2), [.word(0)], .word(1))], last: .give_nothing }]
+        }
+        if i == 3 { f.blocks = [ir.Block { last: .jump(0) }] }
+        funcs.push(f)
+    }
+    data[0] = table
+    data.push(ir.Data { name: "location", bytes: "tests.sq:10\0".bytes(), align: 1, writable: false })
+    save("tests", funcs, data, ["sq_run_tests", "sq_trap", "sq_alloc"])
+}
+
+fn workers() !env !io !fs !alloc !panic {
+    let imports = ["sqx_task__spawn", "sqx_task__join", "sq_handle_drop", "sq_trap", "sq_set_site", "sq_site_addr"]
+    let entry = main_fn([.word, .word, .word], [ir.Block { insts: [
+        .address(0, .func(2), 0), .int(1, 0),
+        .call(.runtime(0), [.pair(0, 1), .word(1)], .word(2)),
+        .call(.runtime(1), [.word(2), .word(1)], .nothing),
+        .call(.runtime(2), [.word(2)], .nothing),
+        .call(.runtime(5), [], .word(0)), .load(1, 0, 0, .u64), .int(0, 0), .compare(.ne, 2, 1, 0)
+    ], last: .give(.word(2)) }])
+    let worker = init()
+    worker.name = "worker"
+    worker.params = [.word(0)]
+    worker.regs = [.word]
+    worker.blocks = [ir.Block { insts: [.call(.func(3), [], .nothing)], last: .give_nothing }]
+    let inner = init()
+    inner.name = "deep"
+    inner.regs = [.word, .word]
+    let data = [
+        ir.Data { name: "site", bytes: Vec.filled(16, 0), align: 8, writable: false, fixes: [
+            ir.Fix { at: 0, to: .data(1), plus: 0 }, ir.Fix { at: 8, to: .data(2), plus: 0 }] },
+        ir.Data { name: "at", bytes: "thread.sq:17\0".bytes(), align: 1, writable: false },
+        ir.Data { name: "fn", bytes: "deep\0".bytes(), align: 1, writable: false }
+    ]
+    let set: Vec(ir.Inst) = [.address(0, .data(0), 0), .call(.runtime(4), [.word(0)], .nothing)]
+    inner.blocks = [ir.Block { insts: set, last: .give_nothing }]
+    save("tls", [init(), entry, worker, inner], data, imports)
+    set.push(.call(.runtime(5), [], .word(0)))
+    set.push(.load(0, 0, 0, .u64))
+    set.push(.address(1, .data(2), 0))
+    set.push(.call(.runtime(3), [.word(0), .word(1)], .nothing))
+    inner.blocks = [ir.Block { insts: set }]
+    save("worker", [init(), entry, worker, inner], data, imports)
+    inner.slots = [ir.Slot { size: 8192, align: 16 }]
+    inner.blocks = [ir.Block { insts: [.call(.func(3), [], .nothing)] }]
+    save("overflow", [init(), entry, worker, inner], data, imports)
 }

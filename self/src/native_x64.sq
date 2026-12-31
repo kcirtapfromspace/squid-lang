@@ -639,5 +639,5 @@ pub fn emit(m: ir.Module) !alloc -> Result(ir.Blob, ir.Unsupported) {
         names.push(ir.Named { from: start, to: c.bytes.len(), name: f.name })
     }
     let relocs = c.relocs
-    regs.finish(m, mut c.bytes, mut relocs, names, true)
+    regs.finish(m, mut c.bytes, mut relocs, names, true, 16384)
 }

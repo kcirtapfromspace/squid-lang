@@ -1,4 +1,4 @@
-//! Apple arm64. The comments beside opcode bases are assembler test vectors.
+//! Apple arm64 and Linux AAPCS64. The comments beside opcode bases are assembler test vectors.
 import "./native_ir" as ir
 import "./native_regs" as regs
 
@@ -104,6 +104,7 @@ fn arithmetic(o: ir.Op) -> i64 {
 }
 
 struct Code {
+    apple: bool = true,
     frame_info: regs.Frame = regs.Frame {}
     fall: i64 = -1
     edges: Vec(Edge) = []
@@ -352,7 +353,7 @@ fn Code.function(mut self: Code, f: ir.Func) !alloc {
     self.frame_info.frame = 0
     for b in f.blocks {
         for v in b.insts {
-            let n = match v { .call(_, args, _) => outgoing(args), .call_at(_, args, _) => outgoing(args), _ => 0 }
+            let n = match v { .call(_, args, _) => outgoing(args, self.apple), .call_at(_, args, _) => outgoing(args, self.apple), _ => 0 }
             if n > self.frame_info.frame { self.frame_info.frame = n }
         }
     }
@@ -369,10 +370,14 @@ fn Code.function(mut self: Code, f: ir.Func) !alloc {
 
 /// Emit a relocatable image for the development runner.
 pub fn emit(m: ir.Module) !alloc -> Result(ir.Blob, ir.Unsupported) {
+    emit_for(m, APPLE)
+}
+
+pub fn emit_for(m: ir.Module, apple: bool) !alloc -> Result(ir.Blob, ir.Unsupported) {
     if m.init < 0 || m.main < 0 || m.init >= m.funcs.len() || m.main >= m.funcs.len() {
         return .err(ir.Unsupported { what: "missing init or main" })
     }
-    let c = Code {}
+    let c = Code { apple }
     let names: Vec(ir.Named) = []
     for f in m.funcs {
         let start = c.bytes.len()
@@ -381,14 +386,15 @@ pub fn emit(m: ir.Module) !alloc -> Result(ir.Blob, ir.Unsupported) {
         names.push(ir.Named { from: start, to: c.bytes.len(), name: f.name })
     }
     let relocs = c.relocs
-    regs.finish(m, mut c.bytes, mut relocs, names, false)
+    regs.finish(m, mut c.bytes, mut relocs, names, false, if apple { 16384 } else { 65536 })
 }
 // Registers used for argument passing are disjoint from allocation and scratch.
 // Stack space for by-value copies follows the complete argument area.
-const APPLE = true
+pub const APPLE = true
+pub const LINUX = false
 struct Arg { r: i64, ty: ir.Mem, reg: i64, at: i64, copy: i64 = 0 }
 
-fn arguments(args: Vec(ir.Pass)) !alloc -> Vec(Arg) {
+fn arguments(args: Vec(ir.Pass), apple: bool) !alloc -> Vec(Arg) {
     let out: Vec(Arg) = []
     let gp = 0
     let fp = 0
@@ -401,7 +407,7 @@ fn arguments(args: Vec(ir.Pass)) !alloc -> Vec(Arg) {
         for i in 0..(if second >= 0 { 2 } else { 1 }) {
             let reg = if ty == .f64 { fp } else { gp }
             if ty == .f64 { fp += 1 } else { gp += 1 }
-            let width = if APPLE { regs.size(ty) } else { 8 }
+            let width = if apple { regs.size(ty) } else { 8 }
             if reg >= 8 { stack = regs.align(stack, width) }
             let copy = match p { .memory(_, n, false) => n, _ => 0 }
             out.push(Arg { r: if i == 0 { first } else { second }, ty, reg, at: stack, copy })
@@ -433,7 +439,7 @@ fn Code.incoming(mut self: Code, f: ir.Func) !alloc {
         self.mem(false, 8, 31, self.frame_info.sret, .u64)
         self.set(r, 8)
     }
-    for a in arguments(f.params) {
+    for a in arguments(f.params, self.apple) {
         if a.reg >= 8 {
             self.mem(true, 16, 29, 16 + a.at, a.ty)
             self.set(a.r, 16)
@@ -445,7 +451,7 @@ fn Code.incoming(mut self: Code, f: ir.Func) !alloc {
 }
 
 fn Code.call(mut self: Code, target: Option(ir.Target), ptr: i64, args: Vec(ir.Pass), result: ir.Take) !alloc {
-    let list = arguments(args)
+    let list = arguments(args, self.apple)
     let cursor = space(list)
     for a in list {
         let d = if a.reg < 8 { a.reg } else { 16 }
@@ -506,8 +512,8 @@ fn Code.give(mut self: Code, p: ir.Pass) !alloc {
     self.end()
 }
 
-fn outgoing(args: Vec(ir.Pass)) !alloc -> i64 {
-    let list = arguments(args)
+fn outgoing(args: Vec(ir.Pass), apple: bool) !alloc -> i64 {
+    let list = arguments(args, apple)
     let n = space(list)
     for a in list { n += regs.align(a.copy, 16) }
     n
