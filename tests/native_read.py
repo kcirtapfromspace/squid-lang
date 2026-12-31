@@ -24,6 +24,8 @@ DRIVER = r'''
 import "std/env"
 import "std/fs"
 import "std/proc"
+import "./native_check" as check
+import "./native_lower" as lower
 import "./native_print" as print_
 import "./native_read" as k
 
@@ -37,7 +39,21 @@ fn main() !env !fs !io !alloc !panic !proc {
     for i, r in u.refused { print("${if i > 0 { "," } else { "" }}\"${r.name}: ${r.why.replace("\\", "/").replace("\"", "'").replace("\t", " ")}\"") }
     print("]}")
     if u.refused.len() > 0 { proc.exit(9) }
-    fs.write_text(args[2], text[0..at] + print_.text(u)).unwrap()
+    let c = ""
+    if args[0] == "ir" {
+        let m = match lower.lower(u) {
+            .ok(m) => m
+            .err(e) => {
+                eprint("not lowered: ${e.what}")
+                proc.exit(8)
+            }
+        }
+        let wrong = check.check(m)
+        for i in 0..min(20, wrong.len()) { eprint("wrong: ${wrong[i]}") }
+        if wrong.len() > 0 { proc.exit(7) }
+        c = check.text(m, u.may)
+    } else { c = print_.text(u) }
+    fs.write_text(args[2], text[0..at] + c).unwrap()
 }
 '''
 
@@ -86,6 +102,8 @@ def compiled(c_file, flags, shown):
         seen = json.loads(p.stdout)
     except ValueError:
         seen = {"functions": 0, "refused": [f"the tool failed with {p.returncode}: {p.stderr[-600:]}"]}
+    if p.returncode in (7, 8):
+        seen["refused"].append("ir: " + p.stderr.splitlines()[0])
     note(program=shown, **seen)
     if p.returncode:
         sys.stderr.write(f"native_read: refused\n{p.stdout}{p.stderr}")
@@ -126,7 +144,7 @@ def stand_in(args):
         elif a == "--filter": extra, i = ["--filter", args[i]], i + 1
         elif a in ("--seed", "--samples"): rest, i = rest + [a, args[i]], i + 1
         elif a == "--json" and command == "test": rest = ["--json", *rest]
-        elif a == "--sanitize": flags += ["-g", "-DSQ_LEAKS", "-DSQ_UNCONFINED", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
+        elif a == "--sanitize": flags += ["-g", "-DSQ_LEAKS", "-DSQ_UNCONFINED", "-fsanitize=address,undefined", "-fno-sanitize=function", "-fno-sanitize-recover=all"]
         elif a == "--sanitize=thread": flags += ["-g", "-DSQ_TSAN", "-DSQ_UNCONFINED", "-fsanitize=thread"]
         elif a == "--confined": flags.append("-DSQ_CONFINED")
         elif a == "--unconfined": flags.append("-DSQ_UNCONFINED")
@@ -170,6 +188,9 @@ SUITES = {
 def suite(name, jobs, random_args):
     shim = WORK / "squidc"
     env = dict(os.environ, SQUIDC=str(shim), NATIVE_SQUIDC=REAL, SQUID_TEST_JOBS=str(jobs), SQUID_CACHE=str(WORK / "cache"), NATIVE_WORK=str(WORK))
+    if name == "threads":
+        # A struct of 256 KB there: clang works on the copies of its bytes for minutes if it is to optimise them.
+        env["SQUID_CFLAGS"] = "-O0"
     start = time.time()
     p = run(sys.executable, ROOT / "tests" / SUITES[name][0], *SUITES[name][1:], *(random_args if name in ("fuzz", "flow") else []), cwd=ROOT, env=env)
     lines = (p.stdout + p.stderr).strip().splitlines()

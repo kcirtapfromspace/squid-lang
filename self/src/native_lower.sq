@@ -1,0 +1,2359 @@
+//! From the tree of `native_read.sq` to the blocks and registers of `native_ir.sq`.
+//!
+//! A number whose address nobody keeps lives in a register, and a struct of at most 16 bytes in one or two: a call that
+//! wants such an address gets that of a slot, and the register is filled again afterwards. Everything else has a slot.
+//! What `squid.h` does in a line or two and programs do all the time is written out here; the rest is called by name.
+import "./native_ir" as ir
+import "./native_read" as k
+
+/// Where something lies.
+enum Spot {
+    nowhere
+    reg(i64)
+    /// A struct in one or two registers (the second is -1), from so many bytes on.
+    words(i64, i64, i64)
+    /// A slot, or what a register points at, and an offset.
+    slot(i64, i64)
+    behind(i64, i64)
+    named(ir.Target, i64)
+}
+
+/// A register and how far from what it points at, or the two halves of a struct.
+struct Two { a: i64, b: i64 = -1 }
+
+/// What to do for a function of the runtime.
+enum Way {
+    unknown
+    /// Call it: a number in `Module.imports`.
+    plain(i64)
+    checked(ir.Op, i64)
+    wraps(ir.Op, i64)
+    div(i64)
+    rem(i64)
+    shl(i64)
+    shr(i64)
+    neg(i64)
+    /// To this type, from what: a number with a sign, one without, a float.
+    to(i64, i64)
+    retain
+    release
+    str_retain
+    /// Drops what the first argument points at: gives back one count, and calls this for the last one.
+    drop(i64)
+    str_drop(i64)
+    fn_drop(i64)
+    str_eq
+    str_len
+    str_byte
+    vec_len
+    vec_data
+    vec_at
+    vec_mut
+    vec_own
+    vec_put
+    seen_at
+    seen_mut
+    row
+    row_at
+    row_len
+    map_len
+    map_key
+    map_value
+    same_bits
+    /// Those around `main` that the runner sees to.
+    around
+    finish
+    say
+}
+
+/// What one look at a function says.
+struct Facts {
+    /// By node: something is called there.
+    busy: Vec(bool) = []
+    /// By local: how often its address goes where we cannot follow it.
+    kept: Vec(i64) = []
+    /// None of its parameters in memory is ever written.
+    keeps: bool = true
+}
+
+struct Loop { stop: i64, next: i64 }
+struct Part { at: i64, ty: i64, reg: i64, spot: Spot }
+struct Lent { slot: i64, reg: i64, ty: i64 }
+
+enum Callee { target(ir.Target), through(i64) }
+
+struct Lower {
+    u: k.Unit
+    m: ir.Module
+    ways: Vec(Way)
+    names: HashMap(str, i64)
+    texts: HashMap(str, i64)
+    facts: Vec(Facts) = []
+    why: str = ""
+    // The function at hand.
+    f: k.Func
+    facts_now: Facts = Facts {}
+    regs: Vec(ir.Ty) = []
+    /// By register: it is a local's, so it may change. A pointer to a struct that nobody writes.
+    home: Vec(bool) = []
+    still: Vec(bool) = []
+    slots: Vec(ir.Slot) = []
+    /// By slot: nobody has its address.
+    quiet: Vec(bool) = []
+    spots: Vec(Spot) = []
+    /// Slots that are free, those of the blocks around, and those of the statement.
+    free: Vec(i64) = []
+    taken: Vec(i64) = []
+    temps: Vec(i64) = []
+    blocks: Vec(ir.Block) = []
+    /// By block: control gets there. Its number in the end, in the order in which they are written.
+    begun: Vec(bool) = []
+    order: Vec(i64) = []
+    now: i64 = -1
+    insts: Vec(ir.Inst) = []
+    cold: i64 = 0
+    labels: Vec(i64) = []
+    loops: Vec(Loop) = []
+    result: i64 = -1
+}
+
+const NAMES = ["?", "?", "?", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"]
+fn type_named(name: str) -> Option(i64) {
+    for i in k.I8..k.F64 { if NAMES[i] == name { return .some(i) } }
+    .none
+}
+
+pub fn lower(u: k.Unit) !alloc !panic -> Result(ir.Module, ir.Unsupported) {
+    for r in u.refused { return .err(ir.Unsupported { what: "${r.name}: ${r.why}" }) }
+    if u.init < 0 || u.main < 0 { return .err(ir.Unsupported { what: "a program without `main`" }) }
+    let l = Lower {
+        u, ways: Vec.filled(u.outside.len(), Way.unknown), names: HashMap.new(), texts: HashMap.new(), f: u.funcs[0]
+        m: ir.Module { funcs: [], data: [], imports: [], init: u.init, main: u.main }
+    }
+    for f in u.funcs { l.facts.push(l.look(f)) }
+    for f in 0..u.funcs.len() {
+        l.func(f)
+        if l.why != "" { return .err(ir.Unsupported { what: "${u.funcs[f].name}: ${l.why}" }) }
+    }
+    // Texts for traps have come to those of the program by now.
+    let more = l.m.data
+    l.m.data = []
+    for d in u.data { l.data(d) }
+    l.m.data.extend(more)
+    if l.why != "" { return .err(ir.Unsupported { what: l.why }) }
+    .ok(l.m)
+}
+
+fn Lower.data(mut self, d: k.Data) !alloc {
+    let bytes = d.bytes
+    if bytes.is_empty() { bytes = Vec.filled(max(1, d.size), 0) }
+    let fixes: Vec(ir.Fix) = []
+    for f in d.fixes { fixes.push(ir.Fix { at: f.at, to: self.symbol(f.to), plus: f.plus }) }
+    self.m.data.push(ir.Data { name: d.name, bytes, align: d.align, writable: d.writable, fixes })
+}
+
+fn Lower.symbol(mut self, s: k.Symbol) !alloc -> ir.Target {
+    match s {
+        .data(d) => .data(d)
+        .func(f) => .func(f)
+        .outside(o) => .runtime(self.outside(o))
+    }
+}
+
+/// The number of something in the runtime.
+fn Lower.outside(mut self, o: i64) !alloc -> i64 {
+    let x = self.u.outside[o]
+    if x.foreign != "" { self.refuse("a function in C that a package brings") }
+    if x.own { self.refuse("the address of `${x.name}`, which each thread has for itself") }
+    self.named(x.name)
+}
+
+fn Lower.named(mut self, name: str) !alloc -> i64 {
+    if let .some(i) = self.names.get(name) { return i }
+    self.m.imports.push(name)
+    self.names[name] = self.m.imports.len() - 1
+    self.m.imports.len() - 1
+}
+
+fn Lower.refuse(mut self, why: str) { if self.why == "" { self.why = why } }
+
+// ---- a look at everything first
+
+/// The local that a place is in, or -1.
+fn root(f: k.Func, n: i64) -> i64 {
+    let at = n
+    while true {
+        match f.nodes[at].kind {
+            .field(p, _) => { at = p }
+            .local(l) => { return l }
+            _ => { return -1 }
+        }
+    }
+}
+
+fn Lower.look(mut self, f: k.Func) !alloc -> Facts {
+    let kept = Vec.filled(f.locals.len(), 0)
+    let busy: Vec(bool) = []
+    for n in f.nodes {
+        let b = false
+        match n.kind {
+            .address(p) => {
+                b = busy[p]
+                let l = root(f, p)
+                if l >= 0 { kept[l] += 1 }
+            }
+            .load(x) => { b = busy[x] }
+            .convert(x) => { b = busy[x] }
+            .negate(x) => { b = busy[x] }
+            .bit_not(x) => { b = busy[x] }
+            .not(x) => { b = busy[x] }
+            .at(x) => { b = busy[x] }
+            .field(x, _) => { b = busy[x] }
+            .hold(x) => { b = busy[x] }
+            .binary(_, x, y) => { b = busy[x] || busy[y] }
+            .compare(_, x, y) => { b = busy[x] || busy[y] }
+            .both(x, y) => { b = busy[x] || busy[y] }
+            .either(x, y) => { b = busy[x] || busy[y] }
+            .step(x, y, _) => { b = busy[x] || busy[y] }
+            .choose(x, y, z) => { b = busy[x] || busy[y] || busy[z] }
+            .build(from, count) => { for i in 0..count { if busy[f.list[from + 2 * i + 1]] { b = true } } }
+            .call(_, from, count) => {
+                b = true
+                self.lends(f, from, count, mut kept)
+            }
+            .call_at(_, from, count) => {
+                b = true
+                self.lends(f, from, count, mut kept)
+            }
+            .call_outside(o, from, count) => {
+                b = true
+                self.lends(f, from, count, mut kept)
+                // Only reads the element, there and then.
+                if self.way(o) == .vec_put {
+                    if let .address(p) = f.nodes[f.list[from + 1]].kind {
+                        let l = root(f, p)
+                        if l >= 0 && self.u.is_wide(f.locals[l].ty) { kept[l] -= 1 }
+                    }
+                }
+            }
+            _ => {}
+        }
+        busy.push(b)
+    }
+    let facts = Facts { busy, kept }
+    for i, p in self.u.sigs[f.sig].params { if self.u.sizes[p] > 16 && kept[i] > 0 { facts.keeps = false } }
+    if facts.keeps { facts.keeps = !writes(f, f.body, self.u.sigs[f.sig].params.len()) }
+    facts
+}
+
+/// Numbers whose address a call gets for as long as it runs.
+fn Lower.lends(self, f: k.Func, from: i64, count: i64, mut kept: Vec(i64)) !alloc {
+    for i in 0..count {
+        if let .address(p) = f.nodes[f.list[from + i]].kind {
+            if let .local(l) = f.nodes[p].kind { if !self.u.is_wide(f.locals[l].ty) { kept[l] -= 1 } }
+        }
+    }
+}
+
+/// Whether statements write one of the first `n` locals.
+fn writes(f: k.Func, list: Vec(k.Stmt), n: i64) !alloc -> bool {
+    for s in list {
+        let yes = match s {
+            .set(p, _) => {
+                let l = root(f, p)
+                l >= 0 && l < n
+            }
+            .clear(p) => {
+                let l = root(f, p)
+                l >= 0 && l < n
+            }
+            .block(b) => writes(f, b, n)
+            .choose(_, a, b, _) => writes(f, a, n) || writes(f, b, n)
+            .loop(_, a, b) => writes(f, a, n) || writes(f, b, n)
+            .switch(_, arms) => arms.any(|a| writes(f, a.body, n))
+            _ => false
+        }
+        if yes { return true }
+    }
+    false
+}
+
+/// 1 if whoever gets to the end of this has written the local, 2 if some jump out of it before that, else 0.
+fn filled(f: k.Func, s: k.Stmt, l: i64) -> i64 {
+    match s {
+        .set(p, _) => if f.nodes[p].kind == .local(l) { 1 } else { 0 }
+        .clear(p) => if f.nodes[p].kind == .local(l) { 1 } else { 0 }
+        .give(_) | .give_nothing | .never => 1
+        .goto(_) | .stop | .next | .label(_) => 2
+        .block(list) => filled_by(f, list, l)
+        .choose(_, a, b, _) => {
+            let x = filled_by(f, a, l)
+            let y = filled_by(f, b, l)
+            if x == 2 || y == 2 { 2 } else { min(x, y) }
+        }
+        .loop(_, a, _) => if filled_by(f, a, l) == 0 { 0 } else { 2 }
+        .switch(_, arms) => {
+            for a in arms { if filled_by(f, a.body, l) == 2 { return 2 } }
+            0
+        }
+        _ => 0
+    }
+}
+
+fn filled_by(f: k.Func, list: Vec(k.Stmt), l: i64) -> i64 {
+    for s in list {
+        let x = filled(f, s, l)
+        if x > 0 { return x }
+    }
+    0
+}
+
+// ---- registers, blocks, slots
+
+fn mem(ty: i64) -> ir.Mem {
+    if ty == k.BOOL || ty == k.U8 { .u8 }
+    else if ty == k.I8 { .i8 }
+    else if ty == k.I16 { .i16 }
+    else if ty == k.I32 { .i32 }
+    else if ty == k.I64 { .i64 }
+    else if ty == k.U16 { .u16 }
+    else if ty == k.U32 { .u32 }
+    else if ty == k.F64 { .f64 }
+    else { .u64 }
+}
+
+/// So many of the lowest bits, fewer than 64.
+fn ones(n: i64) -> u64 { (1 << n.to_u64()) - 1 }
+
+fn Lower.reg(mut self, t: ir.Ty) !alloc -> i64 {
+    self.regs.push(t)
+    self.home.push(false)
+    self.still.push(false)
+    self.regs.len() - 1
+}
+
+/// The register that the caller wants the result in, or a new one.
+fn Lower.dest(mut self, to: i64, ty: i64) !alloc -> i64 {
+    if to >= 0 { to } else { self.reg(if ty == k.F64 { .real } else { .word }) }
+}
+
+fn Lower.put(mut self, i: ir.Inst) !alloc { if self.now >= 0 { self.insts.push(i) } }
+
+fn Lower.block(mut self) !alloc -> i64 {
+    self.blocks.push(ir.Block {})
+    self.begun.push(false)
+    self.blocks.len() - 1
+}
+
+/// Ends the block that is being written.
+fn Lower.end(mut self, last: ir.Last) !alloc {
+    if self.now < 0 { return }
+    match last {
+        .jump(b) => { self.begun[b] = true }
+        .branch(_, a, b) => {
+            self.begun[a] = true
+            self.begun[b] = true
+        }
+        .branch_if(_, _, _, a, b) => {
+            self.begun[a] = true
+            self.begun[b] = true
+        }
+        .checked(_, _, _, _, _, a, b) => {
+            self.begun[a] = true
+            self.begun[b] = true
+        }
+        .switch(_, cases, b) => {
+            self.begun[b] = true
+            for c in cases { self.begun[c.block] = true }
+        }
+        _ => {}
+    }
+    self.blocks[self.now] = ir.Block { insts: self.insts, last, cold: self.cold > 0 }
+    self.insts = []
+    self.order.push(self.now)
+    self.now = -1
+}
+
+/// Goes on in this block, if anything leads there.
+fn Lower.enter(mut self, b: i64) { self.now = if self.begun[b] { b } else { -1 } }
+
+fn Lower.jump(mut self, b: i64) !alloc { self.end(.jump(b)) }
+
+fn Lower.int(mut self, v: i64, to: i64) !alloc -> i64 {
+    let d = self.dest(to, k.I64)
+    self.put(.int(d, v.wrap_u64()))
+    d
+}
+
+fn Lower.op(mut self, o: ir.Op, a: i64, b: i64, to: i64) !alloc -> i64 {
+    let d = self.dest(to, k.I64)
+    self.put(.op(o, d, a, b))
+    d
+}
+
+fn Lower.op_int(mut self, o: ir.Op, a: i64, v: i64, to: i64) !alloc -> i64 {
+    let b = self.int(v, -1)
+    self.op(o, a, b, to)
+}
+
+fn Lower.move(mut self, from: i64, to: i64) !alloc -> i64 {
+    if to < 0 || to == from { return from }
+    self.put(.move(to, from))
+    to
+}
+
+fn Lower.fetch(mut self, base: i64, at: i64, t: ir.Mem, to: i64) !alloc -> i64 {
+    let d = if to >= 0 { to } else { self.reg(if t == .f64 { .real } else { .word }) }
+    self.put(.load(d, base, at, t))
+    d
+}
+
+/// Room for the block around, or for the statement. It is not cleared.
+fn Lower.room(mut self, size: i64, align: i64, long: bool, quiet: bool) !alloc -> i64 {
+    let n = max(8, (size + 7) / 8 * 8)
+    let a = max(8, align)
+    let s = -1
+    for i, x in self.free {
+        if self.slots[x].size == n && self.slots[x].align == a {
+            s = x
+            self.free.swap(i, self.free.len() - 1)
+            let _ = self.free.pop()
+            break
+        }
+    }
+    if s < 0 {
+        s = self.slots.len()
+        self.slots.push(ir.Slot { size: n, align: a })
+        self.quiet.push(quiet)
+    }
+    self.quiet[s] = quiet
+    if long { self.taken.push(s) } else { self.temps.push(s) }
+    s
+}
+
+fn Lower.settle(mut self) !alloc {
+    self.free.extend(self.temps)
+    self.temps.clear()
+}
+
+// ---- functions
+
+fn Lower.func(mut self, at: i64) !alloc !panic {
+    let f = self.u.funcs[at]
+    if !f.whole { return self.refuse("a function without a body") }
+    self.f = f
+    self.facts_now = self.facts[at]
+    self.regs = []
+    self.home = []
+    self.still = []
+    self.slots = []
+    self.quiet = []
+    self.spots = Vec.filled(f.locals.len(), Spot.nowhere)
+    self.free = []
+    self.taken = []
+    self.temps = []
+    self.blocks = []
+    self.begun = []
+    self.order = []
+    self.insts = []
+    self.cold = 0
+    self.labels = Vec.filled(f.labels, -1)
+    self.loops = []
+    self.result = -1
+    self.now = self.block()
+    self.begun[0] = true
+    let s = self.u.sigs[f.sig]
+    let params: Vec(ir.Pass) = []
+    let result: ir.Take = .nothing
+    if at != self.m.main {
+        for i, p in s.params { params.push(self.param(i, p)) }
+        result = self.taker(s.result, .nowhere)
+        if let .memory(r) = result { self.result = r }
+    } else { result = .word(self.reg(.word)) }
+    self.all(f.body)
+    // Behind the end of one that gives nothing. Elsewhere nobody gets here.
+    self.end(if s.result == k.VOID { .give_nothing } else { .never })
+    let name = match f.apart { .no => f.trace, _ => if f.trace == "" { f.name } else { f.trace } }
+    self.m.funcs.push(ir.Func { name, params, result, regs: self.regs, slots: self.slots, blocks: self.arranged() })
+}
+
+/// The blocks in the order in which they were written, without those that nothing leads to.
+fn Lower.arranged(mut self) !alloc -> Vec(ir.Block) {
+    let place = Vec.filled(self.blocks.len(), -1)
+    for i, b in self.order { place[b] = i }
+    let out: Vec(ir.Block) = []
+    for b in self.order {
+        let x = self.blocks[b]
+        self.blocks[b] = ir.Block {}
+        x.last = match x.last {
+            .jump(a) => .jump(place[a])
+            .branch(r, a, c) => .branch(r, place[a], place[c])
+            .branch_if(o, l, r, a, c) => .branch_if(o, l, r, place[a], place[c])
+            .checked(o, d, l, r, t, a, c) => .checked(o, d, l, r, t, place[a], place[c])
+            .switch(r, cases, c) => .switch(r, cases.map(|z| ir.Case { value: z.value, block: place[z.block] }), place[c])
+            other => other
+        }
+        out.push(x)
+    }
+    out
+}
+
+fn Lower.param(mut self, i: i64, ty: i64) !alloc -> ir.Pass {
+    let kept = self.facts_now.kept[i] > 0
+    let size = self.u.sizes[ty]
+    if self.u.is_wide(ty) && size > 16 {
+        let r = self.reg(.word)
+        self.still[r] = !kept
+        self.spots[i] = .behind(r, 0)
+        return .memory(r, size, true)
+    }
+    let a = self.reg(if ty == k.F64 { .real } else { .word })
+    let b = if size > 8 { self.reg(.word) } else { -1 }
+    self.home[a] = true
+    if b >= 0 { self.home[b] = true }
+    let here: Spot = if self.u.is_wide(ty) { .words(a, b, 0) } else { .reg(a) }
+    self.spots[i] = here
+    if kept {
+        self.spots[i] = .slot(self.room(size, self.u.aligns[ty], true, false), 0)
+        self.home[a] = false
+        if b >= 0 { self.home[b] = false }
+        if self.u.is_wide(ty) { self.copy(self.spots[i], here, size) } else { self.store(self.spots[i], ty, a) }
+    }
+    if b >= 0 { .pair(a, b) } else { self.pass(a, ty) }
+}
+
+fn Lower.pass(self, r: i64, ty: i64) -> ir.Pass {
+    if ty == k.F64 { .real(r) } else if self.u.sizes[ty] == 8 || self.u.is_wide(ty) { .word(r) } else { .small(r, mem(ty)) }
+}
+
+/// Where a result of this type comes to. One in memory goes to `room`.
+fn Lower.taker(mut self, ty: i64, room: Spot) !alloc -> ir.Take {
+    if ty == k.VOID { return .nothing }
+    let size = self.u.sizes[ty]
+    if self.u.is_wide(ty) {
+        if size > 16 { return .memory(if room == .nowhere { self.reg(.word) } else { self.address(room, -1) }) }
+        let a = self.reg(.word)
+        return if size > 8 { .pair(a, self.reg(.word)) } else { .word(a) }
+    }
+    let d = self.dest(-1, ty)
+    if ty == k.F64 { .real(d) } else if size == 8 { .word(d) } else { .small(d, mem(ty)) }
+}
+
+// ---- statements
+
+fn Lower.all(mut self, list: Vec(k.Stmt)) !alloc !panic {
+    let outer = self.taken.len()
+    let new = -1
+    for i, s in list {
+        let begun = new
+        new = -1
+        match s {
+            .begin(l) => {
+                self.begin(l)
+                new = l
+                // Something the C compiler cannot see either may say whether it has been written, so the check cannot.
+                let sure = i + 1 < list.len() && filled(self.f, list[i + 1], l) == 1
+                if !sure { match self.spots[l] {
+                    .reg(_) | .words(_, _, _) => self.clear(self.spots[l], self.f.locals[l].ty)
+                    _ => {}
+                } }
+            }
+            .set(p, n) => {
+                let fresh = false
+                if let .local(l) = self.f.nodes[p].kind { fresh = l == begun }
+                self.set(p, n, fresh)
+            }
+            _ => self.statement(s)
+        }
+        self.settle()
+    }
+    for k in outer..self.taken.len() { self.free.push(self.taken[k]) }
+    self.taken.truncate(outer)
+}
+
+fn Lower.begin(mut self, l: i64) !alloc {
+    let ty = self.f.locals[l].ty
+    let size = self.u.sizes[ty]
+    let kept = self.facts_now.kept[l] > 0
+    if self.u.is_wide(ty) {
+        if !kept && size <= 16 && self.u.record_of(ty).is_some() {
+            let a = self.reg(.word)
+            let b = if size > 8 { self.reg(.word) } else { -1 }
+            self.home[a] = true
+            if b >= 0 { self.home[b] = true }
+            self.spots[l] = .words(a, b, 0)
+            return
+        }
+    } else if !kept {
+        let r = self.dest(-1, ty)
+        self.home[r] = true
+        self.spots[l] = .reg(r)
+        return
+    }
+    self.spots[l] = .slot(self.room(size, self.u.aligns[ty], true, !kept), 0)
+}
+
+fn Lower.set(mut self, p: i64, n: i64, fresh: bool) !alloc !panic {
+    let ty = self.f.nodes[n].ty
+    if let .outside(o) = self.f.nodes[p].kind {
+        if self.u.outside[o].own {
+            // There is no address for it that holds everywhere.
+            if self.u.outside[o].name != "sq_site" { return self.refuse("`${self.u.outside[o].name}`, which each thread has for itself") }
+            let v = self.value(n, -1)
+            let f = self.named("sq_set_site")
+            return self.put(.call(.runtime(f), [.word(v)], .nothing))
+        }
+    }
+    let to = self.pinned(self.place(p), n)
+    if self.u.is_wide(ty) {
+        let _ = self.wide(n, to, fresh)
+        return
+    }
+    if let .reg(r) = to {
+        let _ = self.value(n, r)
+        return
+    }
+    let v = self.value(n, -1)
+    self.store(to, ty, v)
+}
+
+/// A place whose address another expression cannot change on its way.
+fn Lower.pinned(mut self, s: Spot, later: i64) !alloc -> Spot {
+    if let .behind(r, at) = s { if self.home[r] && self.facts_now.busy[later] { return .behind(self.held(r), at) } }
+    s
+}
+
+/// A copy of what is in a register.
+fn Lower.held(mut self, r: i64) !alloc -> i64 {
+    let d = self.reg(self.regs[r])
+    self.move(r, d)
+}
+
+/// The value of `n`, for use after `later` has been worked out.
+fn Lower.first(mut self, n: i64, later: i64) !alloc !panic -> i64 {
+    let r = self.value(n, -1)
+    if self.home[r] && self.facts_now.busy[later] { self.held(r) } else { r }
+}
+
+fn Lower.statement(mut self, s: k.Stmt) !alloc !panic {
+    match s {
+        .begin(_) | .set(_, _) => {}
+        .clear(p) => {
+            let to = self.place(p)
+            self.clear(to, self.f.nodes[p].ty)
+        }
+        .run(n) => {
+            let ty = self.f.nodes[n].ty
+            if self.u.is_wide(ty) { let _ = self.wide(n, .nowhere, false) } else { let _ = self.value(n, -1) }
+        }
+        .block(list) => self.all(list)
+        .choose(c, a, b, rare) => {
+            let yes = self.block()
+            let end = self.block()
+            let no = if b.is_empty() { end } else { self.block() }
+            self.branch(c, yes, no)
+            self.settle()
+            self.enter(yes)
+            if rare { self.cold += 1 }
+            self.all(a)
+            self.jump(end)
+            if rare { self.cold -= 1 }
+            if !b.is_empty() {
+                self.enter(no)
+                self.all(b)
+                self.jump(end)
+            }
+            self.enter(end)
+        }
+        .loop(c, body, after) => {
+            let top = self.block()
+            let next = self.block()
+            let stop = self.block()
+            if c >= 0 {
+                self.branch(c, top, stop)
+                self.settle()
+            } else { self.jump(top) }
+            self.enter(top)
+            self.loops.push(Loop { stop, next })
+            self.all(body)
+            let _ = self.loops.pop()
+            self.jump(next)
+            self.enter(next)
+            self.all(after)
+            // The condition again, so that a round has one jump.
+            if c >= 0 {
+                self.branch(c, top, stop)
+                self.settle()
+            } else { self.jump(top) }
+            self.enter(stop)
+        }
+        .switch(x, arms) => {
+            let v = self.value(x, -1)
+            let end = self.block()
+            let cases = arms.map(|a| ir.Case { value: a.value, block: 0 })
+            for i in 0..arms.len() { cases[i].block = self.block() }
+            self.end(.switch(v, cases, end))
+            self.settle()
+            for i, a in arms {
+                self.enter(cases[i].block)
+                self.all(a.body)
+                self.jump(end)
+            }
+            self.enter(end)
+        }
+        .label(l) => {
+            let b = self.label(l)
+            self.jump(b)
+            // Whoever jumps back here comes later.
+            self.begun[b] = true
+            self.enter(b)
+        }
+        .goto(l) => {
+            let b = self.label(l)
+            self.jump(b)
+        }
+        .stop => self.jump(self.loops.last().unwrap().stop)
+        .next => self.jump(self.loops.last().unwrap().next)
+        .give(n) => self.give(n)
+        .give_nothing => self.end(.give_nothing)
+        .never => self.end(.never)
+    }
+}
+
+fn Lower.label(mut self, l: i64) !alloc -> i64 {
+    if self.labels[l] < 0 { self.labels[l] = self.block() }
+    self.labels[l]
+}
+
+fn Lower.give(mut self, n: i64) !alloc !panic {
+    let ty = self.f.nodes[n].ty
+    if !self.u.is_wide(ty) {
+        let r = self.value(n, -1)
+        if self.now < 0 { return }
+        return self.end(.give(if self.result < 0 && self.f.name == "main" { .word(r) } else { self.pass(r, ty) }))
+    }
+    let size = self.u.sizes[ty]
+    if size > 16 {
+        // Made there, unless it is somewhere already.
+        let made = if let .load(_) = self.f.nodes[n].kind { false } else { true }
+        let s = self.wide(n, if made { .behind(self.result, 0) } else { .nowhere }, true)
+        let r = self.address(s, -1)
+        return self.end(.give(.memory(r, size, true)))
+    }
+    let s = self.wide(n, .nowhere, false)
+    let two = self.pieces(s, size)
+    let a = two.a
+    let b = two.b
+    self.end(.give(if b >= 0 { .pair(a, b) } else { .word(a) }))
+}
+
+// ---- places
+
+fn Lower.place(mut self, n: i64) !alloc !panic -> Spot {
+    match self.f.nodes[n].kind {
+        .local(l) => self.spots[l]
+        .data(d) => .named(.data(d), 0)
+        .outside(o) => .named(.runtime(self.outside(o)), 0)
+        .at(v) => self.through(v)
+        .field(p, at) => {
+            match self.place(p) {
+                .words(a, b, o) => .words(a, b, o + at)
+                .slot(s, o) => .slot(s, o + at)
+                .behind(r, o) => .behind(r, o + at)
+                .named(t, o) => .named(t, o + at)
+                s => s
+            }
+        }
+        .hold(v) => {
+            let ty = self.f.nodes[v].ty
+            let s: Spot = .slot(self.room(self.u.sizes[ty], self.u.aligns[ty], true, false), 0)
+            if self.u.is_wide(ty) { self.wide(v, s, true) } else {
+                let r = self.value(v, -1)
+                self.store(s, ty, r)
+                s
+            }
+        }
+        _ => {
+            self.refuse("no place")
+            .nowhere
+        }
+    }
+}
+
+/// What a pointer points at.
+fn Lower.through(mut self, v: i64) !alloc !panic -> Spot {
+    match self.f.nodes[v].kind {
+        .address(p) => self.place(p)
+        .convert(x) => self.through(x)
+        .step(p, i, size) => {
+            if let .int(x) = self.f.nodes[i].kind {
+                let s = self.through(p)
+                return match s {
+                    .slot(r, o) => .slot(r, o + x.wrap_i64() * size)
+                    .behind(r, o) => .behind(r, o + x.wrap_i64() * size)
+                    .named(t, o) => .named(t, o + x.wrap_i64() * size)
+                    _ => {
+                        self.refuse("a step from a register")
+                        s
+                    }
+                }
+            }
+            .behind(self.value(v, -1), 0)
+        }
+        _ => .behind(self.value(v, -1), 0)
+    }
+}
+
+fn Lower.address(mut self, s: Spot, to: i64) !alloc -> i64 {
+    match s {
+        .slot(x, at) => {
+            let d = self.dest(to, k.I64)
+            self.put(.slot(d, x, at))
+            d
+        }
+        .behind(r, at) => if at == 0 { self.move(r, to) } else { self.op_int(.add, r, at, to) }
+        .named(t, at) => {
+            let d = self.dest(to, k.I64)
+            self.put(.address(d, t, at))
+            d
+        }
+        _ => {
+            self.refuse("the address of a register")
+            self.dest(to, k.I64)
+        }
+    }
+}
+
+/// A register that points near it, and how near.
+fn Lower.base(mut self, s: Spot) !alloc -> Two {
+    if let .behind(r, at) = s { return Two { a: r, b: at } }
+    Two { a: self.address(s, -1), b: 0 }
+}
+
+fn Lower.load(mut self, s: Spot, ty: i64, to: i64) !alloc -> i64 {
+    match s {
+        .reg(r) => self.move(r, to)
+        .words(a, b, at) => {
+            let w = if at < 8 { a } else { b }
+            let shift = at % 8 * 8
+            if ty == k.F64 {
+                let d = self.dest(to, ty)
+                self.put(.bits(d, w))
+                return d
+            }
+            if self.u.sizes[ty] == 8 { return self.move(w, to) }
+            if shift > 0 { w = self.op_int(.shr, w, shift, -1) }
+            let d = self.dest(to, ty)
+            self.put(.narrow(d, w, mem(ty)))
+            d
+        }
+        _ => {
+            let rat = self.base(s)
+            let r = rat.a
+            let at = rat.b
+            self.fetch(r, at, mem(ty), to)
+        }
+    }
+}
+
+fn Lower.store(mut self, s: Spot, ty: i64, v: i64) !alloc {
+    match s {
+        .reg(r) => { let _ = self.move(v, r) }
+        .words(_, _, _at) => {
+            let x = v
+            let n = self.u.sizes[ty]
+            if ty == k.F64 {
+                x = self.reg(.word)
+                self.put(.bits(x, v))
+            } else if n < 8 && k.is_signed(ty) {
+                x = self.reg(.word)
+                self.put(.narrow(x, v, if n == 4 { .u32 } else if n == 2 { .u16 } else { .u8 }))
+            }
+            self.insert(s, 0, n, x)
+        }
+        _ => {
+            let rat = self.base(s)
+            let r = rat.a
+            let at = rat.b
+            self.put(.store(r, at, v, mem(ty)))
+        }
+    }
+}
+
+/// Puts the lowest `n` bytes of `v`, all others being zero, into a struct that lies in registers.
+fn Lower.insert(mut self, s: Spot, more: i64, n: i64, v: i64) !alloc {
+    let .words(a, b, from) = s else { return }
+    let at = from + more
+    let w = if at < 8 { a } else { b }
+    if n == 8 {
+        let _ = self.move(v, w)
+        return
+    }
+    let shift = at % 8 * 8
+    let mask = ones(8 * n)
+    let old = self.reg(.word)
+    let holes = self.int((~(mask << shift.to_u64())).wrap_i64(), -1)
+    self.put(.op(.bit_and, old, w, holes))
+    let new = if shift > 0 { self.op_int(.shl, v, shift, -1) } else { v }
+    self.put(.op(.bit_or, w, old, new))
+}
+
+fn Lower.clear(mut self, s: Spot, ty: i64) !alloc {
+    let n = self.u.sizes[ty]
+    match s {
+        .reg(r) => if ty == k.F64 { self.put(.float(r, 0.0)) } else { self.put(.int(r, 0)) }
+        .words(a, b, 0) => if n == 16 || n > 8 {
+            self.put(.int(a, 0))
+            self.put(.int(b, 0))
+        } else if b < 0 { self.put(.int(a, 0)) } else {
+            let z = self.int(0, -1)
+            self.copy(s, .words(z, z, 0), n)
+        }
+        .words(_, _, _) => {
+            let z = self.int(0, -1)
+            self.copy(s, .words(z, z, 0), n)
+        }
+        _ => {
+            let rat = self.base(s)
+            let r = rat.a
+            let at = rat.b
+            if n <= 64 && n % 8 == 0 {
+                let z = self.int(0, -1)
+                for i in 0..n / 8 { self.put(.store(r, at + 8 * i, z, .u64)) }
+            } else {
+                let a = self.address(s, -1)
+                self.put(.zero(a, n))
+            }
+        }
+    }
+}
+
+// ---- structs
+
+/// How many bytes of the rest one access takes.
+fn stride(left: i64) -> i64 { if left >= 8 { 8 } else if left >= 4 { 4 } else if left >= 2 { 2 } else { 1 } }
+fn plain(n: i64) -> ir.Mem { if n == 8 { .u64 } else if n == 4 { .u32 } else if n == 2 { .u16 } else { .u8 } }
+
+/// A struct of at most 16 bytes as one or two words. What is behind its end is zero or junk.
+fn Lower.pieces(mut self, s: Spot, size: i64) !alloc -> Two {
+    if let .words(a, b, at) = s {
+        if at == 0 { return Two { a, b: if size > 8 { b } else { -1 } } }
+        // Part of a larger one, so it has 8 bytes at most, and may lie across both.
+        if at >= 8 { return Two { a: if at == 8 { b } else { self.op_int(.shr, b, (at - 8) * 8, -1) } } }
+        let low = self.op_int(.shr, a, at * 8, -1)
+        if at + size <= 8 { return Two { a: low } }
+        let high = self.op_int(.shl, b, 64 - at * 8, -1)
+        return Two { a: self.op(.bit_or, low, high, -1) }
+    }
+    let rat = self.base(s)
+    let r = rat.a
+    let at = rat.b
+    let a = self.gather(r, at, min(8, size))
+    Two { a, b: if size > 8 { self.gather(r, at + 8, size - 8) } else { -1 } }
+}
+
+/// `n` bytes from memory, 8 at most. No byte behind them is read.
+fn Lower.gather(mut self, r: i64, at: i64, n: i64) !alloc -> i64 {
+    let done = stride(n)
+    let out = self.fetch(r, at, plain(done), -1)
+    while done < n {
+        let more = stride(n - done)
+        let x = self.fetch(r, at + done, plain(more), -1)
+        let y = self.op_int(.shl, x, done * 8, -1)
+        out = self.op(.bit_or, out, y, -1)
+        done += more
+    }
+    out
+}
+
+fn Lower.copy(mut self, to: Spot, from: Spot, size: i64) !alloc {
+    if to == from || size == 0 { return }
+    if let .words(a, b, at) = to {
+        let xy = self.pieces(from, size)
+        let x = xy.a
+        let y = xy.b
+        if at == 0 && (size > 8 || b < 0) {
+            let _ = self.move(x, a)
+            if size > 8 { let _ = self.move(y, b) }
+            return
+        }
+        // A struct in a struct: 8 bytes at most, in pieces that do not lie across two words.
+        let done = 0
+        while done < size {
+            let n = min(stride(size - done), stride(8 - (at + done) % 8))
+            let v = if done > 0 { self.op_int(.shr, x, done * 8, -1) } else { x }
+            if n < 8 {
+                let d = self.reg(.word)
+                self.put(.narrow(d, v, plain(n)))
+                v = d
+            }
+            self.insert(to, done, n, v)
+            done += n
+        }
+        return
+    }
+    if let .words(_, _, _) = from {
+        let xy = self.pieces(from, size)
+        let x = xy.a
+        let y = xy.b
+        let rat = self.base(to)
+        let r = rat.a
+        let at = rat.b
+        self.scatter(r, at, min(8, size), x)
+        if size > 8 { self.scatter(r, at + 8, size - 8, y) }
+        return
+    }
+    let a = self.address(to, -1)
+    let b = self.address(from, -1)
+    self.put(.copy(a, b, size))
+}
+
+fn Lower.scatter(mut self, r: i64, at: i64, n: i64, v: i64) !alloc {
+    let done = 0
+    while done < n {
+        let more = stride(n - done)
+        let x = if done > 0 { self.op_int(.shr, v, done * 8, -1) } else { v }
+        self.put(.store(r, at + done, x, plain(more)))
+        done += more
+    }
+}
+
+/// Lives in registers when it is a value.
+fn Lower.is_small(self, ty: i64) -> bool { self.u.sizes[ty] <= 16 && self.u.record_of(ty).is_some() }
+
+/// A struct or an array: where it lies, which is `to` if that is somewhere. `fresh`: nothing has looked at `to` yet.
+fn Lower.wide(mut self, n: i64, to: Spot, fresh: bool) !alloc !panic -> Spot {
+    let ty = self.f.nodes[n].ty
+    let size = self.u.sizes[ty]
+    match self.f.nodes[n].kind {
+        .load(p) => {
+            let s = self.place(p)
+            if to == .nowhere { return s }
+            self.copy(to, s, size)
+            to
+        }
+        .call(_, _, _) | .call_outside(_, _, _) | .call_at(_, _, _) => {
+            // The callee writes there before it has read everything, for all we know.
+            let alone = fresh || match to { .slot(s, _) => self.quiet[s], _ => false }
+            let room = if self.is_small(ty) { .nowhere } else if alone && !self.reads(n, to) { to } else { .nowhere }
+            if room == .nowhere && !self.is_small(ty) { room = .slot(self.room(size, self.u.aligns[ty], false, true), 0) }
+            let s = self.call(n, room, -1)
+            if to == .nowhere || s == to { return s }
+            self.copy(to, s, size)
+            to
+        }
+        .choose(c, x, y) => {
+            let d = to
+            if d == .nowhere {
+                d = if self.is_small(ty) { .words(self.reg(.word), if size > 8 { self.reg(.word) } else { -1 }, 0) }
+                else { .slot(self.room(size, self.u.aligns[ty], false, true), 0) }
+            }
+            let yes = self.block()
+            let no = self.block()
+            let end = self.block()
+            self.branch(c, yes, no)
+            self.enter(yes)
+            let _ = self.wide(x, d, fresh)
+            self.jump(end)
+            self.enter(no)
+            let _ = self.wide(y, d, fresh)
+            self.jump(end)
+            self.enter(end)
+            d
+        }
+        .build(_, _) => {
+            let parts: Vec(Part) = []
+            self.parts(n, 0, false, mut parts)
+            if self.is_small(ty) {
+                let two = self.pack(parts, size)
+                let a = two.a
+                let b = two.b
+                let s: Spot = .words(a, b, 0)
+                if to == .nowhere { return s }
+                self.copy(to, s, size)
+                return to
+            }
+            // What it is made of may lie where it goes to.
+            let d = to
+            if to == .nowhere || !fresh && parts.any(|p| p.reg < 0) { d = .slot(self.room(size, self.u.aligns[ty], false, true), 0) }
+            self.spread(d, parts, size)
+            if to == .nowhere || d == to { return d }
+            self.copy(to, d, size)
+            to
+        }
+        _ => {
+            self.refuse("no struct")
+            to
+        }
+    }
+}
+
+/// Whether an argument of this call lies in the slot where its result shall go.
+fn Lower.reads(self, n: i64, to: Spot) -> bool {
+    let .slot(s, _) = to else { return false }
+    let from = 0
+    let count = 0
+    match self.f.nodes[n].kind {
+        .call(_, a, b) => {
+            from = a
+            count = b
+        }
+        .call_outside(_, a, b) => {
+            from = a
+            count = b
+        }
+        .call_at(_, a, b) => {
+            from = a
+            count = b
+        }
+        _ => {}
+    }
+    for i in 0..count {
+        if let .load(p) = self.f.nodes[self.f.list[from + i]].kind {
+            let l = root(self.f, p)
+            if l >= 0 { if let .slot(x, _) = self.spots[l] { if x == s { return true } } }
+        }
+    }
+    false
+}
+
+/// Works out what a struct is made of, from left to right, without writing any of it.
+fn Lower.parts(mut self, n: i64, base: i64, later: bool, mut out: Vec(Part)) !alloc !panic {
+    let .build(from, count) = self.f.nodes[n].kind else { return }
+    let last = -1
+    for i in 0..count { if self.facts_now.busy[self.f.list[from + 2 * i + 1]] { last = i } }
+    for i in 0..count {
+        let at = base + self.f.list[from + 2 * i]
+        let x = self.f.list[from + 2 * i + 1]
+        let ty = self.f.nodes[x].ty
+        let more = later || i < last
+        if self.u.is_wide(ty) {
+            if let .build(_, _) = self.f.nodes[x].kind {
+                self.parts(x, at, more, mut out)
+                continue
+            }
+            let s = self.wide(x, .nowhere, false)
+            if more { s = self.own(s, x) }
+            out.push(Part { at, ty, reg: -1, spot: s })
+        } else {
+            let r = self.value(x, -1)
+            if more && self.home[r] { r = self.held(r) }
+            out.push(Part { at, ty, reg: r, spot: .nowhere })
+        }
+    }
+}
+
+/// A copy of a struct that something later may change, unless it was made just now.
+fn Lower.own(mut self, s: Spot, n: i64) !alloc -> Spot {
+    let .load(_) = self.f.nodes[n].kind else { return s }
+    let ty = self.f.nodes[n].ty
+    let size = self.u.sizes[ty]
+    if self.is_small(ty) {
+        let two = self.pieces(s, size)
+        let a = two.a
+        let b = two.b
+        return .words(self.held(a), if b >= 0 { self.held(b) } else { -1 }, 0)
+    }
+    let d: Spot = .slot(self.room(size, self.u.aligns[ty], false, true), 0)
+    self.copy(d, s, size)
+    d
+}
+
+/// A small struct from its parts, in registers of its own.
+fn Lower.pack(mut self, parts: Vec(Part), size: i64) !alloc -> Two {
+    let words = [-1, -1]
+    for p in parts {
+        let n = self.u.sizes[p.ty]
+        if p.reg >= 0 {
+            let v = p.reg
+            if p.ty == k.F64 {
+                v = self.reg(.word)
+                self.put(.bits(v, p.reg))
+            } else if n < 8 && k.is_signed(p.ty) {
+                v = self.reg(.word)
+                self.put(.narrow(v, p.reg, plain(n)))
+            }
+            self.join(mut words, p.at, v)
+        } else {
+            let two = self.pieces(p.spot, n)
+            let a = two.a
+            let b = two.b
+            // Junk behind the end must not get in.
+            if n < 8 { a = self.trim(a, n) } else if n > 8 && n < 16 { b = self.trim(b, n - 8) }
+            if p.at % 8 == 0 {
+                self.join(mut words, p.at, a)
+                if n > 8 { self.join(mut words, p.at + 8, b) }
+            } else {
+                self.join(mut words, p.at, a)
+                if p.at % 8 + n > 8 {
+                    let high = self.op_int(.shr, a, 64 - p.at % 8 * 8, -1)
+                    self.join(mut words, p.at / 8 * 8 + 8, high)
+                }
+            }
+        }
+    }
+    if words[0] < 0 { words[0] = self.int(0, -1) } else if self.home[words[0]] { words[0] = self.held(words[0]) }
+    if size <= 8 { return Two { a: words[0] } }
+    if words[1] < 0 { words[1] = self.int(0, -1) } else if self.home[words[1]] { words[1] = self.held(words[1]) }
+    Two { a: words[0], b: words[1] }
+}
+
+fn Lower.trim(mut self, r: i64, n: i64) !alloc -> i64 {
+    if n == 1 || n == 2 || n == 4 {
+        let d = self.reg(.word)
+        self.put(.narrow(d, r, plain(n)))
+        return d
+    }
+    self.op_int(.bit_and, r, (ones(8 * n)).wrap_i64(), -1)
+}
+
+fn Lower.join(mut self, mut words: Vec(i64), at: i64, v: i64) !alloc {
+    let w = at / 8
+    let x = if at % 8 > 0 { self.op_int(.shl, v, at % 8 * 8, -1) } else { v }
+    words[w] = if words[w] < 0 { x } else { self.op(.bit_or, words[w], x, -1) }
+}
+
+/// Writes a struct from its parts, and zeros between them.
+fn Lower.spread(mut self, to: Spot, parts: Vec(Part), size: i64) !alloc {
+    let rat = self.base(to)
+    let r = rat.a
+    let at = rat.b
+    let covered = 0
+    for p in parts { covered += self.u.sizes[p.ty] }
+    if covered < size {
+        if size % 8 == 0 && size <= 64 {
+            let zero = -1
+            for w in 0..size / 8 {
+                let n = 0
+                for p in parts { n += max(0, min(p.at + self.u.sizes[p.ty], 8 * w + 8) - max(p.at, 8 * w)) }
+                if n < 8 {
+                    if zero < 0 { zero = self.int(0, -1) }
+                    self.put(.store(r, at + 8 * w, zero, .u64))
+                }
+            }
+        } else {
+            let a = self.address(to, -1)
+            self.put(.zero(a, size))
+        }
+    }
+    for p in parts {
+        if p.reg >= 0 { self.put(.store(r, at + p.at, p.reg, mem(p.ty))) } else { self.copy(.behind(r, at + p.at), p.spot, self.u.sizes[p.ty]) }
+    }
+}
+
+// ---- numbers
+
+fn is_const(f: k.Func, n: i64) -> bool { if let .int(_) = f.nodes[n].kind { true } else { false } }
+fn const_of(f: k.Func, n: i64) -> i64 { if let .int(v) = f.nodes[n].kind { v.wrap_i64() } else { 0 } }
+
+/// Whether the 64 bits of a number of type `from` are those of the same number in type `to`.
+fn holds(from: i64, to: i64, sizes: Vec(i64)) -> bool {
+    if sizes[to] == 8 || from == to { return true }
+    if k.is_signed(from) { k.is_signed(to) && sizes[from] <= sizes[to] } else { sizes[from] < sizes[to] || sizes[from] == sizes[to] && !k.is_signed(to) }
+}
+
+fn Lower.value(mut self, n: i64, to: i64) !alloc !panic -> i64 {
+    let ty = self.f.nodes[n].ty
+    match self.f.nodes[n].kind {
+        .int(v) => self.int(v.wrap_i64(), to)
+        .real(x) => {
+            let d = self.dest(to, ty)
+            self.put(.float(d, x))
+            d
+        }
+        .load(p) => {
+            if let .outside(o) = self.f.nodes[p].kind { if self.u.outside[o].own { self.refuse("`${self.u.outside[o].name}`, which each thread has for itself") } }
+            let s = self.place(p)
+            self.load(s, ty, to)
+        }
+        .address(p) => {
+            let s = self.place(p)
+            self.address(s, to)
+        }
+        .func(f) => {
+            let d = self.dest(to, ty)
+            self.put(.address(d, .func(f), 0))
+            d
+        }
+        .outside_func(o) => {
+            let d = self.dest(to, ty)
+            let i = self.outside(o)
+            self.put(.address(d, .runtime(i), 0))
+            d
+        }
+        .convert(x) => {
+            let from = self.f.nodes[x].ty
+            if ty == from || ty != k.F64 && from != k.F64 && holds(from, ty, self.u.sizes) { return self.value(x, to) }
+            let v = self.value(x, -1)
+            let d = self.dest(to, ty)
+            if ty == k.F64 { self.put(.to_real(d, v, k.is_signed(from))) }
+            else if from == k.F64 { self.put(.to_word(d, v, k.is_signed(ty))) }
+            else { self.put(.narrow(d, v, mem(ty))) }
+            d
+        }
+        .negate(x) => {
+            let v = self.value(x, -1)
+            let d = self.dest(to, ty)
+            if ty == k.F64 {
+                self.put(.fneg(d, v))
+                return d
+            }
+            let zero = self.int(0, -1)
+            self.put(.op(.sub, d, zero, v))
+            self.cut(d, ty)
+        }
+        .bit_not(x) => {
+            let v = self.value(x, -1)
+            let ones = self.int(-1, -1)
+            let d = self.op(.bit_xor, v, ones, to)
+            if k.is_signed(ty) { d } else { self.cut(d, ty) }
+        }
+        .binary(op, x, y) => {
+            let a = self.first(x, y)
+            let b = self.value(y, -1)
+            let d = self.dest(to, ty)
+            if ty == k.F64 {
+                self.put(.fop(match op { .add => .add, .sub => .sub, .mul => .mul, _ => .div }, d, a, b))
+                return d
+            }
+            let signed = k.is_signed(ty)
+            let o: ir.Op = match op {
+                .add => .add
+                .sub => .sub
+                .mul => .mul
+                .div => if signed { .sdiv } else { .udiv }
+                .rem => if signed { .srem } else { .urem }
+                .bit_and => .bit_and
+                .bit_or => .bit_or
+                .bit_xor => .bit_xor
+                .shl => .shl
+                .shr => if signed { .sar } else { .shr }
+            }
+            self.put(.op(o, d, a, b))
+            match op { .add | .sub | .mul | .shl | .div => self.cut(d, ty), _ => d }
+        }
+        .compare(c, x, y) => {
+            let a = self.first(x, y)
+            let b = self.value(y, -1)
+            let d = self.dest(to, k.I64)
+            let t = self.f.nodes[x].ty
+            self.put(if t == k.F64 { .fcompare(sign(c, true), d, a, b) } else { .compare(sign(c, k.is_signed(t)), d, a, b) })
+            d
+        }
+        .not(x) => {
+            let v = self.value(x, -1)
+            let zero = self.int(0, -1)
+            let d = self.dest(to, k.I64)
+            self.put(.compare(.eq, d, v, zero))
+            d
+        }
+        .both(x, y) => self.lazy(true, x, y, to)
+        .either(x, y) => self.lazy(false, x, y, to)
+        .choose(c, x, y) => {
+            let d = if ty == k.VOID { -1 } else { self.dest(-1, ty) }
+            let yes = self.block()
+            let no = self.block()
+            let end = self.block()
+            self.branch(c, yes, no)
+            self.enter(yes)
+            let _ = self.value(x, d)
+            self.jump(end)
+            self.enter(no)
+            let _ = self.value(y, d)
+            self.jump(end)
+            self.enter(end)
+            if d < 0 { d } else { self.move(d, to) }
+        }
+        .step(p, i, size) => {
+            let a = self.first(p, i)
+            if is_const(self.f, i) { return if const_of(self.f, i) == 0 { self.move(a, to) } else { self.op_int(.add, a, const_of(self.f, i) * size, to) } }
+            let b = self.value(i, -1)
+            self.index(a, b, size, to)
+        }
+        .call(_, _, _) | .call_outside(_, _, _) | .call_at(_, _, _) => {
+            let s = self.call(n, .nowhere, to)
+            if let .reg(r) = s { r } else { -1 }
+        }
+        _ => {
+            self.refuse("no value")
+            0
+        }
+    }
+}
+
+fn sign(c: k.Cond, signed: bool) -> ir.Cond {
+    match c {
+        .eq => .eq
+        .ne => .ne
+        .lt => if signed { .lt } else { .below }
+        .le => if signed { .le } else { .below_eq }
+        .gt => if signed { .gt } else { .above }
+        .ge => if signed { .ge } else { .above_eq }
+    }
+}
+
+/// Cuts off what does not fit.
+fn Lower.cut(mut self, d: i64, ty: i64) !alloc -> i64 {
+    if self.u.sizes[ty] < 8 { self.put(.narrow(d, d, mem(ty))) }
+    d
+}
+
+/// `base + i * size`
+fn Lower.index(mut self, base: i64, i: i64, size: i64, to: i64) !alloc -> i64 {
+    if size == 1 { return self.op(.add, base, i, to) }
+    let far = if size & size - 1 == 0 && size > 0 { self.op_int(.shl, i, size.wrap_u64().trailing_zeros(), -1) } else { self.op_int(.mul, i, size, -1) }
+    self.op(.add, base, far, to)
+}
+
+fn Lower.lazy(mut self, both: bool, x: i64, y: i64, to: i64) !alloc !panic -> i64 {
+    // The right side may read what the result goes to.
+    let d = self.reg(.word)
+    let _ = self.value(x, d)
+    let more = self.block()
+    let end = self.block()
+    self.end(if both { .branch(d, more, end) } else { .branch(d, end, more) })
+    self.enter(more)
+    let _ = self.value(y, d)
+    self.jump(end)
+    self.enter(end)
+    self.move(d, to)
+}
+
+/// Goes to `yes` if `n` holds, else to `no`.
+fn Lower.branch(mut self, n: i64, yes: i64, no: i64) !alloc !panic {
+    match self.f.nodes[n].kind {
+        .int(v) => { return self.jump(if v != 0 { yes } else { no }) }
+        .not(x) => { return self.branch(x, no, yes) }
+        .both(x, y) => {
+            let more = self.block()
+            self.branch(x, more, no)
+            self.enter(more)
+            return self.branch(y, yes, no)
+        }
+        .either(x, y) => {
+            let more = self.block()
+            self.branch(x, yes, more)
+            self.enter(more)
+            return self.branch(y, yes, no)
+        }
+        .convert(x) => { if self.f.nodes[n].ty == k.BOOL || self.f.nodes[x].ty == k.BOOL { return self.branch(x, yes, no) } }
+        .compare(c, x, y) => {
+            let t = self.f.nodes[x].ty
+            if t != k.F64 {
+                if is_const(self.f, x) && is_const(self.f, y) && (c == .eq || c == .ne) {
+                    return self.jump(if (const_of(self.f, x) == const_of(self.f, y)) == (c == .eq) { yes } else { no })
+                }
+                if is_const(self.f, y) && const_of(self.f, y) == 0 && (c == .eq || c == .ne) {
+                    let a = if c == .ne { yes } else { no }
+                    let b = if c == .ne { no } else { yes }
+                    if t == k.BOOL || is_truth(self.f, x) { return self.branch(x, a, b) }
+                    let v = self.value(x, -1)
+                    return self.end(.branch(v, a, b))
+                }
+                let a = self.first(x, y)
+                let b = self.value(y, -1)
+                return self.end(.branch_if(sign(c, k.is_signed(t)), a, b, yes, no))
+            }
+        }
+        .call_outside(o, from, _) => {
+            let w = self.way(o)
+            if w == .release {
+                let h = self.value(self.f.list[from], -1)
+                return self.release(h, yes, no)
+            }
+            if w == .str_eq { return self.same_text(self.f.list[from], self.f.list[from + 1], yes, no) }
+        }
+        _ => {}
+    }
+    let v = self.value(n, -1)
+    self.end(.branch(v, yes, no))
+}
+
+/// Gives 0 or 1, though it is an `I32`.
+fn is_truth(f: k.Func, n: i64) -> bool { match f.nodes[n].kind { .compare(_, _, _) | .not(_) | .both(_, _) | .either(_, _) => true, _ => false } }
+
+// ---- calls
+
+/// A struct in memory comes to `room`, a number to the register `to` if there is one.
+fn Lower.call(mut self, n: i64, room: Spot, to: i64) !alloc !panic -> Spot {
+    let ty = self.f.nodes[n].ty
+    match self.f.nodes[n].kind {
+        .call(f, from, count) => {
+            let main = self.result < 0 && self.f.name == "main"
+            // The runner does it before `main` starts.
+            if main && f == self.m.init { return .nowhere }
+            self.do_call(.target(.func(f)), from, count, ty, room, to, self.u.sigs[self.u.funcs[f].sig].never, self.facts[f].keeps)
+        }
+        .call_at(p, from, count) => {
+            let v = self.value(p, -1)
+            if self.home[v] { v = self.held(v) }
+            self.do_call(.through(v), from, count, ty, room, to, false, false)
+        }
+        .call_outside(o, from, count) => {
+            let w = self.way(o)
+            if let .plain(i) = w {
+                let s = self.u.sigs[self.u.outside[o].sig]
+                if s.open || count != s.params.len() { self.refuse("a call of `${self.u.outside[o].name}` with a list of arguments that is open") }
+                return self.do_call(.target(.runtime(i)), from, count, ty, room, to, s.never, false)
+            }
+            let args: Vec(i64) = []
+            for i in 0..count { args.push(self.f.list[from + i]) }
+            let r = self.known(w, o, args, to)
+            if ty == k.VOID { .nowhere } else { .reg(r) }
+        }
+        _ => .nowhere
+    }
+}
+
+/// `keeps`: the callee does not write the structs that it gets.
+fn Lower.do_call(mut self, callee: Callee, from: i64, count: i64, ty: i64, room: Spot, to: i64, never: bool, keeps: bool) !alloc !panic -> Spot {
+    let passes: Vec(ir.Pass) = []
+    let lent: Vec(Lent) = []
+    let last = -1
+    for i in 0..count { if self.facts_now.busy[self.f.list[from + i]] { last = i } }
+    for i in 0..count {
+        let n = self.f.list[from + i]
+        let t = self.f.nodes[n].ty
+        let more = i < last
+        if self.u.is_wide(t) {
+            let s = self.wide(n, .nowhere, false)
+            let mine = if let .load(_) = self.f.nodes[n].kind { false } else { true }
+            if more && !mine {
+                s = self.own(s, n)
+                mine = true
+            }
+            let size = self.u.sizes[t]
+            if size <= 16 {
+                let two = self.pieces(s, size)
+                let a = two.a
+                let b = two.b
+                passes.push(if b >= 0 { .pair(a, b) } else { .word(a) })
+            } else {
+                // Nobody writes it while the callee reads it.
+                let still = keeps && match s { .slot(x, _) => self.quiet[x], .behind(r, _) => self.still[r], _ => false }
+                passes.push(.memory(self.address(s, -1), size, mine || still))
+            }
+            continue
+        }
+        if let .address(p) = self.f.nodes[n].kind {
+            if let .local(l) = self.f.nodes[p].kind {
+                if let .reg(r) = self.spots[l] {
+                    let s = -1
+                    for x in lent { if x.reg == r { s = x.slot } }
+                    if s < 0 {
+                        s = self.room(8, 8, false, true)
+                        lent.push(Lent { slot: s, reg: r, ty: self.f.locals[l].ty })
+                    }
+                    passes.push(.word(self.address(.slot(s, 0), -1)))
+                    continue
+                }
+            }
+        }
+        let r = self.value(n, -1)
+        if more && self.home[r] { r = self.held(r) }
+        passes.push(self.pass(r, t))
+    }
+    for x in lent { self.store(.slot(x.slot, 0), x.ty, x.reg) }
+    let result = self.taker(ty, room)
+    if to >= 0 { result = match result { .word(_) => .word(to), .small(_, m) => .small(to, m), .real(_) => .real(to), r => r } }
+    self.put(match callee { .target(t) => .call(t, passes, result), .through(r) => .call_at(r, passes, result) })
+    if never { self.end(.never) }
+    for x in lent { let _ = self.load(.slot(x.slot, 0), x.ty, x.reg) }
+    match result {
+        .nothing => .nowhere
+        .word(a) => if self.u.is_wide(ty) { .words(a, -1, 0) } else { .reg(a) }
+        .small(a, _) => .reg(a)
+        .real(a) => .reg(a)
+        .pair(a, b) => .words(a, b, 0)
+        .memory(_) => room
+    }
+}
+
+// ---- the runtime's short functions
+
+fn Lower.way(mut self, o: i64) !alloc -> Way {
+    if self.ways[o] == .unknown { self.ways[o] = self.find_way(o) }
+    self.ways[o]
+}
+
+fn Lower.find_way(mut self, o: i64) !alloc -> Way {
+    let name = self.u.outside[o].name
+    if self.u.outside[o].foreign == "" {
+        if let .some(way) = known_way(name) {
+            return match way {
+                .drop(_) => .drop(self.named(name))
+                .str_drop(_) => .str_drop(self.named(name))
+                .fn_drop(_) => .fn_drop(self.named(name))
+                w => w
+            }
+        }
+    }
+    .plain(self.outside(o))
+}
+
+fn known_way(name: str) -> Option(Way) {
+    match name {
+        "sq_retain" => .some(.retain)
+        "sq_release" => .some(.release)
+        "sq_str_retain" => .some(.str_retain)
+        "sq_str_drop" => .some(.str_drop(0))
+        "sq_vec_drop" | "sq_map_drop" | "sq_handle_drop" => .some(.drop(0))
+        "sq_fn_drop" => .some(.fn_drop(0))
+        "sq_str_eq" => .some(.str_eq)
+        "sqx_str_len" => .some(.str_len)
+        "sqx_str_byte" => .some(.str_byte)
+        "sq_vec_len" | "sqx_Vec_len" => .some(.vec_len)
+        "sq_vec_data" => .some(.vec_data)
+        "sq_vec_at" => .some(.vec_at)
+        "sq_vec_mut" => .some(.vec_mut)
+        "sq_vec_own" => .some(.vec_own)
+        "sq_vec_put" => .some(.vec_put)
+        "sq_seen_at" => .some(.seen_at)
+        "sq_seen_mut" => .some(.seen_mut)
+        "sq_row" => .some(.row)
+        "sq_row_at" => .some(.row_at)
+        "sq_row_len" => .some(.row_len)
+        "sq_map_len" | "sqx_HashMap_len" => .some(.map_len)
+        "sq_map_key" => .some(.map_key)
+        "sq_map_value" => .some(.map_value)
+        "sqx_f64_to_bits" | "sqx_f64_from_bits" => .some(.same_bits)
+        "sq_confine" | "sq_start" | "sq_leaks_from_here" | "fflush" => .some(.around)
+        "sq_finish" => .some(.finish)
+        "fprintf" => .some(.say)
+        _ => {
+            if name.starts_with("sqx_") && name.len() > 20 {
+                let op: ir.Op = match name[8..] { "wrapping_add" => .add, "wrapping_sub" => .sub, "wrapping_mul" => .mul, _ => return .none }
+                return .some(.wraps(op, type_named(name[4..7]) ?? return .none))
+            }
+            if let .some(rest) = name.strip_prefix("sq_to_") {
+                let i = rest.find_last("_") ?? return .none
+                return .some(.to(type_named(rest[..i]) ?? return .none, match rest[i + 1..] { "s" => k.I64, "u" => k.U64, "f" => k.F64, _ => return .none }))
+            }
+            if name.len() < 9 || !name.starts_with("sq_") || name[6..7] != "_" { return .none }
+            let ty = type_named(name[7..]) ?? return .none
+            match name[3..6] {
+                "add" => .some(.checked(.add, ty))
+                "sub" => .some(.checked(.sub, ty))
+                "mul" => .some(.checked(.mul, ty))
+                "div" => .some(.div(ty))
+                "rem" => .some(.rem(ty))
+                "shl" => .some(.shl(ty))
+                "shr" => .some(.shr(ty))
+                "neg" => .some(.neg(ty))
+                _ => .none
+            }
+        }
+    }
+}
+
+/// Stops the program if this holds. The place in the source is the node `site`.
+fn Lower.trap_if(mut self, c: ir.Cond, a: i64, b: i64, site: i64, why: str) !alloc !panic {
+    let bad = self.block()
+    let good = self.block()
+    self.end(.branch_if(c, a, b, bad, good))
+    self.enter(bad)
+    self.trap(site, why)
+    self.enter(good)
+}
+
+fn Lower.trap(mut self, site: i64, why: str) !alloc !panic {
+    let s = self.value(site, -1)
+    let t = self.text(why)
+    let f = self.named("sq_trap")
+    self.stops(f, [.word(s), .word(t)])
+}
+
+fn Lower.trap_index(mut self, site: i64, i: i64, len: i64) !alloc !panic {
+    let s = self.value(site, -1)
+    let f = self.named("sq_trap_index")
+    self.stops(f, [.word(s), .word(i), .word(len)])
+}
+
+fn Lower.stops(mut self, f: i64, args: Vec(ir.Pass)) !alloc {
+    self.put(.call(.runtime(f), args, .nothing))
+    self.cold += 1
+    self.end(.never)
+    self.cold -= 1
+}
+
+/// The address of a text for C.
+fn Lower.text(mut self, t: str) !alloc -> i64 {
+    if self.texts.get(t).is_none() {
+        self.m.data.push(ir.Data { name: "text", bytes: (t + "\0").bytes(), align: 1, writable: false })
+        self.texts[t] = self.u.data.len() + self.m.data.len() - 1
+    }
+    let d = self.reg(.word)
+    self.put(.address(d, .data(self.texts[t]), 0))
+    d
+}
+
+/// What has no effect and does not change may be worked out where it is wanted: -1.
+fn Lower.now_or_later(mut self, n: i64) !alloc !panic -> i64 {
+    match self.f.nodes[n].kind {
+        .int(_) | .func(_) => -1
+        .address(p) => match self.f.nodes[p].kind { .data(_) | .outside(_) => -1, _ => self.value(n, -1) }
+        _ => self.value(n, -1)
+    }
+}
+fn Lower.finally(mut self, r: i64, n: i64) !alloc !panic -> i64 { if r >= 0 { r } else { self.value(n, -1) } }
+
+fn Lower.threads(mut self, yes: i64, no: i64) !alloc {
+    let i = self.named("sq_threads")
+    let a = self.reg(.word)
+    self.put(.address(a, .runtime(i), 0))
+    let t = self.fetch(a, 0, .u8, -1)
+    self.end(.branch(t, yes, no))
+}
+
+fn Lower.retain(mut self, h: i64) !alloc {
+    let some = self.block()
+    let one = self.block()
+    let many = self.block()
+    let end = self.block()
+    self.end(.branch(h, some, end))
+    self.enter(some)
+    self.threads(many, one)
+    self.enter(one)
+    let n = self.fetch(h, 0, .i64, -1)
+    let m = self.op_int(.add, n, 1, -1)
+    self.put(.store(h, 0, m, .i64))
+    self.jump(end)
+    self.cold += 1
+    self.enter(many)
+    let f = self.named("sq_retain")
+    self.put(.call(.runtime(f), [.word(h)], .nothing))
+    self.jump(end)
+    self.cold -= 1
+    self.enter(end)
+}
+
+fn Lower.release(mut self, h: i64, yes: i64, no: i64) !alloc {
+    let some = self.block()
+    let one = self.block()
+    let many = self.block()
+    self.end(.branch(h, some, no))
+    self.enter(some)
+    self.threads(many, one)
+    self.enter(one)
+    let n = self.fetch(h, 0, .i64, -1)
+    let m = self.op_int(.sub, n, 1, -1)
+    self.put(.store(h, 0, m, .i64))
+    self.end(.branch(m, no, yes))
+    self.cold += 1
+    self.enter(many)
+    let f = self.named("sq_release")
+    let r = self.reg(.word)
+    self.put(.call(.runtime(f), [.word(h)], .small(r, .u8)))
+    self.end(.branch(r, yes, no))
+    self.cold -= 1
+}
+
+/// Gives back one count of `h` if there are others. Otherwise goes on in the block that this returns, for the last one,
+/// and then to `end`.
+fn Lower.give_back(mut self, h: i64, end: i64) !alloc -> i64 {
+    let some = self.block()
+    let one = self.block()
+    let less = self.block()
+    let last = self.block()
+    self.end(.branch(h, some, end))
+    self.enter(some)
+    self.threads(last, one)
+    self.enter(one)
+    let n = self.fetch(h, 0, .i64, -1)
+    let single = self.int(1, -1)
+    self.end(.branch_if(.eq, n, single, last, less))
+    self.enter(less)
+    let m = self.op_int(.sub, n, 1, -1)
+    self.put(.store(h, 0, m, .i64))
+    self.jump(end)
+    last
+}
+
+/// Leads to `yes` if the block `h` has another owner, or may have.
+fn Lower.shared(mut self, h: i64, yes: i64, no: i64) !alloc {
+    let own = self.block()
+    let many = self.block()
+    let n = self.fetch(h, 0, .i64, -1)
+    let single = self.int(1, -1)
+    self.end(.branch_if(.ne, n, single, yes, own))
+    self.enter(own)
+    self.threads(many, no)
+    self.cold += 1
+    self.enter(many)
+    let f = self.named("sq_unique")
+    let r = self.reg(.word)
+    self.put(.call(.runtime(f), [.word(h)], .small(r, .u8)))
+    self.end(.branch(r, no, yes))
+    self.cold -= 1
+}
+
+/// Calls something that may change the pointer at `v`: this function if it is not in memory, and its first argument.
+fn Lower.changes(mut self, f: str, v: Spot, more: Vec(ir.Pass)) !alloc {
+    let i = self.named(f)
+    let args: Vec(ir.Pass) = []
+    if let .reg(r) = v {
+        let s: Spot = .slot(self.room(8, 8, false, true), 0)
+        self.store(s, k.U64, r)
+        args.push(.word(self.address(s, -1)))
+        args.extend(more)
+        self.put(.call(.runtime(i), args, .nothing))
+        let _ = self.load(s, k.U64, r)
+        return
+    }
+    args.push(.word(self.address(v, -1)))
+    args.extend(more)
+    self.put(.call(.runtime(i), args, .nothing))
+}
+
+/// Makes the elements of the list at `v` its own. `t` is the node of their type.
+fn Lower.own_list(mut self, v: Spot, t: i64) !alloc !panic {
+    let some = self.block()
+    let make = self.block()
+    let end = self.block()
+    let x = self.load(v, k.U64, -1)
+    self.end(.branch(x, some, end))
+    self.enter(some)
+    self.shared(x, make, end)
+    self.cold += 1
+    self.enter(make)
+    let extra = self.int(0, -1)
+    let ty = self.value(t, -1)
+    self.changes("sq_vec_make", v, [.word(extra), .word(ty)])
+    self.jump(end)
+    self.cold -= 1
+    self.enter(end)
+}
+
+const LIST_LEN = 16
+const LIST_CAP = 24
+const LIST_DATA = 32
+const MAP_LEN = 8
+const MAP_VALUE_AT = 40
+const MAP_STRIDE = 44
+const MAP_DATA = 64
+
+/// How many there are in a list or a map that may be null.
+fn Lower.length(mut self, v: i64, at: i64, to: i64) !alloc -> i64 {
+    // Null is 0.
+    let d = self.dest(to, k.I64)
+    let _ = self.move(v, d)
+    let some = self.block()
+    let end = self.block()
+    self.end(.branch(v, some, end))
+    self.enter(some)
+    let _ = self.fetch(v, at, .i64, d)
+    self.jump(end)
+    self.enter(end)
+    d
+}
+
+/// The size of the values that the type at node `t` describes, in a register or as a number.
+fn Lower.scaled(mut self, base: i64, i: i64, t: i64, to: i64) !alloc !panic -> i64 {
+    if let .address(p) = self.f.nodes[t].kind {
+        if let .data(d) = self.f.nodes[p].kind {
+            let b = self.u.data[d].bytes
+            if b.len() >= 8 { return self.index(base, i, b[4].to_i64() | b[5].to_i64() << 8 | b[6].to_i64() << 16 | b[7].to_i64() << 24, to) }
+        }
+    }
+    let ty = self.value(t, -1)
+    let size = self.fetch(ty, 4, .u32, -1)
+    let far = self.op(.mul, i, size, -1)
+    self.op(.add, base, far, to)
+}
+
+/// The number is not below the length: a trap.
+fn Lower.bounds(mut self, i: i64, len: i64, site: i64) !alloc !panic {
+    let bad = self.block()
+    let good = self.block()
+    self.end(.branch_if(.below, i, len, good, bad))
+    self.enter(bad)
+    self.trap_index(site, i, len)
+    self.enter(good)
+}
+
+fn Lower.same_text(mut self, x: i64, y: i64, yes: i64, no: i64) !alloc !panic {
+    let a = self.wide(x, .nowhere, false)
+    if self.facts_now.busy[y] { a = self.own(a, x) }
+    let b = self.wide(y, .nowhere, false)
+    let pi = self.base(a)
+    let p = pi.a
+    let i = pi.b
+    let qj = self.base(b)
+    let q = qj.a
+    let j = qj.b
+    let n = self.fetch(p, i + 16, .i64, -1)
+    let m = self.fetch(q, j + 16, .i64, -1)
+    let same = self.block()
+    let look = self.block()
+    self.end(.branch_if(.eq, n, m, same, no))
+    self.enter(same)
+    let s = self.fetch(p, i + 8, .u64, -1)
+    let t = self.fetch(q, j + 8, .u64, -1)
+    self.end(.branch_if(.eq, s, t, yes, look))
+    self.enter(look)
+    let f = self.named("sq_bytes_eq")
+    let r = self.reg(.word)
+    self.put(.call(.runtime(f), [.word(s), .word(t), .word(n)], .small(r, .u8)))
+    self.end(.branch(r, yes, no))
+}
+
+fn lowest(ty: i64) -> i64 { if ty == k.I8 { -128 } else if ty == k.I16 { -32768 } else if ty == k.I32 { -2147483648 } else { -9223372036854775808 } }
+
+/// The function `o` of the runtime, written out. Gives the register with its result, if it has one.
+fn Lower.known(mut self, w: Way, o: i64, args: Vec(i64), to: i64) !alloc !panic -> i64 {
+    match w {
+        .checked(op, ty) => {
+            let a = self.first(args[0], args[1])
+            let b = self.value(args[1], -1)
+            let d = self.dest(to, ty)
+            let good = self.block()
+            let bad = self.block()
+            self.end(.checked(op, d, a, b, mem(ty), good, bad))
+            self.enter(bad)
+            self.trap(args[2], "integer overflow")
+            self.enter(good)
+            d
+        }
+        .wraps(op, ty) => {
+            let a = self.first(args[0], args[1])
+            let b = self.value(args[1], -1)
+            let d = self.op(op, a, b, to)
+            self.cut(d, ty)
+        }
+        .div(ty) => self.divide(false, ty, args, to)
+        .rem(ty) => self.divide(true, ty, args, to)
+        .shl(ty) => self.shift(true, ty, args, to)
+        .shr(ty) => self.shift(false, ty, args, to)
+        .neg(ty) => {
+            let a = self.value(args[0], -1)
+            let zero = self.int(0, -1)
+            let d = self.dest(to, ty)
+            let good = self.block()
+            let bad = self.block()
+            self.end(.checked(.sub, d, zero, a, mem(ty), good, bad))
+            self.enter(bad)
+            self.trap(args[1], "integer overflow")
+            self.enter(good)
+            d
+        }
+        .to(ty, from) => self.to_type(ty, from, args, to)
+        .retain => {
+            let h = self.value(args[0], -1)
+            self.retain(h)
+            -1
+        }
+        .str_retain => {
+            let s = self.wide(args[0], .nowhere, false)
+            let rat = self.base(s)
+            let r = rat.a
+            let at = rat.b
+            let h = self.fetch(r, at, .u64, -1)
+            self.retain(h)
+            -1
+        }
+        .release => {
+            let h = self.value(args[0], -1)
+            self.truth(to, |mut l, yes, no| l.release(h, yes, no))
+        }
+        .str_eq => self.truth(to, |mut l, yes, no| l.same_text(args[0], args[1], yes, no))
+        .drop(f) => {
+            let h = self.first(args[0], args.last().unwrap())
+            let more: Vec(i64) = []
+            for i in 1..args.len() { more.push(self.now_or_later(args[i])) }
+            let end = self.block()
+            let last = self.give_back(h, end)
+            self.enter(last)
+            let passes: Vec(ir.Pass) = [.word(h)]
+            for i in 1..args.len() { passes.push(.word(self.finally(more[i - 1], args[i]))) }
+            self.put(.call(.runtime(f), passes, .nothing))
+            self.jump(end)
+            self.enter(end)
+            -1
+        }
+        .str_drop(f) => {
+            let s = self.wide(args[0], .nowhere, false)
+            let rat = self.base(s)
+            let r = rat.a
+            let at = rat.b
+            let h = self.fetch(r, at, .u64, -1)
+            let end = self.block()
+            let last = self.give_back(h, end)
+            self.enter(last)
+            let a = self.address(.behind(r, at), -1)
+            self.put(.call(.runtime(f), [.memory(a, 24, false)], .nothing))
+            self.jump(end)
+            self.enter(end)
+            -1
+        }
+        .fn_drop(f) => {
+            let s = self.wide(args[0], .nowhere, false)
+            let two = self.pieces(s, 16)
+            let a = two.a
+            let b = two.b
+            let end = self.block()
+            let last = self.give_back(b, end)
+            self.enter(last)
+            self.put(.call(.runtime(f), [.pair(a, b)], .nothing))
+            self.jump(end)
+            self.enter(end)
+            -1
+        }
+        .str_len => {
+            let s = self.wide(args[0], .nowhere, false)
+            let rat = self.base(s)
+            let r = rat.a
+            let at = rat.b
+            self.fetch(r, at + 16, .i64, to)
+        }
+        .str_byte => {
+            let s = self.wide(args[0], .nowhere, false)
+            if self.facts_now.busy[args[1]] { s = self.own(s, args[0]) }
+            let rat = self.base(s)
+            let r = rat.a
+            let at = rat.b
+            let i = self.value(args[1], -1)
+            let len = self.fetch(r, at + 16, .i64, -1)
+            self.bounds(i, len, args[2])
+            let p = self.fetch(r, at + 8, .u64, -1)
+            let q = self.op(.add, p, i, -1)
+            self.fetch(q, 0, .u8, to)
+        }
+        .vec_len => {
+            let v = self.value(args[0], -1)
+            self.length(v, LIST_LEN, to)
+        }
+        .map_len => {
+            let v = self.value(args[0], -1)
+            self.length(v, MAP_LEN, to)
+        }
+        .vec_data => {
+            let v = self.value(args[0], -1)
+            let zero = self.int(0, -1)
+            let some = self.reg(.word)
+            self.put(.compare(.ne, some, v, zero))
+            let more = self.op_int(.shl, some, 5, -1)
+            self.op(.add, v, more, to)
+        }
+        .vec_at => {
+            let v = self.first(args[0], args[1])
+            let i = self.value(args[1], -1)
+            let len = self.length(v, LIST_LEN, -1)
+            self.bounds(i, len, args[3])
+            let p = self.element(v, LIST_DATA, i, args[2])
+            self.move(p, to)
+        }
+        .vec_mut => {
+            let v = self.pinned(self.through(args[0]), args[1])
+            let i = self.value(args[1], -1)
+            let x = self.load(v, k.U64, -1)
+            let len = self.length(x, LIST_LEN, -1)
+            self.bounds(i, len, args[3])
+            self.own_list(v, args[2])
+            let y = self.load(v, k.U64, -1)
+            let p = self.op_int(.add, y, LIST_DATA, -1)
+            self.scaled(p, i, args[2], to)
+        }
+        .vec_own => {
+            let v = self.pinned(self.through(args[0]), args[1])
+            let extra = self.value(args[1], -1)
+            let some = self.block()
+            let none = self.block()
+            let full = self.block()
+            let make = self.block()
+            let end = self.block()
+            let x = self.load(v, k.U64, -1)
+            self.end(.branch(x, some, none))
+            self.enter(none)
+            self.end(.branch(extra, make, end))
+            self.enter(some)
+            self.shared(x, make, full)
+            self.enter(full)
+            let cap = self.fetch(x, LIST_CAP, .i64, -1)
+            let len = self.fetch(x, LIST_LEN, .i64, -1)
+            let left = self.op(.sub, cap, len, -1)
+            self.end(.branch_if(.gt, extra, left, make, end))
+            self.enter(make)
+            let ty = self.value(args[2], -1)
+            self.changes("sq_vec_make", v, [.word(extra), .word(ty)])
+            self.jump(end)
+            self.enter(end)
+            -1
+        }
+        .vec_put => {
+            let v = self.pinned(self.through(args[0]), args[1])
+            let from = self.through(args[1])
+            let size = const_of(self.f, args[3])
+            let x = self.reg(.word)
+            let len = self.reg(.word)
+            let some = self.block()
+            let alone = self.block()
+            let make = self.block()
+            let end = self.block()
+            let _ = self.load(v, k.U64, x)
+            self.end(.branch(x, some, make))
+            self.enter(some)
+            let _ = self.fetch(x, LIST_LEN, .i64, len)
+            self.shared(x, make, alone)
+            self.enter(alone)
+            let cap = self.fetch(x, LIST_CAP, .i64, -1)
+            self.end(.branch_if(.eq, len, cap, make, end))
+            self.cold += 1
+            self.enter(make)
+            let one = self.int(1, -1)
+            let ty = self.value(args[2], -1)
+            self.changes("sq_vec_make", v, [.word(one), .word(ty)])
+            let _ = self.load(v, k.U64, x)
+            let _ = self.fetch(x, LIST_LEN, .i64, len)
+            self.jump(end)
+            self.cold -= 1
+            self.enter(end)
+            let p = self.index(x, len, size, -1)
+            let elem = -1
+            if let .address(q) = self.f.nodes[args[1]].kind { elem = self.f.nodes[q].ty }
+            if elem >= 0 && !self.u.is_wide(elem) {
+                let r = self.load(from, elem, -1)
+                self.put(.store(p, LIST_DATA, r, mem(elem)))
+            } else { self.copy(.behind(p, LIST_DATA), from, size) }
+            let more = self.op_int(.add, len, 1, -1)
+            self.put(.store(x, LIST_LEN, more, .i64))
+            -1
+        }
+        .seen_at => {
+            let data = self.first(args[0], args[2])
+            let len = self.first(args[1], args[2])
+            let i = self.value(args[2], -1)
+            self.bounds(i, len, args[4])
+            self.element_to(data, i, args[3], to)
+        }
+        .seen_mut => {
+            let v = self.pinned(self.through(args[0]), args[4])
+            let data = self.pinned(self.through(args[1]), args[4])
+            let mine = self.pinned(self.through(args[2]), args[4])
+            let len = self.first(args[3], args[4])
+            let i = self.value(args[4], -1)
+            self.bounds(i, len, args[6])
+            let make = self.block()
+            let end = self.block()
+            let m = self.load(mine, k.BOOL, -1)
+            self.end(.branch(m, end, make))
+            self.cold += 1
+            self.enter(make)
+            self.own_list(v, args[5])
+            let x = self.load(v, k.U64, -1)
+            let p = self.op_int(.add, x, LIST_DATA, -1)
+            self.store(data, k.U64, p)
+            let one = self.int(1, -1)
+            self.store(mine, k.BOOL, one)
+            self.jump(end)
+            self.cold -= 1
+            self.enter(end)
+            let d = self.load(data, k.U64, -1)
+            self.scaled(d, i, args[5], to)
+        }
+        .row => {
+            let rows = self.first(args[0], args[2])
+            let n = self.first(args[1], args[2])
+            let at = self.value(args[2], -1)
+            let d = self.reg(.word)
+            let _ = self.int(0, d)
+            let some = self.block()
+            let end = self.block()
+            self.end(.branch_if(.below, at, n, some, end))
+            self.enter(some)
+            let p = self.index(rows, at, 8, -1)
+            let _ = self.fetch(p, 0, .u64, d)
+            self.jump(end)
+            self.enter(end)
+            self.move(d, to)
+        }
+        .row_at => {
+            let data = self.first(args[0], args[2])
+            let len = self.first(args[1], args[2])
+            let i = self.first(args[2], args[5])
+            let at = self.first(args[5], args[6])
+            let n = self.value(args[6], -1)
+            let bad = self.block()
+            let good = self.block()
+            self.end(.branch_if(.below, i, len, good, bad))
+            self.enter(bad)
+            self.cold += 1
+            self.bounds(at, n, args[7])
+            self.trap_index(args[4], i, len)
+            self.cold -= 1
+            self.enter(good)
+            self.element_to(data, i, args[3], to)
+        }
+        .row_len => {
+            let len = self.first(args[0], args[1])
+            let at = self.first(args[1], args[2])
+            let n = self.value(args[2], -1)
+            self.bounds(at, n, args[3])
+            self.move(len, to)
+        }
+        .map_key | .map_value => {
+            let m = self.first(args[0], args[1])
+            let i = self.value(args[1], -1)
+            let wide = self.fetch(m, MAP_STRIDE, .u32, -1)
+            let far = self.op(.mul, i, wide, -1)
+            let p = self.op(.add, m, far, -1)
+            if w == .map_value {
+                let more = self.fetch(m, MAP_VALUE_AT, .u32, -1)
+                p = self.op(.add, p, more, -1)
+            }
+            self.op_int(.add, p, MAP_DATA, to)
+        }
+        .same_bits => {
+            let v = self.value(args[0], -1)
+            let d = self.dest(to, self.u.sigs[self.u.outside[o].sig].result)
+            self.put(.bits(d, v))
+            d
+        }
+        .around | .finish | .say => {
+            if self.result >= 0 || self.f.name != "main" { self.refuse("`${self.u.outside[o].name}` outside of `main`") }
+            if w == .finish { return self.value(args[0], to) }
+            if w == .say {
+                // `fprintf(stderr, "error: %.*s\n", (int)len, ptr)`: a list of arguments that is open cannot be said.
+                let n = self.value(args[2], -1)
+                let p = self.value(args[3], -1)
+                let f = self.named("sq_main_error")
+                self.put(.call(.runtime(f), [.word(p), .word(n)], .nothing))
+            }
+            -1
+        }
+        .unknown | .plain(_) => {
+            self.refuse("`${self.u.outside[o].name}`")
+            -1
+        }
+    }
+}
+
+fn Lower.divide(mut self, rest: bool, ty: i64, args: Vec(i64), to: i64) !alloc !panic -> i64 {
+    let a = self.first(args[0], args[1])
+    let b = self.value(args[1], -1)
+    let known = is_const(self.f, args[1])
+    let by = const_of(self.f, args[1])
+    if !known || by == 0 {
+        let zero = self.int(0, -1)
+        self.trap_if(.eq, b, zero, args[2], "division by zero")
+    }
+    let op: ir.Op = if k.is_signed(ty) { if rest { .srem } else { .sdiv } } else { if rest { .urem } else { .udiv } }
+    if !k.is_signed(ty) || known && by != -1 { return self.op(op, a, b, to) }
+    // The smallest number by -1 does not fit, and the processor need not know what is left over.
+    let d = self.dest(to, ty)
+    let odd = self.block()
+    let good = self.block()
+    let end = self.block()
+    let minus = self.int(-1, -1)
+    self.end(.branch_if(.eq, b, minus, odd, good))
+    self.enter(good)
+    let _ = self.op(op, a, b, d)
+    self.jump(end)
+    self.enter(odd)
+    if rest { let _ = self.int(0, d) } else {
+        let low = self.int(lowest(ty), -1)
+        self.trap_if(.eq, a, low, args[2], "integer overflow")
+        let zero = self.int(0, -1)
+        let _ = self.op(.sub, zero, a, d)
+    }
+    self.jump(end)
+    self.enter(end)
+    d
+}
+
+fn Lower.shift(mut self, left: bool, ty: i64, args: Vec(i64), to: i64) !alloc !panic -> i64 {
+    let a = self.first(args[0], args[1])
+    let b = self.value(args[1], -1)
+    let bits = self.u.sizes[ty] * 8
+    if !is_const(self.f, args[1]) || const_of(self.f, args[1]) < 0 || const_of(self.f, args[1]) >= bits {
+        let most = self.int(bits, -1)
+        self.trap_if(.above_eq, b, most, args[2], "shift out of range")
+    }
+    if !left { return self.op(if k.is_signed(ty) { .sar } else { .shr }, a, b, to) }
+    let d = self.reg(.word)
+    let _ = self.op(.shl, a, b, d)
+    let _ = self.cut(d, ty)
+    if k.is_signed(ty) {
+        let back = self.op(.sar, d, b, -1)
+        self.trap_if(.ne, back, a, args[2], "integer overflow")
+    }
+    self.move(d, to)
+}
+
+/// `base + at + i * size`, where the node of the size is nearly always a number.
+fn Lower.element(mut self, base: i64, at: i64, i: i64, size: i64) !alloc !panic -> i64 {
+    let p = self.element_to(base, i, size, -1)
+    self.op_int(.add, p, at, -1)
+}
+
+fn Lower.element_to(mut self, base: i64, i: i64, size: i64, to: i64) !alloc !panic -> i64 {
+    if is_const(self.f, size) { return self.index(base, i, const_of(self.f, size), to) }
+    let n = self.value(size, -1)
+    let far = self.op(.mul, i, n, -1)
+    self.op(.add, base, far, to)
+}
+
+/// 0 or 1 for something that leads to one block or another.
+fn Lower.truth(mut self, to: i64, what: fn(mut Lower, i64, i64) !alloc !panic -> unit) !alloc !panic -> i64 {
+    let yes = self.block()
+    let no = self.block()
+    let end = self.block()
+    let d = self.reg(.word)
+    what(mut self, yes, no)
+    self.enter(yes)
+    let _ = self.int(1, d)
+    self.jump(end)
+    self.enter(no)
+    let _ = self.int(0, d)
+    self.jump(end)
+    self.enter(end)
+    self.move(d, to)
+}
+
+fn Lower.beyond(mut self, c: ir.Cond, x: i64, end: f64, yes: i64, no: i64) !alloc {
+    let e = self.reg(.real)
+    self.put(.float(e, end))
+    let t = self.reg(.word)
+    self.put(.fcompare(c, t, x, e))
+    self.end(.branch(t, yes, no))
+}
+
+/// `sq_to_i8_s` and its kind: the same number in another type, or a trap.
+fn Lower.to_type(mut self, ty: i64, from: i64, args: Vec(i64), to: i64) !alloc !panic -> i64 {
+    let x = self.value(args[0], -1)
+    if from == ty { return self.move(x, to) }
+    let bad = self.block()
+    let good = self.block()
+    let d = self.dest(-1, ty)
+    if from == k.F64 {
+        let more = self.block()
+        let bits = (self.u.sizes[ty] * 8).to_f64()
+        let signed = k.is_signed(ty)
+        // Both ends are outside. That of an `i64` is the next float below its smallest number.
+        let low = if ty == k.I64 { -9223372036854777856.0 } else if signed { -(2.0).pow(bits - 1.0) - 1.0 } else { -1.0 }
+        let high = (2.0).pow(if signed { bits - 1.0 } else { bits })
+        self.beyond(.gt, x, low, more, bad)
+        self.enter(more)
+        self.beyond(.lt, x, high, good, bad)
+    } else if ty == k.I64 || ty == k.U64 {
+        let zero = self.int(0, -1)
+        self.end(.branch_if(.lt, x, zero, bad, good))
+    } else if from == k.U64 && k.is_signed(ty) {
+        let most = self.int(-(lowest(ty) + 1), -1)
+        self.end(.branch_if(.above, x, most, bad, good))
+    } else {
+        self.put(.narrow(d, x, mem(ty)))
+        self.end(.branch_if(.eq, d, x, good, bad))
+    }
+    self.enter(bad)
+    let s = self.value(args[1], -1)
+    let t = self.text(NAMES[ty])
+    let f = self.named("sq_trap_convert")
+    self.stops(f, [.word(s), .word(t)])
+    self.enter(good)
+    if from == k.F64 {
+        self.put(.to_word(d, x, k.is_signed(ty)))
+        return self.move(d, to)
+    }
+    if ty == k.I64 || ty == k.U64 || from == k.U64 && k.is_signed(ty) { return self.move(x, to) }
+    self.move(d, to)
+}
