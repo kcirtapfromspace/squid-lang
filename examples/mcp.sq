@@ -1,4 +1,4 @@
-/// Run over stdio or pass a loopback HTTP port.
+/// Two tools, a text and a prompt for an assistant (MCP), over standard input or a port: mcp.sq [PORT]
 import "std/bytes"
 import "std/env"
 import "std/hash"

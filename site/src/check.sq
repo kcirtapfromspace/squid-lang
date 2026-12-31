@@ -9,7 +9,8 @@ import "std/time"
 import "std/url"
 import "./verdict"
 
-struct Example { name: str, title: str, code: str, result: str }
+/// A program to start with. A `guest` comes from the page with the examples and has no place in the row above the editor.
+struct Example { name: str, title: str, code: str, result: str, guest: bool = false }
 pub struct Desk {
     exe: str
     examples: Vec(Example) = []
@@ -87,7 +88,17 @@ fn compile(exe: str, mut code: str, fix: bool) !fs !proc !alloc !time -> Result(
     shown(code, result.text())
 }
 
-pub fn new(exe: str, dir: str) !alloc !fs !proc !time !thread -> Result(Desk) {
+pub struct Guest { file: str, title: str }
+
+fn guest(desk: Desk, g: Guest) !alloc !fs !proc !thread !time -> Result(Example) {
+    let code = fs.read_text(g.file)?
+    let _ = desk.slots.receive()
+    defer { let _ = desk.slots.send(true) }
+    let result = compile(desk.exe, mut code, false).context(g.file)?
+    .ok(Example { name: path.stem(g.file), title: g.title, code, result, guest: true })
+}
+
+pub fn new(exe: str, dir: str, guests: Vec(Guest)) !alloc !fs !proc !time !thread -> Result(Desk) {
     let desk = Desk { exe, slots: task.Channel.new(4), waiting: task.Mutex.new(0) }
     for i in 0..4 { let _ = desk.slots.send(true) }
     let files = fs.list(dir)?
@@ -102,12 +113,19 @@ pub fn new(exe: str, dir: str) !alloc !fs !proc !time !thread -> Result(Desk) {
         desk.examples.push(Example { name: path.stem(file), title, code, result })
     }
     if desk.examples.is_empty() { return .err(error("no examples")) }
+    // Those of the page with the examples, four at a time.
+    let found = task.map(guests, |g| guest(desk, g))
+    for g in found { desk.examples.push(g?) }
     .ok(desk)
 }
 
 fn page(desk: Desk, head: str, name: str, code: str, result: str, status: i64) !alloc -> http.Reply {
-    let out = head + "<body class=checker><nav>"
+    let guest = desk.examples.any(|e| e.guest && e.name == name)
+    // A page of its own, with the way back; the others are in the frame of the front page.
+    let out = head + "<body class=\"checker${if guest { " whole" } else { "" }}\"><nav>"
+    if guest { out += "<a href=\"/examples/#${url.encode(name)}\">Back to the examples</a>" }
     for ex in desk.examples {
+        if guest || ex.guest { continue }
         let current = if ex.name == name { " aria-current=page" } else { "" }
         out += "<a href=\"/try/${url.encode(ex.name)}\"${current}>${html.escape(ex.title)}</a>"
     }

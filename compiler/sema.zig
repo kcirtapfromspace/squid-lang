@@ -212,26 +212,41 @@ pub const Sema = struct {
     }
 
     fn unsupportedWasm(name: []const u8) bool {
-        for ([_][]const u8{ "std/http", "std/net", "std/sqlite", "std/gzip", "std/proc", "std/postgres", "std/ws", "std/native", "std/term", "std/limits" }) |u| {
+        for ([_][]const u8{ "std/http", "std/net", "std/sqlite", "std/gzip", "std/proc", "std/postgres", "std/ws", "std/native", "std/limits" }) |u| {
             if (std.mem.eql(u8, name, u)) return true;
         }
         return false;
     }
 
+    /// The module that keeps `m` out of WebAssembly: itself, or one of the library that it uses. `seen` ends circles.
+    fn wasmObstacle(s: *Sema, m: u32, seen: []bool) ?[]const u8 {
+        if (unsupportedWasm(s.modules[m].name)) return s.modules[m].name;
+        if (seen[m] or !s.isStd(m)) return null;
+        seen[m] = true;
+        for (s.modules[m].imports.values()) |im| if (s.wasmObstacle(im.module, seen)) |name| return name;
+        return null;
+    }
+
+    fn whyNotWasm(s: *Sema, m: u32) ?[]const u8 {
+        const seen = s.arena.alloc(bool, s.modules.len) catch @panic("out of memory");
+        @memset(seen, false);
+        const name = s.modules[m].name;
+        const by = s.wasmObstacle(m, seen) orelse return null;
+        if (std.mem.eql(u8, by, name)) return s.diags.print("{s} does not work in WebAssembly", .{name});
+        return s.diags.print("{s} does not work in WebAssembly, as it needs {s}", .{ name, by });
+    }
+
     fn checkTarget(s: *Sema) void {
         const root_mod = s.modules[s.root];
-        if (unsupportedWasm(root_mod.name)) {
-            s.diags.err("TGT_UNSUPPORTED", .{ .file = root_mod.file }, "{s} does not work in WebAssembly", .{root_mod.name});
-        }
+        if (s.whyNotWasm(s.root)) |why| s.diags.err("TGT_UNSUPPORTED", .{ .file = root_mod.file }, "{s}", .{why});
         const limits = s.packages[1].limits;
         if (limits.files or limits.network) s.diags.err("TGT_UNSUPPORTED", .{ .file = root_mod.file }, "nobody holds `[limits]` in squid.toml in WebAssembly; there the host decides", .{});
         for (s.modules, 0..) |*m, i| {
             if (s.isStd(@intCast(i))) continue;
             for (m.imports.values()) |*im| {
-                const name = s.modules[im.module].name;
-                if (unsupportedWasm(name)) {
+                if (s.whyNotWasm(im.module)) |why| {
                     im.used = true;
-                    s.diags.err("TGT_UNSUPPORTED", im.span, "{s} does not work in WebAssembly", .{name});
+                    s.diags.err("TGT_UNSUPPORTED", im.span, "{s}", .{why});
                 }
             }
             for (m.ast.decls) |*d| if (d.kind == .fn_) if (d.kind.fn_.extern_lib) |lib| {

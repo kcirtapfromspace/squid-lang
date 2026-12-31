@@ -8,8 +8,6 @@
 south      278.25
 north      166.80
 east        74.00
-= picture
-mandelbrot.png: 178 KB
 = search
 examples/search.sq
   search                           proved, 9 checks
@@ -19,3 +17,45 @@ examples/search.sq
 
 4 functions, 4 without anything open; 24 of 24 checks proved
 without contracts: 1 function, 1 without anything open; 3 of 3 checks proved
+= tui
+> [ ] Read mail
+  [ ] Water plants
+  [ ] Buy tea
+  0 of 3 done
+
+  [ ] Read mail
+> [x] Water plants
+  [ ] Buy tea
+  1 of 3 done
+= markdown
+<h1>Hello</h1>
+<p>This is <strong>bold</strong> and <code>code</code>.</p>
+= picture
+mandelbrot.png: 178 KB
+= links
+16 links, 0 broken
+= notes
+http://127.0.0.1:8080/notes
+
+$ curl -d '{"text":"milk"}' localhost:8080/notes
+$ curl localhost:8080/notes
+[{"id":1,"text":"milk"}]
+= load
+194470 requests/s
+= chat
+http://127.0.0.1:8080/
+
+one tab      * user 1 joined
+one tab      * user 2 joined
+another tab  * user 2 joined
+one tab      user 2: Is the squid in?
+another tab  user 2: Is the squid in?
+one tab      user 1: It lives in the deep.
+another tab  user 1: It lives in the deep.
+another tab  * user 1 left
+= mcp
+< {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"you","version":"1"}}}
+> {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","serverInfo":{"name":"squid","version":"1"},"capabilities":{"tools":{},"resources":{},"prompts":{}}}}
+< {"jsonrpc":"2.0","method":"notifications/initialized"}
+< {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"word_count","arguments":{"text":"eight arms and two tentacles"}}}
+> {"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"5"}],"isError":false}}

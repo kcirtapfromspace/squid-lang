@@ -3,9 +3,12 @@
 import "std/env"
 import "std/fs"
 import "std/hash"
+import "std/net"
 import "std/path"
 import "std/proc"
+import "std/task"
 import "std/time"
+import "std/ws"
 import "./runs"
 import "./samples"
 
@@ -125,16 +128,105 @@ fn proof(root: str, exe: str, work: str) !alloc !fs !proc -> Result(str) {
     .ok(out)
 }
 
+/// A program of examples/, built to run beside others.
+fn built(root: str, exe: str, work: str, name: str) !alloc !proc -> Result(str) {
+    let _ = output(proc.Command { program: exe, args: ["build", "${root}/../examples/${name}.sq", "--release", "-o", "${work}/${name}"] })?
+    .ok("${work}/${name}")
+}
+
+/// What `use` gives while a server is up. The server ends by its time limit.
+fn beside(server: proc.Command, port: i64, use: fn() !any -> Result(str)) !alloc !net !proc !thread !time -> Result(str) {
+    if net.connect("127.0.0.1", port, 1.0).is_ok() { return .err(error("something else has port ${port}")) }
+    let run = task.spawn(|| server.run())
+    let tries = 0
+    while tries < 100 && net.connect("127.0.0.1", port, 1.0).is_err() {
+        time.sleep(0.05)
+        tries += 1
+    }
+    let out = use()
+    let _ = run.join()
+    out
+}
+
+/// The notes, a new one and all of them, asked with curl. Then the load generator asks for them.
+fn notes(root: str, exe: str, work: str) !alloc !fs !net !proc !thread !time -> Result(str) {
+    let db = work + "/notes.db"
+    for end in ["", "-wal", "-shm"] { let _ = fs.remove(db + end) }
+    let server = proc.Command { program: built(root, exe, work, "notes")?, timeout: .some(8.0) }
+    server.env["DATABASE"] = db
+    let load = built(root, exe, work, "load")?
+    let url = "localhost:8080/notes"
+    let new = "{\"text\":\"milk\"}"
+    beside(server, 8080, || {
+        let _ = output(proc.Command { program: "curl", args: ["-sf", "-d", new, url] })?
+        let all = output(proc.Command { program: "curl", args: ["-sf", url] })?.text()
+        let rate = output(proc.Command { program: load, args: ["http://127.0.0.1:8080/notes", "32", "3"] })?.text()
+        .ok("http://127.0.0.1:8080/notes\n\n$ curl -d '${new}' ${url}\n$ curl ${url}\n${all}\n= load\n${rate}")
+    })
+}
+
+/// Two visitors of the chat room, and what each of them reads.
+fn chat(root: str, exe: str, work: str) !alloc !net !proc !thread !time -> Result(str) {
+    let port = 8080
+    let server = proc.Command { program: built(root, exe, work, "chat")?, timeout: .some(4.0) }
+    beside(server, port, || {
+        let out = ""
+        let a = ws.connect("ws://127.0.0.1:${port}/chat")?
+        out += heard("one tab    ", a)?
+        let b = ws.connect("ws://127.0.0.1:${port}/chat")?
+        out += heard("one tab    ", a)? + heard("another tab", b)?
+        b.send("Is the squid in?")?
+        out += heard("one tab    ", a)? + heard("another tab", b)?
+        a.send("It lives in the deep.")?
+        out += heard("one tab    ", a)? + heard("another tab", b)?
+        a.close(1000, "")?
+        .ok("http://127.0.0.1:8080/\n\n${out}${heard("another tab", b)?}")
+    })
+}
+
+fn heard(who: str, socket: ws.Socket) !alloc !net -> Result(str) {
+    match socket.receive()? {
+        .some(.text(line)) => .ok("${who}  ${line}\n")
+        _ => .err(error("${who.trim()} heard nothing"))
+    }
+}
+
+/// What an assistant and the tools say to each other: one line each.
+fn talk(root: str, exe: str) !alloc !proc -> Result(str) {
+    let asks = [
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"you\",\"version\":\"1\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"word_count\",\"arguments\":{\"text\":\"eight arms and two tentacles\"}}}",
+    ]
+    let said = output(proc.Command { program: exe, args: ["run", root + "/../examples/mcp.sq"], input: asks.join("\n") + "\n" })?.text().trim().lines()
+    let [hello, count] = said else { return .err(error("mcp.sq said ${said}")) }
+    .ok("< ${asks[0]}\n> ${hello}\n< ${asks[1]}\n< ${asks[2]}\n> ${count}")
+}
+
+/// The list as it starts, and after one arrow down and the space bar.
+fn screens(root: str, exe: str, work: str) !alloc !fs !proc -> Result(str) {
+    let code = fs.read_text(root + "/../examples/tui.sq")?.split("\nfn main()")[0] + "\n" + fs.read_text(root + "/code/live/tui.sq")?
+    let main = "\nfn main() !alloc !io -> Result(unit) {\n    let list = \"\"\n    for key in [\"\", \"down\", \" \"] {\n        let [now, screen] = json.decode<Vec(str)>(press(list, key)?)? else { continue }\n        list = now\n        if key != \"down\" { print(screen + \"\\n\") }\n    }\n    .ok\n}\n"
+    fs.write_text(work + "/tui.sq", code + main)?
+    .ok(output(proc.Command { program: exe, args: ["run", work + "/tui.sq"] })?.text())
+}
+
 /// What the programs in examples/ say. The picture that one of them draws is kept, too.
-fn examples(root: str, exe: str, work: str) !alloc !fs !proc -> Result(str) {
+fn examples(root: str, exe: str, work: str) !alloc !fs !net !proc !thread !time -> Result(str) {
     let prover = compiler(root, exe, work)?
     let out = ""
     for s in samples.all() {
-        if !s.said { continue }
+        if s.file == "load" { continue } // Comes with the notes, whose server it asks.
         let words = s.command().replace("mandelbrot.png", work + "/mandelbrot.png").words()
         let program = if words[1] == "prove" { prover } else { exe }
-        let text = output(proc.Command { program, args: words[1..], cwd: .some(root + "/..") })?.text()
-        out += "= ${s.file}\n" + text.replace(work + "/", "")
+        let text = match s.file {
+            "tui" => screens(root, exe, work)?
+            "notes" => notes(root, exe, work)?
+            "chat" => chat(root, exe, work)?
+            "mcp" => talk(root, exe)?
+            _ => output(proc.Command { program, args: words[1..], cwd: .some(root + "/..") })?.text()
+        }
+        out += "= ${s.file}\n" + text.replace(work + "/", "").trim_end() + "\n"
     }
     fs.copy(work + "/mandelbrot.png", root + "/record/mandelbrot.png")?
     .ok(out)
@@ -160,7 +252,7 @@ fn faults(root: str, exe: str, work: str) !alloc !proc -> Result(str) {
 }
 
 /// All runs, or the one that is named. One after the other, as most of them measure time.
-pub fn write(root: str, only: Option(str)) !alloc !fs !env !proc !io !time -> Result(unit) {
+pub fn write(root: str, only: Option(str)) !alloc !fs !env !net !proc !io !thread !time -> Result(unit) {
     let here = env.cwd() ?? "."
     let exe = env.get("SQUIDC") ?? path.join(here, root + "/../zig-out/bin/squidc")
     let work = path.join(here, root + "/build/record")

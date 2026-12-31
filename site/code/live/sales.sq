@@ -1,0 +1,7 @@
+/// What the program prints for this file.
+pub fn answer(text: str) !alloc -> str {
+    match sums(text) {
+        .ok(all) => table(all)
+        .err(e) => "error: ${e.show()}"
+    }
+}

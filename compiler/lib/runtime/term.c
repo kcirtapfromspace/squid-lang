@@ -1,4 +1,13 @@
 #include "squid.h"
+#ifdef __wasi__
+// A browser and WASI have no terminal to set up. Tables, widths and the screens of std/tui need none.
+static bool sqx_term_full_screen(void) { return false; }
+static bool sqx_term__begin(void) { return false; }
+static bool sqx_term__end(void) { return false; }
+static bool sqx_term__size(int64_t *w, int64_t *h) { (void)w, (void)h; return false; }
+static bool sqx_term_resized(void) { return false; }
+static bool sqx_term__read(int64_t ms, SqVec **out) { (void)ms, (void)out; return false; }
+#else
 #include <termios.h>
 #include <poll.h>
 #include <sys/ioctl.h>
@@ -132,3 +141,4 @@ static bool sqx_term__read(int64_t ms, SqVec **out) {
     } while (ms > 0);
     return true;
 }
+#endif

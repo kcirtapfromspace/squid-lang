@@ -87,7 +87,7 @@ squidc doc std/http       # what a module offers
 - **Numbers and text**: big integers, fractions, decimals, matrices, statistics, graphs, sketches, regular expressions, Unicode.
 - **Terminal and system**: programs on the whole screen, a Git reader, ELF and Mach-O, files, processes, time zones, cron.
 
-`examples/` has a web service with a database, a Markdown converter and a load generator.
+`examples/` has twelve whole programs: a web service with a database, a chat room, a Markdown converter, a terminal program and others. [Some of them run in your browser](https://squid-lang.org/examples/).
 
 ## How it holds up
 

@@ -1,0 +1,6 @@
+/// What the program prints for this text.
+pub fn answer(text: str) !alloc -> str {
+    let counts = count(text)
+    if counts.is_empty() { return "" }
+    counts[..min(10, counts.len())].map(|c| "${c.times}".pad_start(7, " ") + "  ${c.word}").join("\n")
+}

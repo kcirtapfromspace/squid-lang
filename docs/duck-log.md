@@ -20518,3 +20518,17 @@ of 29 December, measured beside today's in turns, answers the health and list pa
 Codex reviewed the change and found six points, all of them taken: the load program counted answers that came after the end and gave up on a partial `send`,
 and took any duration; the hash captions grouped digits for seven-digit sizes only (`1,148,6323`); on phones the bars no longer said "a second"; and the
 profile is an average of ten builds, not one. The browser test for reduced motion waited half a second for the canvas to go; it now waits for the event.
+
+## Round 32: all examples, and what they showed about WebAssembly, 2026-12-31
+
+`/examples/` had eight of the twelve programs, without a run of those that serve. Now it has all of them. Five run in the page: the site builds the
+text of the example as it is, plus a few lines (`site/code/live/`) that take what a visitor writes. The servers were recorded with real clients, and every program of one file opens in "Try Squid".
+
+Two faults of the compiler came up. A program with `std/tui` or `std/png` ended in errors of the C compiler or the linker when it was built for WebAssembly, as only the modules that a
+program imports itself were looked at. Now the whole library behind them counts, and the error names the reason. `std/term` is allowed: its tables and screens are only text, and reading keys says that there is no terminal.
+
+**The test of the clock, once more.** On `ubuntu-latest` a client was not told why its connection had ended, and gave up by its own limit. Round 30 said that each one is told. That is nearly true: if the clock
+stands back while OpenSSL writes the goodbye, too, it gives that up until something else arrives, and a client that only waits sends nothing. On Linux that was 1 of about 300 ended connections. The test allows for it, and wants at least one that was told.
+
+Codex found five points. Worked in: the fields take 4,000 letters, as `sales.sq` pads every name to the longest one and could have held up the page; the check of the examples when the server starts goes through the same four slots as
+the visitors; the test of the clock passed if nobody was told; and the browser test counts recordings and links. Not taken: a link to "Try Squid" for the Markdown converter, which has several files.

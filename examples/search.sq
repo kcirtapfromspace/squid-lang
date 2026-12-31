@@ -1,3 +1,5 @@
+/// A binary search and two helpers that keep their promises for every input: squidc prove examples/search.sq
+
 /// Where `x` is in `xs`, which are in order.
 fn search(xs: Vec(i64), x: i64) -> Option(i64)
     ensures match result {

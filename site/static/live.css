@@ -30,6 +30,8 @@ html:has(.checker){background:var(--ink)}
 @keyframes openB{0%{transform:scale(.24)}2%,30%{transform:scale(var(--peak))}to{transform:scale(.24)}}
 /* the compiler */
 .checker{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:20px clamp(20px,3vw,44px);align-items:start}
+.checker.whole{padding:clamp(20px,4vw,56px)}
+.checker.whole textarea{height:min(62vh,640px)}
 .checker nav{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:8px}
 .checker nav a{padding:8px 17px 7px;border-radius:99px;border:2px solid #6b5a86;text-decoration:none;font-weight:560;font-size:16px}
 .checker nav a:hover{border-color:var(--pearl)}

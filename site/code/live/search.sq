@@ -1,0 +1,14 @@
+/// Where a number is among others, and the place that `align` finds for it.
+pub fn answer(text: str) !alloc -> str {
+    let numbers: Vec(i64) = []
+    for word in text.replace(",", " ").words() {
+        let .some(n) = word.to_i64() else { return "`${word}` is not a whole number." }
+        numbers.push(n)
+    }
+    let .some(x) = numbers.pop() else { return "Write some numbers. The last one is looked for among the others." }
+    numbers.sort()
+    match search(numbers, x) {
+        .some(i) => "In order: ${numbers}\n${x} is at place ${i}, counted from 0."
+        .none => "In order: ${numbers}\n${x} was not found."
+    }
+}

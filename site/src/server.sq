@@ -10,6 +10,7 @@ import "./art"
 import "./check"
 import "./hot"
 import "./live"
+import "./samples"
 
 pub const ORIGIN = "https://squid-lang.org"
 
@@ -224,7 +225,7 @@ fn route(site: Site, req: http.Incoming) !alloc !thread !time !fs !net !proc !ra
     reply(site.root, req, site.cache, site.board)
 }
 
-/// Only the front page, the editor in it and the tour run scripts: those that start a Squid program. A thread goes by the rules that
+/// Only the front page, the editor in it, the tour and the examples run scripts: those that start a Squid program. A thread goes by the rules that
 /// came with its own file, so what lies in /run/ has them too.
 fn secure(r: http.Reply, dynamic: bool, live: bool) !alloc -> http.Reply {
     let r = r
@@ -244,11 +245,12 @@ pub fn serve(root: str, board: Option(hot.Board)) !alloc !net !env !proc !fs !io
     // Listen first: whoever comes while the examples are checked waits a moment instead of being refused.
     let host = env.get("HOST") ?? "127.0.0.1"
     let service = http.listen(http.Server { host, port })?
-    let desk = check.new(exe, root + "/code/try")?
+    let guests = samples.all().filter(|s| fs.is_file("${root}/out/examples/${s.file}.sq")).map(|s| check.Guest { file: "${root}/out/examples/${s.file}.sq", title: s.title })
+    let desk = check.new(exe, root + "/code/try", guests)?
     let proxy = env.get("TRUST_PROXY") == .some("1")
     let site = Site { board, root: root + "/out", cache: task.Mutex.new(Cache {}), room: live.new(proxy), desk, proxy }
     print("http://${host}:${service.port()}/")
-    .ok(service.run(|req| secure(route(site, req), req.path.starts_with("/live/") || req.path.starts_with("/try/"), ["/", "/tour/"].contains(req.path) || req.path.starts_with("/try/") || req.path.starts_with("/run/")))?)
+    .ok(service.run(|req| secure(route(site, req), req.path.starts_with("/live/") || req.path.starts_with("/try/"), ["/", "/tour/", "/examples/"].contains(req.path) || req.path.starts_with("/try/") || req.path.starts_with("/run/")))?)
 }
 
 test "paths and encodings" {

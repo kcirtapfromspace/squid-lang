@@ -182,7 +182,9 @@ wasmtime run -S inherit-env --dir=. --dir=/tmp tool.wasm
 
 WebAssembly has no raw sockets, subprocesses, system C libraries or threads. Importing `std/http`, `std/net`, `std/ws`,
 `std/sqlite`, `std/postgres`, `std/gzip` or `std/proc`, calling `task.spawn`, or declaring an `extern fn` from any
-library other than `"c"` or `"m"` fails at compile time. Single-threaded parts of `std/task` (`Mutex`, `Channel`,
+library other than `"c"` or `"m"` fails at compile time. So does importing a module that needs one of them, such as
+`std/png`, and the error names both. `std/term` and `std/tui` can draw their tables and screens, but there is no terminal
+to read keys from. Single-threaded parts of `std/task` (`Mutex`, `Channel`,
 `Event`, `task.cores`, and `task.map`) still compile and run on one thread, though blocking on a full or empty channel
 traps because no other thread can wake it.
 

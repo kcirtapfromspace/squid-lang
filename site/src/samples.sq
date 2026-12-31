@@ -1,27 +1,55 @@
-//! The programs in examples/, with what they can do and what they said when they were recorded.
+//! The programs in examples/, with what they can do and what they said when they were recorded. Those that need neither files nor a
+//! network run in the page as well.
 import "std/fs"
 import "std/html"
 import "./highlight"
 import "./markdown"
 import "./sure"
 
-pub struct Sample { file: str, title: str, args: str = "", said: bool = false }
+/// `files` are shown one after the other, and the first one has `main`. `live` is what the visitor finds in the field: `name` is then a
+/// program that `lively` makes, or `web`, which is one already.
+pub struct Sample { file: str, title: str, args: str = "", files: Vec(str) = [], live: Option(str) = .none, ask: str = "", after: str = "" }
+
+/// So many letters fit into a field. The programs run in the page itself, and must not hold it up.
+const MOST = 4000
+const TEXT = "The giant squid lives in the deep sea. Nobody saw a giant squid alive in the deep before 2004, and nobody knows how deep it goes."
+const TABLE = "region,item,amount\nnorth,nets,120.10\nsouth,\"rope, 20 m\",49.90\nnorth,lamps,0.20\nsouth,buoys,75.35"
+const PAGE = "# Squid in your browser\n\nThis is **the same** `markdown.sq` as below.\n\n- Change this text\n- and the page follows\n\n[The guide](/guide/) says how."
 
 pub fn all() !alloc -> Vec(Sample) {
     [
-        Sample { file: "words", title: "Count words", args: " -- -n 5 SQUID.md", said: true },
-        Sample { file: "sales", title: "Add up a CSV file", args: " -- examples/sales.csv", said: true },
-        Sample { file: "picture", title: "Draw on all cores", args: " -- mandelbrot.png", said: true },
-        Sample { file: "links", title: "Find broken links", args: " -- https://example.org/" },
-        Sample { file: "search", title: "A search that is proved", said: true },
+        Sample { file: "words", title: "Count words", args: " -- -n 5 SQUID.md", live: .some(TEXT), ask: "A text" },
+        Sample { file: "sales", title: "Add up a CSV file", args: " -- examples/sales.csv", live: .some(TABLE), ask: "A file. Break an amount, and the program says where" },
+        Sample { file: "search", title: "A search that is proved", live: .some("3 14 15 92 65 35 15"), ask: "Numbers. The last one is looked for among the others" },
+        Sample { file: "tui", title: "A list on the whole terminal", live: .some(""), ask: "Tick something off, with the mouse or with the arrows and the space bar" },
+        Sample { file: "markdown", title: "Markdown to HTML", args: " -- examples/markdown/fixtures/hello.md", files: ["markdown/src/main", "markdown/src/markdown", "web/src/main"], live: .some(PAGE), ask: "Markdown" },
+        Sample { file: "picture", title: "Draw on all cores", args: " -- mandelbrot.png", after: "<p>On <a href=\"/tour/#threads\">the tour</a> the threads of your own browser paint it.</p>" },
+        Sample { file: "links", title: "Find broken links", args: " -- https://squid-lang.org/" },
         Sample { file: "notes", title: "Notes over HTTP, kept in SQLite" },
+        Sample { file: "load", title: "Put a server under load", args: " -- http://127.0.0.1:8080/notes 32 3" },
         Sample { file: "chat", title: "A chat room" },
-        Sample { file: "load", title: "Put a server under load", args: " -- http://127.0.0.1:8080/ 32 3" },
+        Sample { file: "mcp", title: "Tools for an assistant" },
     ]
 }
 
 pub fn Sample.command(self: Sample) !alloc -> str {
-    if self.file == "search" { "squidc prove examples/search.sq" } else { "squidc run examples/${self.file}.sq${self.args}" }
+    match self.file {
+        "search" => "squidc prove examples/search.sq"
+        "markdown" => "squidc run examples/markdown${self.args}"
+        _ => "squidc run examples/${self.file}.sq${self.args}"
+    }
+}
+
+/// The names of the programs that `squidc build --target web` makes for the page, from the folder of the site.
+pub fn lively(root: str) !alloc !fs -> Result(Vec(str)) {
+    fs.make_dir(root + "/build/live")?
+    let out = ["../examples/web"]
+    for file in fs.list(root + "/code/live")? {
+        fs.write_text("${root}/build/live/${file}", fs.read_text("${root}/../examples/${file}")? + "\n" + fs.read_text("${root}/code/live/${file}")?)?
+        out.push("build/live/${file}")
+    }
+    out.sort()
+    .ok(out)
 }
 
 /// The effects of `main`, which are those of the whole program.
@@ -30,31 +58,66 @@ fn effects(code: str) !alloc -> Vec(str) {
     main.lines()[0].split("->")[0].split("{")[0].words().filter(|w| w != "!alloc").map(|w| w.strip_prefix("!") ?? w)
 }
 
-pub fn page(root: str) !alloc !fs -> Result(markdown.Page) {
+struct Parts { about: str, code: str }
+
+/// What the comment at the top says, and the code below it. `/// What it does: how to call it`
+fn parts(text: str) !alloc -> Parts {
+    let lines = text.lines()
+    let line = lines[0]
+    let from = 1
+    while from < lines.len() && lines[from].starts_with("///  ") { from += 1 }
+    let said = line.strip_prefix("/// ") ?? line.strip_prefix("// ") ?? ""
+    if said == "" { return Parts { about: "", code: text.trim() } }
+    let about = said.split(": ")[0]
+    Parts { about: about.strip_suffix(".") ?? about.strip_suffix(":") ?? about, code: lines[from..].join("\n").trim() }
+}
+
+/// The field and the answer, for a browser that runs programs. Any other one shows the recorded run only.
+fn Sample.demo(self: Sample) !alloc -> str {
+    let .some(start) = self.live else { return "" }
+    let name = if self.file == "markdown" { "web" } else { self.file }
+    let ask = html.escape(self.ask)
+    let field = if self.file == "tui" { "" } else if start.contains("\n") || start.len() > 60 { "<textarea rows=\"${max(3, start.lines().len())}\" maxlength=\"${MOST}\" spellcheck=\"false\">${html.escape(start)}</textarea>" } else { "<input value=\"${html.escape(start)}\" maxlength=\"${MOST}\" spellcheck=\"false\" autocomplete=\"off\">" }
+    let says = if self.file == "tui" { "<pre class=\"says\" tabindex=\"0\" role=\"application\" aria-label=\"${ask}\"></pre>" } else if name == "web" { "<div class=\"says\"></div>" } else { "<pre class=\"says\" aria-live=\"polite\"></pre>" }
+    let head = if field == "" { "<p>${ask}</p>" } else { "<label><span>${ask}</span>${field}</label>" }
+    "<div class=\"demo of-${name}\" data-name=\"${name}\">${head}${says}</div>\n"
+}
+
+/// `program` is where the scripts and programs of the page are.
+pub fn page(root: str, program: str) !alloc !fs -> Result(markdown.Page) {
     let recorded = fs.read_text(root + "/record/samples.txt")?
     let page = markdown.Page { title: "Examples" }
-    page.html = "<h1>Examples</h1><p>Whole programs, each in one file. The cells say what a program can do besides asking for memory, taken from the first line of its <code>main</code>. The compiler made sure that there is nothing else.</p>\n"
+    page.html = "<h1>Examples</h1><p>All the programs in <a href=\"https://github.com/kcirtapfromspace/squid-lang/tree/v1/examples\"><code>examples/</code></a>, whole. The cells say what a program can do besides asking for memory, taken from the first line of its <code>main</code>. The compiler makes sure that this is all.</p>\n"
+    page.html += "<p class=\"runs\">The first five run here in your browser, as you type.</p>\n"
     for s in all() {
-        let text = fs.read_text("${root}/../examples/${s.file}.sq")?
-        let comment = text.lines().filter(|l| l.starts_with("/// "))
-        let intro = comment.first() ?? ""
-        // `/// What it does: how to call it`
-        let about = intro[4..].split(": ")[0]
-        let code = text.lines()[1..].join("\n").trim()
+        let files = if s.files.is_empty() { [s.file] } else { s.files }
+        let text = fs.read_text("${root}/../examples/${files[0]}.sq")?
         page.headings.push(markdown.Heading { level: 2, id: s.file, text: s.title })
         let can = effects(text).map(|e| "<span><i class=\"cell on e-${e}\"></i>!${e}</span>").join("")
-        page.html += "<section class=\"sample\"><h2 id=\"${s.file}\">${s.title}</h2><p>${html.escape(about.strip_suffix(".") ?? about)}.</p>\n"
-        page.html += "<p class=\"can\">${if can == "" { "<span>nothing but compute</span>" } else { can }}</p>\n<pre><code>${highlight.html(code)}</code></pre>"
-        let said = if s.said { "\n" + sure.said(recorded, s.file) } else { "" }
-        page.html += "<pre class=\"out\"><code>$ ${html.escape(s.command() + said)}</code></pre>\n"
+        page.html += "<section class=\"sample\"><h2 id=\"${s.file}\">${s.title}</h2><p>${html.escape(parts(text).about)}.</p>\n"
+        page.html += "<p class=\"can\">${if can == "" { "<span>nothing but compute</span>" } else { can }}</p>\n${s.demo()}"
+        for f in files {
+            let code = fs.read_text("${root}/../examples/${f}.sq")?
+            if files.len() > 1 { page.html += "<p class=\"file\">examples/${f}.sq</p>\n" }
+            page.html += "<pre><code>${highlight.html(parts(code).code)}</code></pre>"
+        }
+        page.html += "<pre class=\"out\"><code>$ ${html.escape(s.command() + "\n" + sure.said(recorded, s.file))}</code></pre>\n"
         if s.file == "picture" { page.html += "<img src=\"/mandelbrot.png\" width=\"1280\" height=\"800\" alt=\"The edge of the Mandelbrot set, drawn by this program\" loading=\"lazy\">" }
-        page.html += "</section>\n"
+        if files.len() == 1 { page.html += "<p class=\"more\"><a href=\"/try/${s.file}\">Change it and see what the compiler says</a></p>" }
+        page.html += "${s.after}</section>\n"
     }
-    page.html += "<p>Larger ones: <a href=\"https://github.com/kcirtapfromspace/squid-lang/tree/v1/examples/markdown\">Markdown to HTML</a>, <a href=\"https://github.com/kcirtapfromspace/squid-lang/tree/v1/examples/web\">the same in the browser</a>, <a href=\"https://github.com/kcirtapfromspace/squid-lang/tree/v1/site\">this website</a>, and <a href=\"https://github.com/kcirtapfromspace/squid-lang/tree/v1/self\">the compiler</a>.</p>"
+    page.html += "<p>Larger ones: <a href=\"https://github.com/kcirtapfromspace/squid-lang/tree/v1/site\">this website</a> and <a href=\"https://github.com/kcirtapfromspace/squid-lang/tree/v1/self\">the compiler</a>.</p>\n<script type=\"module\" src=\"/run/${program}/examples.js\"></script>"
     .ok(page)
 }
 
 test "what a program can do" {
     assert_eq(effects("import \"x\"\nfn a() !fs {}\n\nfn main() !io !alloc !net -> Result(unit) {\n}"), ["io", "net"])
     assert_eq(effects("fn a() {}\nfn main() { print(1) }"), [])
+}
+
+test "what a program is for" {
+    assert_eq(parts("/// Counts: words FILE\nimport"), Parts { about: "Counts", code: "import" })
+    assert_eq(parts("/// Counts:\n///     words\nimport"), Parts { about: "Counts", code: "import" })
+    assert_eq(parts("// A list.\n\nx\n"), Parts { about: "A list", code: "x" })
+    assert_eq(parts("fn main() {}"), Parts { about: "", code: "fn main() {}" })
 }

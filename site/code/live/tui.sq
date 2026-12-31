@@ -1,0 +1,14 @@
+import "std/json"
+
+/// The list after a key and the screen that shows it. Without a list it is the one that the program starts with. `@2` is a click on row 2.
+pub fn press(list: str, key: str) !alloc -> Result(str) {
+    let items = ["Read mail", "Water plants", "Buy tea"]
+    let t = if list == "" { Todos { items, done: [false, false, false] } } else { json.decode<Todos>(list)? }
+    let row = if let .some(n) = key.strip_prefix("@") { n.to_i64() } else { .none }
+    if let .some(y) = row { let _ = update(mut t, .mouse(0, y, 0, true)) } else if key == " " { let _ = update(mut t, .text(key)) } else if key != "" { let _ = update(mut t, .key(key)) }
+    let s = tui.screen(26, 4)?
+    draw(t, mut s)
+    // What goes to a terminal: each row behind the place where it starts.
+    let rows = s.diff(true).split("H")[1..].map(|r| r.split(str.from_code(27))[0].trim_end())
+    .ok(json.encode([json.encode(t), rows.join("\n")]))
+}

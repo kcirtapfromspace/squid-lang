@@ -142,14 +142,14 @@ fn links(root: str, out: str) !alloc !fs -> Result(unit) {
 }
 
 /// What runs in the browser is a Squid program of its own, with the scripts that start it. Those files belong together, so they share a
-/// directory whose name changes with them.
+/// directory whose name changes with them. A program is a file or a folder, from the folder of the site.
 fn bundle(root: str, exe: str, programs: Vec(str), scripts: Vec(str)) !alloc !fs !proc -> Result(str) {
     let dir = root + "/out/run/"
-    let new = dir + "new-" + programs[0]
+    let new = dir + "new-" + path.stem(programs[0])
     fs.make_dir(new)?
     for program in programs {
-        let _ = compiler([exe, "build", "--target", "web", "-o", "${new}/${program}.wasm", "${root}/src/${program}.sq"])?
-        fs.remove("${new}/${program}.d.ts")?
+        let _ = compiler([exe, "build", "--target", "web", "-o", "${new}/${path.stem(program)}.wasm", "${root}/${program}"])?
+        fs.remove("${new}/${path.stem(program)}.d.ts")?
     }
     let all = ""
     for name in scripts { fs.copy("${root}/live/${name}", "${new}/${name}")? }
@@ -184,13 +184,14 @@ fn build(root: str) !alloc !io !fs !env !proc !panic -> Result(unit) {
     if fs.exists(out) { fs.remove_all(out)? }
     fs.make_dir(out)?
     site.assets()?
-    let water = bundle(root, exe, ["water"], ["live.js", "gl.js"])?
-    let shoal = bundle(root, exe, ["shoal"], ["deep.js", "gl.js"])?
-    let colony = bundle(root, exe, ["colony"], ["copy.js", "gl.js"])?
-    let painter = bundle(root, exe, ["painter"], ["paint.js", "hand.js"])?
-    let racing = bundle(root, exe, ["racing"], ["race.js", "runner.js"])?
+    let water = bundle(root, exe, ["src/water.sq"], ["live.js", "gl.js"])?
+    let shoal = bundle(root, exe, ["src/shoal.sq"], ["deep.js", "gl.js"])?
+    let colony = bundle(root, exe, ["src/colony.sq"], ["copy.js", "gl.js"])?
+    let painter = bundle(root, exe, ["src/painter.sq"], ["paint.js", "hand.js"])?
+    let racing = bundle(root, exe, ["src/racing.sq"], ["race.js", "runner.js"])?
     // The page of the editor comes from the server, which looks here for the address.
-    fs.write_text(out + "/run/editor", bundle(root, exe, ["editor", "colours"], ["try.js", "compiler.js"])?)?
+    fs.write_text(out + "/run/editor", bundle(root, exe, ["src/editor.sq", "src/colours.sq"], ["try.js", "compiler.js"])?)?
+    let examples = bundle(root, exe, samples.lively(root)?, ["examples.js"])?
     let made = art.made(root)?
     art.write(root, out, made)?
     let modules = modules(exe)?
@@ -214,7 +215,9 @@ fn build(root: str) !alloc !io !fs !env !proc !panic -> Result(unit) {
         site.page("/${name}/", markdown.render(fs.read_text("${root}/../docs/${name}.md")?), about)?
     }
     site.library(modules)?
-    site.page("/examples/", samples.page(root)?, "Whole programs in Squid, with what they can do and what they print.")?
+    site.page("/examples/", samples.page(root, examples)?, "Whole programs in Squid, with what they can do and what they print.")?
+    // The server takes them from there for "Try Squid".
+    for s in samples.all() { if s.files.is_empty() { fs.copy("${root}/../examples/${s.file}.sq", "${out}/examples/${s.file}.sq")? } }
     fs.copy(root + "/record/mandelbrot.png", out + "/mandelbrot.png")?
     site.page("/changes/", markdown.render(changes), "What changed in Squid, version by version.")?
     fs.copy(root + "/../tools/install.sh", out + "/install.sh")?

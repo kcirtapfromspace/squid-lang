@@ -699,7 +699,7 @@ int gettimeofday(struct timeval *restrict t, void *restrict z) { return earlier(
 
 def worse(binary, root):
     """The system has no room for a packet now and then, or its clock goes back a little, or the port is taken. The packet is lost, as others
-    are on their way, and nothing else is. The server chooses another port. OpenSSL ends a connection over the clock where it cannot be given another: then the client is told, and may come again."""
+    are on their way, and nothing else is. The server chooses another port. OpenSSL ends a connection over the clock where it cannot be given another: then nearly every client is told, and may come again."""
     mac = sys.platform == "darwin"
     (root / "worse.c").write_text(WORSE)
     subprocess.run([*shlex.split(os.environ.get("CC", "cc")), "-dynamiclib" if mac else "-shared", "-fPIC", "-o", root / "worse.so", root / "worse.c", *([] if mac else ["-ldl"])], check=True)
@@ -732,15 +732,23 @@ def worse(binary, root):
     assert under(lambda port: whole(port, "/", b"hello"), taken=3)[1] == 3
 
     def earlier(port):
-        ended = 0
+        told = silent = 0
         for _ in range(20):
             start = time.monotonic()
             try: whole(port)
             except Gone as e:
-                assert not quic.lib.clock and e.args[1][:2] == (2, 1), e.args  # It came from the server: an internal error.
-                assert time.monotonic() - start < 3 * STRETCH, "it was not told"
-                ended += 1
-        return ended
+                assert not quic.lib.clock, e.args
+                # The clock may stand back while OpenSSL writes the goodbye, too. Then it gives that up until something else comes, and a client
+                # that only waits hears nothing: it ends by its own limit (local, no code), after the four seconds that the server allows.
+                if e.args[1][:2] == (3, 2**64 - 1): silent += 1
+                else:
+                    assert e.args[1][:2] == (2, 1), e.args  # It came from the server: an internal error.
+                    assert time.monotonic() - start < 3 * STRETCH, "it was not told"
+                    told += 1
+        assert silent <= 5, (told, silent)
+        if silent: print(f"   {silent} of {told + silent} ended connections were not told", flush=True)
+        assert told or quic.lib.clock, "nobody was told"
+        return told + silent
     ended, steps, looked = under(earlier, back=5000)
     # With a clock of its own, OpenSSL hardly looks at the other one.
     assert looked and (not steps and not ended if quic.lib.clock else steps and ended), (ended, steps, looked)

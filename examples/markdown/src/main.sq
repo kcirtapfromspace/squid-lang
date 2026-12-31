@@ -1,4 +1,4 @@
-/// Markdown to HTML: markdown README.md > readme.html
+/// A converter for README files: markdown README.md > readme.html
 import "std/env"
 import "std/fs"
 import "std/io"

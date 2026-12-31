@@ -72,3 +72,24 @@
   .chapters li{grid-template-columns:minmax(0,1fr)}.chapters .skin{padding-left:52px}
   .chapters a{grid-template-columns:52px minmax(0,1fr)}.chapters b{font-size:38px}.doc .chapters strong{font-size:22px}
 }
+/* The examples that run in the page. Without scripts, or if one does not start, the recorded run is there. */
+.demo{background:var(--yellow);border-radius:14px;padding:20px 24px 22px;margin:0 0 14px}
+.demo label{display:block}
+.demo label span,.demo>p{display:block;font-weight:640;margin:0 0 9px}
+.demo textarea,.demo input{display:block;width:100%;margin:0;border:0;border-radius:9px;background:var(--pearl);color:var(--ink);font:15px/1.6 var(--mono);padding:12px 15px;resize:vertical}
+.demo .says{background:none;padding:14px 15px 0;margin:0;border-radius:0;min-height:var(--high,3em);color:var(--ink);white-space:pre-wrap;overflow-wrap:anywhere}
+.demo pre.says{animation:none;mask:none}
+.of-words{--high:17em}.of-sales{--high:4.6em}.of-search{--high:4.6em}
+.of-web{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px}
+.of-web textarea{height:300px}
+.demo textarea{field-sizing:content;min-height:5.2em}
+.of-web .says{white-space:normal;background:var(--pearl);border-radius:9px;padding:14px 20px;margin-top:37px;overflow:auto;height:300px}
+.of-web .says>:first-child{margin-top:0}
+.of-web .says h1{font-size:30px;margin-bottom:.5em}
+.of-tui .says{background:var(--ink);color:var(--pearl);border-radius:9px;padding:14px 20px;min-height:calc(6.48em + 28px);cursor:pointer;user-select:none;white-space:pre}
+.of-tui .says:focus-visible{outline:4px solid var(--pearl);outline-offset:0}
+.demo.gone{display:none}
+@media (scripting:none){.demo,.runs{display:none}}
+.file{font:600 15px/1 var(--mono);margin:22px 0 9px!important}
+.more{margin-top:12px!important}
+@media (max-width:700px){.demo{padding:16px 16px 18px}.of-web{grid-template-columns:minmax(0,1fr);gap:14px}.of-web textarea{height:210px}.of-web .says{margin-top:0;height:auto}}

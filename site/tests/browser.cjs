@@ -1,5 +1,5 @@
 // Tries what runs live on the front page in real browsers, with Playwright: the water, the editor, the race, the shoal, the colony and the threads.
-//   NODE_PATH=... node site/tests/browser.cjs [desktop phone without webkit editor race shoal colony threads slow]     AT=http://127.0.0.1:4173 for another address
+//   NODE_PATH=... node site/tests/browser.cjs [desktop phone without webkit examples editor race shoal colony threads slow]     AT=http://127.0.0.1:4173 for another address
 const { chromium, webkit } = require('playwright-core')
 const at = process.env.AT || 'http://127.0.0.1:4173'
 const want = (what, ok, more = '') => { console.log(ok ? 'ok  ' : 'FAIL', what, more); if (!ok) process.exitCode = 1 }
@@ -59,6 +59,30 @@ const runs = {
     const held = await page.evaluate(() => scrollY); await touch('touchEnd'); want('phone: holding does not scroll', held === y0); await page.waitForTimeout(500)
     await touch('touchStart', x, y); for (let i = 1; i < 15; i++) { await touch('touchMove', x, y - i * 10); await page.waitForTimeout(16) } await touch('touchEnd'); await page.waitForTimeout(500)
     want('phone: a swipe scrolls', await page.evaluate(() => scrollY) > y0 + 40); want('phone: no errors', !bad.length, bad.join(' | ').slice(0, 400)); await browser.close()
+  },
+  async examples() {
+    const { browser, page, bad } = await open([1440, 900]); await page.goto(at + '/examples/')
+    const says = id => page.locator(`section:has(#${id}) .says`)
+    const wait = async (id, f) => { await page.locator(`section:has(#${id}) .demo`).scrollIntoViewIfNeeded(); for (let i = 0; i < 80; i++) { if (f(await says(id).innerText())) return true; await page.waitForTimeout(100) } return false }
+    want('examples: words are counted', await wait('words', t => /3 {2}deep/.test(t)))
+    await page.locator('#words ~ .demo textarea').fill('ink Ink INK sea'); want('examples: and again while one writes', await wait('words', t => /^\s*3 {2}ink\n\s*1 {2}sea$/.test(t)))
+    want('examples: a file adds up', await wait('sales', t => /south +125\.25/.test(t)))
+    await page.locator('#sales ~ .demo textarea').fill('region,amount\na,1.00\nb,1.O0'); want('examples: a bad amount says where', await wait('sales', t => t.startsWith('error: record 2, `1.O0`')))
+    want('examples: a number is found', await wait('search', t => t.includes('15 is at place 2')))
+    await page.locator('#search ~ .demo input').fill('4 x'); want('examples: not a number', await wait('search', t => t === '`x` is not a whole number.'))
+    want('examples: the list', await wait('tui', t => t.startsWith('> [ ] Read mail')))
+    await says('tui').focus(); for (const key of ['ArrowDown', 'Space']) await page.keyboard.press(key)
+    want('examples: keys tick off', await wait('tui', t => /> \[x\] Water plants[^]*1 of 3 done/.test(t)))
+    const box = await says('tui').boundingBox(); await page.mouse.click(box.x + 90, box.y + box.height - 14 - 1.5 * (box.height - 28) / 4)
+    want('examples: so does a click', await wait('tui', t => /> \[x\] Buy tea[^]*2 of 3 done/.test(t)))
+    want('examples: Markdown', await wait('markdown', t => t.includes('Squid in your browser')))
+    await page.locator('#markdown ~ .demo textarea').fill('**ink** <img src=x onerror=alert(1)>'); want('examples: what one writes stays text', await wait('markdown', t => t.trim() === 'ink <img src=x onerror=alert(1)>') && await says('markdown').locator('strong').count() === 1)
+    want('examples: all of them, with what they said', await page.locator('.sample').count() === 11 && await page.locator('.sample .out').count() === 11 && (await page.locator('.sample .out').allInnerTexts()).every(t => t.trim().split('\n').length > 1))
+    const links = await page.locator('.more a').evaluateAll(a => a.map(x => x.getAttribute('href'))); want('examples: ten can be changed', links.length === 10)
+    for (const link of links) { await page.goto(at + link); want(`examples: ${link} passes`, (await page.locator('.result').innerText()).includes('Check passed')) }
+    want('examples: no errors', !bad.length, bad.join(' | ').slice(0, 400)); await browser.close()
+    const no = await open([1440, 900], { javaScriptEnabled: false }); await no.page.goto(at + '/examples/')
+    want('examples: without scripts only what was recorded', !await no.page.locator('.demo').first().isVisible() && !await no.page.locator('.runs').isVisible()); await no.browser.close()
   },
   async without() {
     const no = await open([1440, 900], { javaScriptEnabled: false }); await visit(no.page)
@@ -153,7 +177,7 @@ const runs = {
       await page.locator('.join').click(); want(who + 'and they are one again', /b = a One list/.test(await ran())); await page.locator('.hands button').nth(0).focus(); await page.keyboard.press('Enter'); want(who + 'a, with the keyboard', /a\[\d+\] = \.\w+ Two lists/.test(await ran())); await page.locator('.hands button').nth(1).focus(); await page.keyboard.press('Enter'); want(who + 'b, with the keyboard', /b\[\d+\] = \.\w+ Two lists/.test(await ran()))
       want(who + 'the film is not fetched', !got.some(x => /divi(sion|ded)\.svg/.test(x))); want(who + 'no errors', !bad.length, bad.join(' | ').slice(0, 300)); await browser.close()
     }
-    const phone = await open([390, 844], { deviceScaleFactor: 2, hasTouch: true, isMobile: true }); await phone.page.goto(at + '/tour/index.html', { waitUntil: 'commit' }); await phone.page.waitForSelector('.division', { state: 'attached' }); await phone.page.evaluate(() => document.querySelector('.division').scrollIntoView({ block: 'center', behavior: 'instant' })); await phone.page.waitForSelector('.division.alive'); await phone.page.waitForTimeout(300)
+    const phone = await open([390, 844], { deviceScaleFactor: 2, hasTouch: true, isMobile: true }); await phone.page.goto(at + '/tour/index.html', { waitUntil: 'commit' }); await phone.page.waitForSelector('.division', { state: 'attached' }); await phone.page.waitForLoadState('load'); await phone.page.evaluate(() => document.querySelector('.division').scrollIntoView({ block: 'center', behavior: 'instant' })); await phone.page.waitForSelector('.division.alive'); await phone.page.waitForTimeout(300)
     const small = await phone.page.locator('.division canvas').boundingBox(); await phone.page.touchscreen.tap(small.x + small.width / 2, small.y + small.height / 2); await phone.page.waitForTimeout(300)
     want('phone, by another address: a tap divides it', /Two lists/.test(await phone.page.locator('.ran').innerText()) && phone.page.url().endsWith('/tour/')); want('phone: nothing sticks out', await phone.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth) && !phone.bad.length, phone.bad.join(' | ').slice(0, 200)); await phone.browser.close()
     const bare = await open([1440, 900]); await bare.page.route('**/gl.js', r => r.abort()); await bare.page.goto(at + '/tour/', { waitUntil: 'commit' }); await bare.page.waitForTimeout(900); want('a part does not come: the film', await bare.page.locator('.division img').isVisible()); await bare.browser.close()

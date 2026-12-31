@@ -326,7 +326,7 @@ sys.exit(134)
 
 def test_errors_and_warnings(tmp):
     bad = []
-    for mod in ["http", "net", "sqlite", "gzip", "proc", "postgres", "ws", "term"]:
+    for mod in ["http", "net", "sqlite", "gzip", "proc", "postgres", "ws", "png", "zip", "mcp", "redis"]:
         f = tmp / f"bad_{mod}.sq"
         f.write_text(f'import "std/{mod}"\n\nfn main() {{}}\n')
         for tgt in ["wasm", "web"]:
@@ -335,6 +335,33 @@ def test_errors_and_warnings(tmp):
             codes = [(d["span"]["line"], d["code"], d["message"]) for d in diags]
             if code != 1 or not any(c == "TGT_UNSUPPORTED" and f"std/{mod}" in m and ln == 1 for ln, c, m in codes):
                 bad.append(f"bad_{mod} ({tgt}): exit {code}, diags={codes}, err={err}")
+
+    # The reason is named when a module of the library stands behind another.
+    f = tmp / "behind.sq"
+    f.write_text('import "std/png"\n\nfn main() {}\n')
+    code, out, err = run([SQUIDC, "check", "--target", "web", str(f)])
+    if code != 1 or "std/png does not work in WebAssembly, as it needs std/gzip" not in out + err:
+        bad.append(f"behind: exit {code}, {out}{err}")
+
+    # The screens of a terminal program are only text, and work without a terminal. Reading keys says that there is none.
+    f = tmp / "screen.sq"
+    f.write_text("""import "std/term"
+import "std/tui"
+
+fn main() !io !alloc !time -> Result(unit) {
+    let s = tui.screen(12, 2)?
+    s.list(s.area(), ["one", "two"], 0, 1)
+    print(s.diff(true).replace(str.from_code(27), "^"))
+    print(term.table([["a", "b"], ["long", "c"]])?)
+    print(term.raw(|| 1).is_err())
+    print(tui.run(0, |_, mut _| {}, |mut _, _| false).is_err())
+    .ok
+}
+""")
+    for tgt in ["wasm"]:
+        code, out, err = run([SQUIDC, "run", "--target", tgt, str(f)])
+        if code != 0 or "^[1;1H  one" not in out or "> two" not in out or "long  c" not in out or out.count("true") != 2:
+            bad.append(f"screen ({tgt}): exit {code}, {out!r}{err}")
 
     # A library of the system
     f = tmp / "bad_lib.sq"

@@ -236,20 +236,37 @@ fn Sema.core_adt(self, name: str) !alloc !panic -> i64 {
     if let .some(.adt(id)) = self.modules[0].names.get(name) { id } else { panic("std/core has no ${name}") }
 }
 
-const NOT_IN_WASM = ["std/http", "std/net", "std/sqlite", "std/gzip", "std/proc", "std/postgres", "std/ws", "std/native", "std/term", "std/limits"]
+const NOT_IN_WASM = ["std/http", "std/net", "std/sqlite", "std/gzip", "std/proc", "std/postgres", "std/ws", "std/native", "std/limits"]
+
+/// The module that keeps `m` out of WebAssembly: itself, or one of the library that it uses. `seen` ends circles.
+fn Sema.wasm_obstacle(self, m: i64, mut seen: Vec(bool)) !alloc -> Option(str) {
+    if NOT_IN_WASM.contains(self.modules[m].name) { return .some(self.modules[m].name) }
+    if seen[m] || !self.is_std(m) { return .none }
+    seen[m] = true
+    for _, im in self.modules[m].imports {
+        if let .some(name) = self.wasm_obstacle(im.module, mut seen) { return .some(name) }
+    }
+    .none
+}
+
+fn Sema.why_not_wasm(self, m: i64) !alloc -> Option(str) {
+    let name = self.modules[m].name
+    let seen = Vec.filled(self.modules.len(), false)
+    let by = self.wasm_obstacle(m, mut seen)?
+    .some("${name} does not work in WebAssembly" + if by == name { "" } else { ", as it needs ${by}" })
+}
 
 fn Sema.check_target(mut self) !alloc {
     let root = self.modules[self.root]
-    if NOT_IN_WASM.contains(root.name) { self.diags.err("TGT_UNSUPPORTED", tree.Span { file: root.file }, "${root.name} does not work in WebAssembly") }
+    if let .some(why) = self.why_not_wasm(self.root) { self.diags.err("TGT_UNSUPPORTED", tree.Span { file: root.file }, why) }
     let limits = self.packages[1].limits
     if limits.files || limits.network { self.diags.err("TGT_UNSUPPORTED", tree.Span { file: root.file }, "nobody holds `[limits]` in squid.toml in WebAssembly; there the host decides") }
     for i, m in self.modules {
         if self.is_std(i) { continue }
         for key, im in m.imports {
-            let name = self.modules[im.module].name
-            if !NOT_IN_WASM.contains(name) { continue }
+            let .some(why) = self.why_not_wasm(im.module) else { continue }
             self.modules[i].imports[key].used = true
-            self.diags.err("TGT_UNSUPPORTED", im.span, "${name} does not work in WebAssembly")
+            self.diags.err("TGT_UNSUPPORTED", im.span, why)
         }
         for d in m.ast.decls {
             if let .func(f) = d.kind && let .some(lib) = f.extern_lib && lib.text != "c" && lib.text != "m" {
