@@ -1,0 +1,2333 @@
+//! A program as a tree with types, for the machine back ends, and what makes one from the C of `codegen.sq`.
+//!
+//! The first half is the tree, K. It knows nothing of text: whoever has the types at hand can build one directly.
+//! Everything that C does unasked is written out in it: each conversion, the width of each operation, how pointers step,
+//! what stays zero. Its values are worked out from left to right.
+//!
+//! The second half reads that C. It is a small part of the language, and what is outside of it is refused with a reason.
+
+// ---- K: types
+
+/// Numbers in `Unit.types`. `CHAR` is only good for pointing at: whether it has a sign depends on the system.
+pub const VOID = 0
+pub const BOOL = 1
+pub const CHAR = 2
+pub const I8 = 3
+pub const I16 = 4
+pub const I32 = 5
+pub const I64 = 6
+pub const U8 = 7
+pub const U16 = 8
+pub const U32 = 9
+pub const U64 = 10
+pub const F64 = 11
+
+pub enum Type {
+    /// One of the above.
+    simple
+    /// What a pointer points at says how to read there. After that all pointers are alike.
+    pointer(i64)
+    /// A number in `Unit.records`.
+    record(i64)
+    /// A number in `Unit.sigs`. Only behind a pointer.
+    func(i64)
+    /// Of what, how many. None: as many as the block has room for.
+    array(i64, i64)
+}
+
+/// A struct with its layout. A union is one whose fields all begin at 0.
+pub struct Record {
+    name: str
+    size: i64 = 0
+    align: i64 = 1
+    fields: Vec(Field) = []
+    /// It has been laid out.
+    whole: bool = false
+    /// The runtime's.
+    outside: bool = false
+}
+pub struct Field { name: str, at: i64, ty: i64 }
+
+pub struct Sig {
+    params: Vec(i64)
+    result: i64
+    /// It never comes back.
+    never: bool = false
+    /// As `printf`: more arguments may follow.
+    open: bool = false
+}
+
+// ---- K: what is in a program
+
+pub enum Symbol { data(i64), func(i64), outside(i64) }
+
+/// An address inside of data: where it stands, of what, how far into it.
+pub struct Fix { at: i64, to: Symbol, plus: i64 }
+
+pub struct Data {
+    name: str
+    size: i64
+    align: i64
+    /// Empty: all zeros.
+    bytes: Vec(u8) = []
+    fixes: Vec(Fix) = []
+    writable: bool = false
+}
+
+/// A function or a variable of the runtime.
+pub struct Outside {
+    name: str
+    /// The type of a variable.
+    ty: i64
+    /// The signature of a function, or -1.
+    sig: i64
+    /// Each thread has its own.
+    own: bool = false
+    /// The name that a function of a package's own C has there.
+    foreign: str = ""
+}
+
+pub struct Local { name: str, ty: i64 }
+
+pub enum Apart {
+    no
+    /// Traces shall name it.
+    yes
+    /// The program's `main`.
+    first
+}
+
+pub struct Func {
+    name: str
+    /// What traces call it, "" for one that they leave out.
+    trace: str = ""
+    sig: i64
+    /// The parameters come first.
+    locals: Vec(Local) = []
+    /// Each node is used once, by a later one or by a statement. The first means nothing.
+    nodes: Vec(Node) = []
+    /// The lists that nodes point into.
+    list: Vec(i64) = []
+    labels: i64 = 0
+    body: Vec(Stmt) = []
+    apart: Apart = .no
+    /// Its body has come.
+    whole: bool = false
+}
+
+pub struct Unit {
+    types: Vec(Type)
+    sizes: Vec(i64)
+    aligns: Vec(i64)
+    records: Vec(Record) = []
+    sigs: Vec(Sig) = []
+    /// The first holds all text of the program.
+    data: Vec(Data) = []
+    funcs: Vec(Func) = []
+    outside: Vec(Outside) = []
+    /// Fills in constants, and C's `main`: numbers of functions.
+    init: i64 = -1
+    main: i64 = -1
+    /// What the kernel is to let the program do.
+    may: i64 = 0
+    refused: Vec(Refused) = []
+}
+
+/// A function, or something else at the top, that this cannot do.
+pub struct Refused { name: str, why: str }
+
+// ---- K: expressions
+
+pub struct Node { ty: i64, kind: Kind }
+
+pub enum Op { add, sub, mul, div, rem, bit_and, bit_or, bit_xor, shl, shr }
+pub enum Cond { eq, ne, lt, le, gt, ge }
+
+/// The numbers are those of other nodes in the function, if nothing else is said. A value is a number, a pointer, or a
+/// whole struct. A place is where one lies; its type is that of what lies there. The last five are places.
+pub enum Kind {
+    /// 64 bits: a narrower number is extended as its type says. A pointer that is null, too.
+    int(u64)
+    real(f64)
+    load(i64)
+    address(i64)
+    /// The address of a function of the program, by its number, and of one of the runtime.
+    func(i64)
+    outside_func(i64)
+    /// The number from there in this type: bits are cut off, or added as the type it had says. To and from `F64` it is
+    /// rounded. Never to `BOOL`.
+    convert(i64)
+    negate(i64)
+    bit_not(i64)
+    /// Both sides and the result have one type, and what does not fit is cut off. Only the right side of a shift may have
+    /// another; it is less than the width.
+    binary(Op, i64, i64)
+    /// Both sides have one type. This, `not`, `both` and `either` give 0 or 1 as an `I32`.
+    compare(Cond, i64, i64)
+    /// These take a `BOOL`, or an `I32` that is 0 or 1. `both` and `either` get to the right side only if the left one does not decide.
+    not(i64)
+    both(i64, i64)
+    either(i64, i64)
+    choose(i64, i64, i64)
+    /// A pointer, an index, how many bytes one step is.
+    step(i64, i64, i64)
+    /// The function's number, where its arguments start in `Func.list`, how many there are.
+    call(i64, i64, i64)
+    call_outside(i64, i64, i64)
+    /// Through a pointer. Its type has the signature.
+    call_at(i64, i64, i64)
+    /// A struct or an array. In `Func.list`: so many pairs of an offset and the value there. The rest is zero.
+    build(i64, i64)
+    /// A number in `Func.locals`.
+    local(i64)
+    /// Numbers in `Unit.data` and `Unit.outside`.
+    data(i64)
+    outside(i64)
+    /// Where a pointer points.
+    at(i64)
+    /// A place in a place, so many bytes in.
+    field(i64, i64)
+    /// A variable without a name, with this value, as long as the block around lasts.
+    hold(i64)
+}
+
+// ---- K: statements
+
+pub enum Stmt {
+    /// A variable begins. It holds nothing yet, and lasts to the end of the block.
+    begin(i64)
+    /// Place, value.
+    set(i64, i64)
+    /// Place, and it is zeroed.
+    clear(i64)
+    /// For what it does. Its value is dropped.
+    run(i64)
+    block(Vec(Stmt))
+    /// Condition, if it holds, if not; whether it nearly never holds.
+    choose(i64, Vec(Stmt), Vec(Stmt), bool)
+    /// Condition or -1, body, what comes after each round.
+    loop(i64, Vec(Stmt), Vec(Stmt))
+    /// Without a case for it, nothing happens. Each case ends by itself.
+    switch(i64, Vec(Arm))
+    label(i64)
+    goto(i64)
+    /// Out of the innermost loop, and to its next round.
+    stop
+    next
+    give(i64)
+    give_nothing
+    /// Nobody gets here.
+    never
+}
+pub struct Arm { value: i64, body: Vec(Stmt) }
+
+pub fn Kind.is_place(self) -> bool {
+    match self {
+        .local(_) | .data(_) | .outside(_) | .at(_) | .field(_, _) | .hold(_) => true
+        _ => false
+    }
+}
+
+pub fn is_int(ty: i64) -> bool { ty == BOOL || ty >= I8 && ty <= U64 }
+pub fn is_signed(ty: i64) -> bool { ty >= I8 && ty <= I64 }
+
+/// The 64 bits for a number of this type, from the lowest ones of `x`.
+pub fn extended(x: u64, ty: i64) -> u64 {
+    if ty == I8 { x.wrap_i8().to_i64().wrap_u64() }
+    else if ty == I16 { x.wrap_i16().to_i64().wrap_u64() }
+    else if ty == I32 { x.wrap_i32().to_i64().wrap_u64() }
+    else if ty == U8 { x & 0xff }
+    else if ty == U16 { x & 0xffff }
+    else if ty == U32 { x & 0xffffffff }
+    else { x }
+}
+
+pub fn Unit.new() !alloc -> Unit {
+    Unit { types: Vec.filled(F64 + 1, Type.simple), sizes: [0, 1, 1, 1, 2, 4, 8, 1, 2, 4, 8, 8], aligns: [1, 1, 1, 1, 2, 4, 8, 1, 2, 4, 8, 8] }
+}
+
+pub fn Unit.is_pointer(self, ty: i64) -> bool { if let .pointer(_) = self.types[ty] { true } else { false } }
+pub fn Unit.record_of(self, ty: i64) -> Option(i64) { if let .record(r) = self.types[ty] { .some(r) } else { .none } }
+/// A struct or an array: it lies in memory and is copied as a whole.
+pub fn Unit.is_wide(self, ty: i64) -> bool {
+    match self.types[ty] { .record(_) | .array(_, _) => true, _ => false }
+}
+
+fn Unit.add_type(mut self, t: Type, size: i64, align: i64) !alloc -> i64 {
+    self.types.push(t)
+    self.sizes.push(size)
+    self.aligns.push(align)
+    self.types.len() - 1
+}
+
+pub fn Unit.add_record(mut self, name: str, outside: bool) !alloc -> i64 {
+    self.records.push(Record { name, outside })
+    self.add_type(.record(self.records.len() - 1), 0, 1)
+}
+
+/// Puts the fields one after the other, or in a union on top of each other, as C does on every system that we know.
+pub fn Unit.lay_out(mut self, ty: i64, union: bool, fields: Vec(Field)) !alloc !panic {
+    let .record(r) = self.types[ty] else { panic("no struct") }
+    let size = 0
+    let align = 1
+    let placed = fields
+    for i, f in fields {
+        let a = self.aligns[f.ty]
+        let at = if union { 0 } else { (size + a - 1) / a * a }
+        placed[i].at = at
+        size = max(size, at + self.sizes[f.ty])
+        align = max(align, a)
+    }
+    size = (size + align - 1) / align * align
+    self.records[r].fields = placed
+    self.records[r].size = size
+    self.records[r].align = align
+    self.records[r].whole = true
+    self.sizes[ty] = size
+    self.aligns[ty] = align
+}
+
+// ---- what the runtime has
+
+/// Types, variables and functions that generated code uses, as `runtime/squid.h` and the others declare them.
+/// `tests/native_read.py` has the C compiler compare the two. `LOCK` is the size of an `SqLock`.
+pub const RUNTIME = """
+    typedef struct FILE FILE;
+    typedef struct SqType SqType;
+    typedef struct SqHandle SqHandle;
+    typedef uint8_t SqUnit;
+    typedef struct { int64_t rc; } SqHdr;
+    typedef struct { SqHdr *buf; const char *ptr; int64_t len; } SqStr;
+    typedef struct { SqHdr h; int64_t str_cap; int64_t len; int64_t cap; char data[]; } SqVec;
+    typedef struct { SqHdr h; int64_t len; int64_t cap; uint64_t *index; int64_t mask; uint32_t value_at; uint32_t stride; const SqType *value; int64_t pad; char data[]; } SqMap;
+    typedef struct { SqHdr h; void (*drop)(void *, const SqType *); } SqEnv;
+    typedef struct { void (*fn)(void); SqEnv *env; } SqFn;
+    struct SqHandle { SqHdr h; void (*drop)(SqHandle *); };
+    typedef struct { SqHandle h; char lock[LOCK]; const SqType *type; int64_t pad; char value[]; } SqMutex;
+    typedef struct { const char *name; uint32_t offset; bool boxed; const SqType *type; const void *hollow; } SqField;
+    typedef struct { const char *name; int32_t n; const SqField *fields; } SqVariant;
+    struct SqType {
+        int32_t kind;
+        uint32_t size;
+        const char *name;
+        void (*retain)(const void *);
+        void (*drop)(void *);
+        bool (*eq)(const void *, const void *);
+        uint64_t (*hash)(const void *, uint64_t);
+        SqStr (*show)(const void *);
+        int32_t n;
+        const SqField *fields;
+        const SqVariant *variants;
+        const SqType *elem;
+        const SqType *value;
+        bool (*defaults)(void *, const uint64_t *given, int32_t *lack);
+    };
+    typedef struct { const char *at; const char *fn; } SqSite;
+    typedef struct { size_t len; bool locked; char data[128]; } SqLine;
+    typedef struct { const char *name; const char *at; void (*run)(void); const char *source; } SqTest;
+    typedef struct { const char *symbol; const char *name; } SqTraceName;
+    enum { SQ_UNIT, SQ_BOOL, SQ_I8, SQ_I16, SQ_I32, SQ_I64, SQ_U8, SQ_U16, SQ_U32, SQ_U64, SQ_F64, SQ_STR, SQ_PTR, SQ_HANDLE, SQ_VEC, SQ_MAP, SQ_STRUCT, SQ_ENUM, SQ_FN };
+    bool sq_threads;
+    _Thread_local const SqSite *sq_site;
+    const SqSite *sq_failed_at;
+    bool sq_rejected;
+    FILE *stdout;
+    FILE *stderr;
+    const SqType sq_t_unit;
+    const SqType sq_t_bool;
+    const SqType sq_t_i8;
+    const SqType sq_t_i16;
+    const SqType sq_t_i32;
+    const SqType sq_t_i64;
+    const SqType sq_t_u8;
+    const SqType sq_t_u16;
+    const SqType sq_t_u32;
+    const SqType sq_t_u64;
+    const SqType sq_t_f64;
+    const SqType sq_t_str;
+    const SqType sq_t_ptr;
+    const SqType sq_t_fn;
+    const SqType sq_t_handle;
+    int fflush(FILE *);
+    int fprintf(FILE *, const char *, ...);
+    void sq_vec_put(SqVec **v, const void *elem, const SqType *t, size_t size);
+    void sq_retain(SqHdr *h);
+    bool sq_release(SqHdr *h);
+    void sq_block_free(void *p, size_t n);
+    void *sq_block(size_t n);
+    void sq_free_deep(void *block, void (*free_block)(void *, const SqType *), const SqType *t);
+    _Noreturn void sq_trap(const SqSite *site, const char *what);
+    void sq_str_retain(SqStr s);
+    void sq_str_drop(SqStr s);
+    bool sq_str_eq(SqStr a, SqStr b);
+    int sq_str_cmp(SqStr a, SqStr b);
+    uint64_t sq_hash_bytes(const void *p, size_t n, uint64_t seed);
+    SqStr sq_str_room(int64_t n);
+    SqStr sq_str_concat(SqStr a, SqStr b);
+    SqStr sq_str_concat_all(int n, const SqStr *parts);
+    void sq_str_append(SqStr *s, SqStr t);
+    void sq_show_i64(SqStr *b, int64_t n);
+    void sq_show_u64(SqStr *b, uint64_t n);
+    void sq_show_f64(SqStr *b, double x);
+    void sq_show(SqStr *b, const void *p, const SqType *t, bool inner);
+    int64_t sq_vec_len(const SqVec *v);
+    void sq_vec_drop(SqVec *v, const SqType *t);
+    SqVec *sq_vec_with(int64_t cap, const SqType *t);
+    void sq_vec_own(SqVec **v, int64_t extra, const SqType *t);
+    void sq_vec_extend_part(SqVec **v, const SqVec *more, int64_t from, int64_t to, const SqType *t, const SqSite *site);
+    uint32_t sqx_bytes_u32_le(const SqVec *v, int64_t at, const SqSite *site);
+    uint64_t sqx_bytes_u64_le(const SqVec *v, int64_t at, const SqSite *site);
+    int64_t sqx_bytes_same(const SqVec *a, int64_t i, const SqVec *b, int64_t j, int64_t max, const SqSite *site);
+    void *sq_vec_at(const SqVec *v, int64_t i, uint32_t size, const SqSite *site);
+    void *sq_vec_mut(SqVec **v, int64_t i, const SqType *t, const SqSite *site);
+    void *sq_vec_data(const SqVec *v);
+    void *sq_seen_at(void *data, int64_t len, int64_t i, uint32_t size, const SqSite *site);
+    void *sq_seen_mut(SqVec **v, void **data, bool *mine, int64_t len, int64_t i, const SqType *t, const SqSite *site);
+    SqVec *sq_row(void *rows, int64_t n, int64_t at);
+    void *sq_row_at(void *data, int64_t len, int64_t i, uint32_t size, const SqSite *site, int64_t at, int64_t n, const SqSite *outer);
+    int64_t sq_row_len(int64_t len, int64_t at, int64_t n, const SqSite *outer);
+    int64_t sq_map_find(const SqMap *m, const void *key, const SqType *k);
+    int64_t sq_map_len(const SqMap *m);
+    void *sq_map_key(const SqMap *m, int64_t i);
+    void *sq_map_value(const SqMap *m, int64_t i);
+    void sq_map_drop(SqMap *m, const SqType *k, const SqType *v);
+    void *sq_map_at(const SqMap *m, const void *key, const SqType *k, const SqSite *site);
+    void *sq_map_mut(SqMap **m, const void *key, const SqType *k, const SqType *v, const SqSite *site);
+    void sq_map_set(SqMap **m, int64_t i, void *value, const SqType *k, const SqType *v);
+    void sq_fn_drop(SqFn f);
+    void sq_handle_drop(SqHandle *p);
+    bool sq_next_word(SqStr s, int64_t *at, SqStr *out);
+    bool sq_next_line(SqStr s, int64_t *at, SqStr *out);
+    bool sq_next_char(SqStr s, int64_t *at, SqStr *out);
+    bool sq_next_part(SqStr s, SqStr separator, int64_t *at, SqStr *out);
+    void sq_start(int argc, char **argv);
+    void sq_confine(void);
+    int sq_finish(int code);
+    void sq_test_fail(SqStr msg);
+    int sq_run_tests(const SqTest *tests, int n);
+    uint64_t sq_hash_u64(uint64_t x, uint64_t h);
+    int64_t sqx_str_len(SqStr s);
+    uint8_t sqx_str_byte(SqStr s, int64_t i, const SqSite *site);
+    SqStr sqx_str_part(SqStr s, int64_t from, int64_t to, const SqSite *site);
+    SqStr sqx_str_slice(SqStr s, int64_t from, int64_t to, const SqSite *site);
+    bool sqx_str_starts_with(SqStr s, SqStr p);
+    bool sqx_str_ends_with(SqStr s, SqStr p);
+    int64_t sqx_str__find(SqStr s, SqStr p, int64_t from);
+    int64_t sqx_str__find_last(SqStr s, SqStr p);
+    SqStr sqx_str_trim_start(SqStr s);
+    SqStr sqx_str_trim_end(SqStr s);
+    SqStr sqx_str_trim(SqStr s);
+    int64_t sqx_str__char_len(SqStr s, int64_t i);
+    uint32_t sqx_str_code_at(SqStr s, int64_t i, const SqSite *site);
+    int64_t sqx_str_count_chars(SqStr s);
+    SqStr sqx_str_replace(SqStr s, SqStr p, SqStr with);
+    SqStr sqx_str_repeat(SqStr s, int64_t times, const SqSite *site);
+    SqStr sqx_str_upper(SqStr s);
+    SqStr sqx_str_lower(SqStr s);
+    bool sqx_str__parse_int(SqStr s, int64_t *out);
+    bool sqx_str__is_uint(SqStr s);
+    uint64_t sqx_str__uint(SqStr s);
+    bool sqx_str__is_float(SqStr s);
+    double sqx_str__float(SqStr s);
+    SqStr sqx_str_from_code(uint32_t c);
+    int64_t sqx_i64_wrapping_add(int64_t a, int64_t b);
+    int64_t sqx_i64_wrapping_sub(int64_t a, int64_t b);
+    int64_t sqx_i64_wrapping_mul(int64_t a, int64_t b);
+    uint64_t sqx_u64_wrapping_add(uint64_t a, uint64_t b);
+    uint64_t sqx_u64_wrapping_sub(uint64_t a, uint64_t b);
+    uint64_t sqx_u64_wrapping_mul(uint64_t a, uint64_t b);
+    uint32_t sqx_u32_wrapping_add(uint32_t a, uint32_t b);
+    uint32_t sqx_u32_wrapping_sub(uint32_t a, uint32_t b);
+    uint32_t sqx_u32_wrapping_mul(uint32_t a, uint32_t b);
+    int64_t sqx_u64_count_ones(uint64_t a);
+    int64_t sqx_u64_leading_zeros(uint64_t a);
+    int64_t sqx_u64_trailing_zeros(uint64_t a);
+    SqStr sqx_u64_to_hex(uint64_t n);
+    double sqx_f64_pow(double x, double y);
+    double sqx_f64_atan2(double y, double x);
+    double sqx_f64_rem(double x, double y);
+    bool sqx_f64_is_finite(double x);
+    uint64_t sqx_f64_to_bits(double x);
+    double sqx_f64_from_bits(uint64_t n);
+    SqStr sqx_f64_to_fixed(double x, int64_t digits);
+    bool sq_vec_eq(const SqVec *a, const SqVec *b, const SqType *t);
+    uint64_t sq_vec_hash(const SqVec *v, const SqType *t, uint64_t h);
+    SqVec *sqx_str_words(SqStr s);
+    SqVec *sqx_str_lines(SqStr s);
+    SqVec *sqx_str_bytes(SqStr s);
+    bool sqx__utf8_ok(SqVec *v);
+    SqStr sqx__from_bytes(SqVec *v);
+    SqStr sqx_str_from_utf8_lossy(SqVec *v);
+    int64_t sqx_Vec_len(SqVec *v, const SqType *t);
+    SqVec *sqx_Vec_filled(int64_t n, const void *x, const SqType *t, const SqSite *site);
+    void sqx_Vec_clear(SqVec **v, const SqType *t);
+    void sqx_Vec_truncate(SqVec **v, int64_t n, const SqType *t);
+    void sqx_Vec_reserve(SqVec **v, int64_t n, const SqType *t, const SqSite *site);
+    void sqx_Vec_insert(SqVec **v, int64_t i, void *x, const SqType *t, const SqSite *site);
+    void sqx_Vec_remove(void *out, SqVec **v, int64_t i, const SqType *t, const SqSite *site);
+    void sqx_Vec_swap(SqVec **v, int64_t i, int64_t j, const SqType *t, const SqSite *site);
+    void sqx_Vec_extend(SqVec **v, SqVec *more, const SqType *t);
+    SqVec *sqx_Vec_slice(SqVec *v, int64_t from, int64_t to, const SqType *t, const SqSite *site);
+    void sqx_Vec_reverse(SqVec **v, const SqType *t);
+    void sqx_Vec__reorder(SqVec **v, SqVec *order, const SqType *t);
+    bool sqx__plain(SqVec *all, const SqType *t);
+    void sqx__exchange(SqVec **a, SqVec **b, const SqType *t);
+    SqVec *sqx__order_by(SqVec *keys, const SqType *t);
+    void sqx_Vec_sort(SqVec **v, const SqType *t);
+    int64_t sqx_HashMap__slot(SqMap *m, const void *key, const SqType *k, const SqType *v);
+    void sqx_HashMap__value(void *out, SqMap *m, int64_t s, const SqType *k, const SqType *v);
+    void sqx_HashMap__take(void *out, SqMap **mp, int64_t s, const SqType *k, const SqType *v);
+    bool sq_map_eq(const SqMap *a, const SqMap *b, const SqType *k, const SqType *v);
+    SqMap *sqx_HashMap_new(const SqType *k, const SqType *v);
+    int64_t sqx_HashMap_len(SqMap *m, const SqType *k, const SqType *v);
+    void sqx_HashMap_insert(SqMap **m, void *key, void *value, const SqType *k, const SqType *v);
+    bool sqx_HashMap_contains(SqMap *m, const void *key, const SqType *k, const SqType *v);
+    void sqx_HashMap_clear(SqMap **m, const SqType *k, const SqType *v);
+    void sqx_write(SqStr s);
+    void sqx_line_str(SqLine *b, SqStr s);
+    void sqx_line_i64(SqLine *b, int64_t n);
+    void sqx_line_u64(SqLine *b, uint64_t n);
+    void sqx_line_f64(SqLine *b, double x);
+    void sqx_line_bool(SqLine *b, bool x);
+    void sqx_line_end(SqLine *b);
+    void sqx_print(const void *x, const SqType *t);
+    void sqx_eprint(const void *x, const SqType *t);
+    _Noreturn void sqx_panic(SqStr s, const SqSite *site);
+    _Noreturn void sqx_panic_above(SqStr s);
+    void sq_leaks_from_here(void);
+    void sq_draw(void *p, const SqType *t, int depth);
+    void sq_input(const char *name, const void *p, const SqType *t);
+    void sq_record(void);
+    SqVec *sqx_env_args(void);
+    SqStr sqx_env_program(void);
+    SqMap *sqx_env_all(void);
+    bool sqx_env__get(SqStr name, SqStr *out);
+    SqStr sqx_env__cwd(void);
+    int64_t sqx_fs__kind(int32_t e);
+    SqStr sqx_fs__reason(int32_t e);
+    SqHandle *sqx_fs__file(SqStr path, int64_t mode, int32_t *e);
+    int32_t sqx_fs__read(SqHandle *h, int64_t limit, bool line, SqVec **out);
+    int32_t sqx_fs__write(SqHandle *h, SqVec *v);
+    int32_t sqx_fs__seek(SqHandle *h, int64_t to);
+    int32_t sqx_fs__sync(SqHandle *h);
+    int32_t sqx_fs__store(SqStr path, SqVec *v, bool append);
+    int32_t sqx_fs__atomic(SqStr path, SqVec *v);
+    int32_t sqx_fs__stat(SqStr path, int64_t *size, double *time, int64_t *kind);
+    int32_t sqx_fs__tree(SqStr path, int64_t mode, SqVec **out);
+    int32_t sqx_fs__path(SqStr path, SqStr other, int64_t op, SqStr *out);
+    bool sqx_fs_is_executable(SqStr path);
+    SqHandle *sqx_fs__wait_lock(SqStr path, int64_t ms, int32_t *e);
+    SqHandle *sqx_fs__lock(SqStr path, int32_t *e);
+    SqVec *sqx_gzip_compress(SqVec *data);
+    int64_t sqx_gzip__unpack(SqVec *data, int64_t limit, SqVec **result);
+    bool sqx_hash_constant_time_eq(SqVec *a, SqVec *b);
+    SqVec *sqx_hash_sha256(SqVec *data);
+    SqVec *sqx_hash_sha1(SqVec *data);
+    SqStr sqx_net__message(int64_t);
+    SqStr sqx_http__message(int64_t e);
+    int64_t sqx_http__send(SqStr url, SqStr method, SqVec *headers, SqVec *body, double timeout, bool follow, int64_t limit, SqVec **fields, SqVec **data, SqStr *message, const SqType *t);
+    SqHandle *sqx_http__reply(int64_t status, SqVec *fields, SqVec *body, const SqType *t);
+    SqHandle *sqx_http__reply_takeover(int64_t status, SqVec *fields, SqHandle *takeover, const SqType *t);
+    SqHandle *sqx_http__listen(SqStr host, int64_t *port, int64_t threads, int64_t limit, double idle, int64_t *code);
+    void sqx_http__stop(SqHandle *h);
+    bool sqx_http__stream_wait(SqHandle *h, double seconds);
+    int64_t sqx_http__stream_write(SqHandle *h, SqVec *bytes);
+    SqHandle *sqx_http__stream(SqFn fn);
+    int64_t sqx_http__run(SqHandle *h, SqVec *fields, SqFn handler, const SqType *t);
+    bool sqx_io__read(bool line, int64_t max, SqVec **out);
+    bool sqx_io_is_ready(void);
+    bool sqx_io_write_bytes(SqVec *v);
+    bool sqx_io_write_error(SqVec *v);
+    bool sqx_io_flush(void);
+    bool sqx_io_write_pipe(SqVec *v);
+    bool sqx_io_is_terminal(void);
+    int64_t sqx_json__decode(SqStr text, SqVec **out, SqStr *msg, SqStr *path, const SqType *t);
+    SqStr sqx_json__encode(const void *p, bool pretty, const SqType *t);
+    SqStr sqx_native_compile(SqStr dir, SqStr code, SqVec *flags, SqVec *libs);
+    SqHandle *sqx_net__open(SqStr host, int64_t *port, double timeout, bool server, int64_t *code, SqStr *peer);
+    SqHandle *sqx_net__tls(SqStr host, int64_t port, double timeout, SqStr ca, SqStr server, int64_t *code, SqStr *peer, SqStr *error);
+    SqHandle *sqx_net__accept(SqHandle *h, int64_t *code, SqStr *peer);
+    int64_t sqx_net__timeout(SqHandle *h, double seconds);
+    int64_t sqx_net__close(SqHandle *h);
+    int64_t sqx_net__read(SqHandle *h, int64_t limit, SqVec **data);
+    int64_t sqx_net__line(SqHandle *h, int64_t limit, SqStr *line);
+    int64_t sqx_net__write(SqHandle *h, SqVec *data);
+    SqHandle *sqx_postgres__open(SqStr url, int64_t connections, double wait, double timeout, bool prepared, SqStr *code, SqStr *msg);
+    bool sqx_postgres__run(SqHandle *h, SqStr sql, SqVec *params, int64_t mode, SqVec **rows, int64_t *changed, SqStr *code, SqStr *msg, const SqType *param_t, const SqType *row_t);
+    int64_t sqx_postgres__tx_begin(SqHandle *h, SqStr *sql_out, SqStr *code, SqStr *msg);
+    bool sqx_postgres__tx_commit(SqHandle *h, int64_t depth, SqStr *code, SqStr *msg);
+    void sqx_postgres__tx_rollback(SqHandle *h, int64_t depth);
+    SqHandle *sqx_postgres__listen(SqHandle *h, SqStr channel, SqStr *code, SqStr *msg);
+    int64_t sqx_postgres__next(SqHandle *h, double seconds, SqStr *payload, SqStr *code, SqStr *msg);
+    int64_t sqx_proc_pid(void);
+    _Noreturn void sqx_proc_exit(int64_t code);
+    int32_t sqx_proc__replace(SqVec *argv);
+    bool sqx_proc__timeout(int32_t e);
+    SqStr sqx_proc__reason(int32_t e);
+    bool sqx_proc_catch_stop(void);
+    bool sqx_proc_stopping(void);
+    bool sqx_proc_wait_stop(double seconds);
+    int32_t sqx_proc__run(SqVec *argv, SqVec *vars, bool change, SqStr cwd, SqStr input, double timeout, bool lines, SqFn callback, int64_t *code, SqVec **out, SqVec **err);
+    int32_t sqx_proc__attach(SqVec *argv, SqVec *vars, bool change, SqStr cwd, bool filter, SqFn f, int64_t *code, int64_t *sig);
+    bool sqx_rand__word(uint64_t *seed);
+    SqVec *sqx_rand_bytes(int64_t n);
+    SqHandle *sqx_sqlite__open(SqStr path, int64_t *code, SqStr *msg);
+    void sqx_sqlite__lock(SqHandle *h);
+    void sqx_sqlite__unlock(SqHandle *h);
+    int64_t sqx_sqlite__id(SqHandle *h);
+    int64_t sqx_sqlite__run(SqHandle *h, SqStr sql, SqVec *params, int64_t mode, SqVec **rows, int64_t *changed, SqStr *msg, const SqType *param, const SqType *t);
+    SqHandle *sqx_task__mutex(void *x, const SqType *t);
+    void sqx_task__lock(SqHandle *h, const SqSite *site);
+    void sqx_task__unlock(SqHandle *h);
+    SqHandle *sqx_task__spawn(SqFn f, const SqSite *site);
+    void sqx_task__join(SqHandle *h, const SqSite *site);
+    int64_t sqx_task_cores(void);
+    SqHandle *sqx_task__channel(int64_t room, SqVec *shape, const SqType *t);
+    bool sqx_task__send(SqHandle *h, const void *x, const SqType *t);
+    bool sqx_task__receive(SqHandle *h, double seconds, SqVec **out, const SqType *t);
+    void sqx_task__close(SqHandle *h);
+    SqHandle *sqx_task__event(void);
+    void sqx_task__set(SqHandle *h);
+    bool sqx_task__wait(SqHandle *h, double seconds);
+    bool sqx_term_full_screen(void);
+    bool sqx_term__begin(void);
+    bool sqx_term__end(void);
+    bool sqx_term__size(int64_t *w, int64_t *h);
+    bool sqx_term_resized(void);
+    bool sqx_term__read(int64_t ms, SqVec **out);
+    double sqx_time_now(void);
+    double sqx_time_monotonic(void);
+    int64_t sqx_time_now_ms(void);
+    void sqx_time_sleep(double seconds);
+    SqHandle *sqx_ws__connect_tcp(SqStr host, int64_t port, double timeout, SqStr *err);
+    SqVec *sqx_ws__random(int64_t n);
+    void sqx_ws__read_lock(SqHandle *h);
+    void sqx_ws__read_unlock(SqHandle *h);
+    void sqx_ws__write_lock(SqHandle *h);
+    void sqx_ws__shutdown(SqHandle *h);
+    void sqx_ws__connected(SqHandle *h);
+    void sqx_ws__read_begin(SqHandle *h);
+    void sqx_ws__drop_rest(SqHandle *h);
+    void sqx_ws__in_message(SqHandle *h, bool yes);
+    bool sqx_ws__set_timeout(SqHandle *h, double seconds);
+    int64_t sqx_ws__flags(SqHandle *h);
+    bool sqx_ws__late(SqHandle *h);
+    void sqx_ws__mark_close_received(SqHandle *h);
+    void sqx_ws__mark_failed(SqHandle *h);
+    int64_t sqx_ws__buf_available(SqHandle *h);
+    bool sqx_ws__buf_take(SqHandle *h, int64_t n, SqVec **out);
+    int64_t sqx_ws__buf_find_head(SqHandle *h, int64_t limit);
+    void sqx_ws__mask_in_place(SqVec **data, SqVec *mask);
+    void sqx_ws__append_masked(SqVec **out, SqVec *payload, SqVec *mask);
+    bool sqx_ws__send_close(SqHandle *h, SqVec *frame, SqStr *err);
+    void sqx_ws__pong(SqHandle *h, SqVec *frame);
+    void sqx_ws__write_unlock(SqHandle *h);
+    bool sqx_ws__raw_write(SqHandle *h, SqVec *data, SqStr *err);
+    int64_t sqx_ws__raw_fill(SqHandle *h, SqStr *err);
+    void sqx_ws__linger(SqHandle *h, bool reading);
+    SqHandle *sqx_ws__connect_tls(SqStr url, double timeout, SqStr ca, SqStr *err);
+    SqHandle *sqx_ws__takeover(double ping_every, double ping_timeout, SqFn fn);
+    double sqx_f64_abs(double x);
+    double sqx_f64_floor(double x);
+    double sqx_f64_ceil(double x);
+    double sqx_f64_round(double x);
+    double sqx_f64_trunc(double x);
+    double sqx_f64_sqrt(double x);
+    double sqx_f64_exp(double x);
+    double sqx_f64_ln(double x);
+    double sqx_f64_log2(double x);
+    double sqx_f64_log10(double x);
+    double sqx_f64_sin(double x);
+    double sqx_f64_cos(double x);
+    double sqx_f64_tan(double x);
+    double sqx_f64_asin(double x);
+    double sqx_f64_acos(double x);
+    double sqx_f64_atan(double x);
+    void sqx__search_reserve(SqStr *out, int64_t n);
+    bool sqx__search_parallel(void);
+    int64_t sqx__search_filter(SqStr s, int64_t i, SqVec *sets, const SqSite *site);
+    int64_t sqx__search_scan(SqStr s, int64_t i, SqVec *first, const SqSite *site);
+    """
+
+/// Those that `squid.h` makes with macros, one for each type of number.
+pub fn arithmetic() !alloc -> str {
+    let out = ""
+    for name in ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"] {
+        let t = if name.starts_with("u") { "u" } else { "" } + "int" + name[1..] + "_t"
+        for op in ["add", "sub", "mul", "div", "rem"] { out += "${t} sq_${op}_${name}(${t} a, ${t} b, const SqSite *s);\n" }
+        for op in ["shl", "shr"] { out += "${t} sq_${op}_${name}(${t} a, uint64_t b, const SqSite *s);\n" }
+        if name.starts_with("i") { out += "${t} sq_neg_${name}(${t} a, const SqSite *s);\n" }
+        out += "${t} sq_to_${name}_s(int64_t x, const SqSite *s);\n${t} sq_to_${name}_u(uint64_t x, const SqSite *s);\n"
+        out += "${t} sq_to_${name}_f(double x, const SqSite *s);\n"
+    }
+    out
+}
+
+/// The size of an `SqLock` on a Mac.
+const LOCK = "112"
+
+// ---- reading: tokens
+
+const END = 0
+const NUMBER = 1
+const REAL = 2
+const TEXT = 3
+// What is one character is its own number. These are more.
+const ARROW = 128
+const SHL = 129
+const SHR = 130
+const AND_AND = 131
+const OR_OR = 132
+const EQ = 133
+const NE = 134
+const LE = 135
+const GE = 136
+const INC = 137
+const DOTS = 138
+/// Where words begin. The first ones are those of `WORDS`.
+const WORD = 256
+const WORDS = [
+    "struct", "union", "enum", "typedef", "static", "const", "inline", "extern", "_Noreturn", "_Thread_local",
+    "SQ_DEF", "SQ_MINE", "SQ_ENTRY", "SQ_BY_VALUE", "SQ_UNUSED", "__asm__", "SQ_SYMBOL",
+    "if", "else", "for", "switch", "case", "break", "continue", "return", "goto",
+    "sizeof", "offsetof", "SQ_UNLIKELY", "__builtin_unreachable", "memset", "sqx_Vec_push",
+    "void", "main", "init_constants", "sq_trace_names", "sq_may", "?"
+]
+const W_STRUCT = 256
+const W_UNION = 257
+const W_ENUM = 258
+const W_TYPEDEF = 259
+const W_STATIC = 260
+const W_CONST = 261
+const W_INLINE = 262
+const W_EXTERN = 263
+const W_NORETURN = 264
+const W_THREAD = 265
+const W_DEF = 266
+const W_MINE = 267
+const W_ENTRY = 268
+const W_BY_VALUE = 269
+const W_UNUSED = 270
+const W_ASM = 271
+const W_SYMBOL = 272
+const W_IF = 273
+const W_ELSE = 274
+const W_FOR = 275
+const W_SWITCH = 276
+const W_CASE = 277
+const W_BREAK = 278
+const W_CONTINUE = 279
+const W_RETURN = 280
+const W_GOTO = 281
+const W_SIZEOF = 282
+const W_OFFSETOF = 283
+const W_UNLIKELY = 284
+const W_UNREACHABLE = 285
+const W_MEMSET = 286
+const W_PUSH = 287
+const W_VOID = 288
+const W_MAIN = 289
+const W_INIT = 290
+const W_TRACE_NAMES = 291
+const W_MAY = 292
+/// No word at all: what stands in for one where none was found.
+const W_NONE = 293
+
+struct Token { kind: i64, from: i64, to: i64 }
+
+/// What a word means outside of functions.
+enum Meaning {
+    unknown
+    ty(i64)
+    number(u64, i64)
+    nan
+    symbol(Symbol)
+}
+
+struct Bound { word: i64, before: i64 }
+struct Name { word: i64, number: i64, seen: bool }
+
+struct Reader {
+    u: Unit
+    code: str
+    /// Where the next token begins.
+    pos: i64 = 0
+    /// Those of one declaration or function, and where the reading is.
+    tokens: Vec(Token) = []
+    i: i64 = 0
+    words: HashMap(str, i64) = HashMap.new()
+    /// By word, without the 256.
+    meanings: Vec(Meaning) = []
+    /// The type of `struct NAME`, or -1.
+    tags: Vec(i64) = []
+    /// The variable that has this name here, or -1.
+    locals: Vec(i64) = []
+    bound: Vec(Bound) = []
+    /// The type of a pointer to each type, or -1.
+    pointers: Vec(i64) = []
+    /// Record and word to the field's number.
+    members: HashMap(i64, i64) = HashMap.new()
+    texts: HashMap(str, i64) = HashMap.new()
+    /// The types of `Unit.data`, and of pointers to functions by signature, or -1.
+    types_of_data: Vec(i64) = [CHAR]
+    func_types: Vec(i64) = []
+    f: Func
+    labels: Vec(Name) = []
+    /// Nodes that wait for the call or the struct that they belong to.
+    pending: Vec(i64) = []
+    /// How many loops are around, and whether a `switch` is nearer.
+    loops: i64 = 0
+    in_case: bool = false
+    /// This is the runtime's side.
+    outer: bool = false
+    why: str = ""
+}
+
+/// Reads what `codegen.sq` writes, from `// types` on.
+pub fn read(code: str) !alloc !panic -> Unit {
+    let r = Reader { u: Unit.new(), code: RUNTIME.replace("LOCK", LOCK) + arithmetic(), f: Func { name: "", sig: -1 } }
+    for w in WORDS { let _ = r.word(w) }
+    r.pointers = Vec.filled(r.u.types.len(), -1)
+    r.define("void", .ty(VOID))
+    r.define("bool", .ty(BOOL))
+    r.define("char", .ty(CHAR))
+    r.define("int", .ty(I32))
+    r.define("double", .ty(F64))
+    r.define("int8_t", .ty(I8))
+    r.define("int16_t", .ty(I16))
+    r.define("int32_t", .ty(I32))
+    r.define("int64_t", .ty(I64))
+    r.define("uint8_t", .ty(U8))
+    r.define("uint16_t", .ty(U16))
+    r.define("uint32_t", .ty(U32))
+    r.define("uint64_t", .ty(U64))
+    r.define("size_t", .ty(U64))
+    r.define("true", .number(1, I32))
+    r.define("false", .number(0, I32))
+    r.define("INT64_MIN", .number(0x8000000000000000, I64))
+    r.define("NAN", .nan)
+    r.u.data.push(Data { name: "text", size: 0, align: 1 })
+    r.outer = true
+    r.all()
+    for x in r.u.refused { panic("the runtime: ${x.why}") }
+    r.outer = false
+    r.code = code
+    r.pos = 0
+    r.all()
+    r.u.data[0].size = r.u.data[0].bytes.len()
+    for f in r.u.funcs { if !f.whole { r.u.refused.push(Refused { name: f.name, why: "it has no body" }) } }
+    r.u
+}
+
+fn Reader.word(mut self, w: str) !alloc -> i64 {
+    if let .some(n) = self.words.get(w) { return n }
+    let n = self.words.len() + WORD
+    self.words[w] = n
+    self.meanings.push(.unknown)
+    self.tags.push(-1)
+    self.locals.push(-1)
+    n
+}
+
+fn Reader.define(mut self, w: str, m: Meaning) !alloc {
+    let n = self.word(w)
+    self.meanings[n - WORD] = m
+}
+
+fn letter(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' }
+fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Cuts the next declaration or function into tokens. False at the end.
+fn Reader.item(mut self) !alloc -> bool {
+    self.tokens.clear()
+    self.i = 0
+    let code = self.code
+    let n = code.len()
+    let i = self.pos
+    let depth = 0
+    let body = false
+    let last = END
+    while i < n {
+        let c = code.byte(i)
+        if c <= 32 {
+            i += 1
+            continue
+        }
+        let from = i
+        let kind = c.to_i64()
+        i += 1
+        if letter(c) {
+            while i < n && (letter(code.byte(i)) || digit(code.byte(i))) { i += 1 }
+            kind = self.word(code[from..i])
+        } else if digit(c) {
+            kind = NUMBER
+            if c == '0' && i < n && code.byte(i) == 'x' {
+                i += 1
+                while i < n {
+                    let d = code.byte(i)
+                    if d == 'p' || d == '.' { kind = REAL }
+                    if !(letter(d) || digit(d) || d == '.' || (d == '-' || d == '+') && code.byte(i - 1) == 'p') { break }
+                    i += 1
+                }
+            } else {
+                while i < n && (digit(code.byte(i)) || letter(code.byte(i)) || code.byte(i) == '.') { i += 1 }
+            }
+        } else if c == '"' {
+            kind = TEXT
+            while i < n && code.byte(i) != '"' { i += if code.byte(i) == '\\' { 2 } else { 1 } }
+            i += 1
+        } else {
+            let d: u8 = if i < n { code.byte(i) } else { 0 }
+            if c == '/' && d == '/' {
+                i = code.find_from("\n", i) ?? n
+                continue
+            }
+            let two = if c == '-' && d == '>' { ARROW }
+            else if c == '<' && d == '<' { SHL }
+            else if c == '>' && d == '>' { SHR }
+            else if c == '&' && d == '&' { AND_AND }
+            else if c == '|' && d == '|' { OR_OR }
+            else if c == '=' && d == '=' { EQ }
+            else if c == '!' && d == '=' { NE }
+            else if c == '<' && d == '=' { LE }
+            else if c == '>' && d == '=' { GE }
+            else if c == '+' && d == '+' { INC }
+            else if c == '.' && d == '.' && i + 1 < n && code.byte(i + 1) == '.' { DOTS }
+            else { 0 }
+            if two != 0 {
+                kind = two
+                i += if two == DOTS { 2 } else { 1 }
+            }
+        }
+        self.tokens.push(Token { kind, from, to: i })
+        if kind == '{' || kind == '(' {
+            if kind == '{' && depth == 0 { body = last == ')' }
+            depth += 1
+        }
+        if kind == '}' || kind == ')' { depth -= 1 }
+        if depth == 0 && (kind == ';' || kind == '}' && body) { break }
+        last = kind
+    }
+    self.pos = i
+    let any = !self.tokens.is_empty()
+    self.tokens.push(Token { kind: END, from: i, to: i })
+    any
+}
+
+fn Reader.kind(self) -> i64 { self.tokens[self.i].kind }
+fn Reader.after(self, n: i64) -> i64 { self.tokens[min(self.i + n, self.tokens.len() - 1)].kind }
+fn Reader.text(self, i: i64) -> str { self.code[self.tokens[i].from..self.tokens[i].to] }
+
+fn Reader.skip(mut self, kind: i64) -> bool {
+    if self.tokens[self.i].kind != kind { return false }
+    self.i += 1
+    true
+}
+
+fn Reader.want(mut self, kind: i64) !alloc {
+    if !self.skip(kind) { let _ = self.refuse("something else was expected") }
+}
+
+/// Gives up on this declaration or function: from here on there are no more tokens. Gives the node that means nothing.
+fn Reader.refuse(mut self, why: str) !alloc -> i64 {
+    if self.why == "" {
+        let at = self.tokens[self.i].from
+        let from = max(0, at - 50)
+        let to = min(self.code.len(), at + 40)
+        while !self.code.is_boundary(from) { from -= 1 }
+        while !self.code.is_boundary(to) { to += 1 }
+        self.why = "${why}: ${self.code[from..at]} >>> ${self.code[at..to]}".replace("\n", " ")
+    }
+    self.i = self.tokens.len() - 1
+    0
+}
+
+/// The word that must be here.
+fn Reader.name(mut self) !alloc -> i64 {
+    let k = self.kind()
+    if k < WORD { return self.refuse("a name was expected") + W_NONE }
+    self.i += 1
+    k
+}
+
+// ---- reading: types
+
+fn Reader.pointer(mut self, to: i64) !alloc -> i64 {
+    while self.pointers.len() < self.u.types.len() { self.pointers.push(-1) }
+    if self.pointers[to] >= 0 { return self.pointers[to] }
+    let p = self.u.add_type(.pointer(to), 8, 8)
+    self.pointers[to] = p
+    p
+}
+
+fn Reader.tagged(mut self, word: i64) !alloc -> i64 {
+    let t = self.tags[word - WORD]
+    if t >= 0 { return t }
+    let n = self.u.add_record(self.spelled(word), self.outer)
+    self.tags[word - WORD] = n
+    n
+}
+
+/// The word that has just been read.
+fn Reader.spelled(self, _word: i64) -> str { self.text(self.i - 1) }
+
+fn Reader.starts_type(self, n: i64) -> bool {
+    let k = self.after(n)
+    if k == W_STRUCT || k == W_CONST { return true }
+    if k < WORD || self.locals[k - WORD] >= 0 { return false }
+    match self.meanings[k - WORD] { .ty(_) => true, _ => false }
+}
+
+/// `const T *const *`, and also `T (*)(A, B)`.
+fn Reader.ty(mut self) !alloc !panic -> i64 {
+    while self.skip(W_CONST) {}
+    let t = VOID
+    if self.skip(W_STRUCT) {
+        let w = self.name()
+        t = self.tagged(w)
+    } else {
+        let w = self.name()
+        if let .ty(x) = self.meanings[w - WORD] { t = x } else { return self.refuse("not a type") }
+    }
+    t = self.stars(t)
+    if self.kind() == '(' && self.after(1) == '*' && self.after(2) == ')' {
+        self.i += 3
+        return self.signature_of(t)
+    }
+    t
+}
+
+fn Reader.stars(mut self, base: i64) !alloc -> i64 {
+    let t = base
+    while true {
+        if self.skip('*') { t = self.pointer(t) } else if !self.skip(W_CONST) { return t }
+    }
+}
+
+/// The type of a pointer to a function, from its parameters on.
+fn Reader.signature_of(mut self, result: i64) !alloc !panic -> i64 {
+    let s = self.params(result, false)
+    let f = self.u.add_type(.func(s), 0, 1)
+    self.pointer(f)
+}
+
+/// `(A, B b)`: the number of the signature. With `keep` they become variables of the function.
+fn Reader.params(mut self, result: i64, keep: bool) !alloc !panic -> i64 {
+    let s = Sig { params: [], result }
+    self.want('(')
+    if self.kind() == W_VOID && self.after(1) == ')' { self.i += 1 }
+    while self.kind() != ')' && self.kind() != END {
+        if self.skip(DOTS) {
+            s.open = true
+            break
+        }
+        let t = self.ty()
+        if self.kind() == '(' && self.after(1) == '*' {
+            self.i += 2
+            let _ = self.name()
+            self.want(')')
+            t = self.signature_of(t)
+        } else if self.kind() >= WORD && self.kind() != W_UNUSED {
+            let w = self.name()
+            if keep { let _ = self.local(w, t) }
+        } else if keep {
+            let _ = self.refuse("a parameter without a name")
+        }
+        let _ = self.skip(W_UNUSED)
+        s.params.push(t)
+        if !self.skip(',') { break }
+    }
+    self.want(')')
+    self.u.sigs.push(s)
+    self.u.sigs.len() - 1
+}
+
+/// `{ int32_t tag; union { ... } u; }` into the struct `ty`.
+fn Reader.fields(mut self, ty: i64, union: bool) !alloc !panic {
+    let fields: Vec(Field) = []
+    let words: Vec(i64) = []
+    self.want('{')
+    while self.kind() != '}' && self.kind() != END {
+        let t = VOID
+        if (self.kind() == W_STRUCT || self.kind() == W_UNION) && self.after(1) == '{' {
+            let inner_union = self.kind() == W_UNION
+            self.i += 1
+            t = self.u.add_record("", self.outer)
+            self.fields(t, inner_union)
+        } else {
+            t = self.ty()
+        }
+        let w = W_VOID
+        if self.kind() == '(' && self.after(1) == '*' {
+            self.i += 2
+            w = self.name()
+            self.want(')')
+            let f = self.spelled_before()
+            t = self.signature_of(t)
+            fields.push(Field { name: f, at: 0, ty: t })
+        } else {
+            w = self.name()
+            let f = self.spelled(w)
+            t = self.maybe_array(t)
+            fields.push(Field { name: f, at: 0, ty: t })
+        }
+        words.push(w)
+        if let .record(r) = self.u.types[t] && !self.u.records[r].whole { let _ = self.refuse("a struct that is not known yet") }
+        self.want(';')
+    }
+    self.want('}')
+    if self.why != "" { return }
+    let .record(r) = self.u.types[ty] else { return }
+    for i, w in words { self.members[r << 32 | w] = i }
+    self.u.lay_out(ty, union, fields)
+}
+
+/// The word before the bracket that has just been read.
+fn Reader.spelled_before(self) -> str { self.text(self.i - 2) }
+
+/// `[16]`, `[]` or nothing.
+fn Reader.maybe_array(mut self, t: i64) !alloc -> i64 {
+    if !self.skip('[') { return t }
+    let n = 0
+    if self.kind() == NUMBER {
+        n = self.text(self.i).to_i64() ?? 0
+        self.i += 1
+    }
+    self.want(']')
+    self.u.add_type(.array(t, n), n * self.u.sizes[t], self.u.aligns[t])
+}
+
+// ---- reading: what stands at the top
+
+fn Reader.all(mut self) !alloc !panic {
+    while self.item() {
+        self.why = ""
+        self.bound.clear()
+        self.labels.clear()
+        self.pending.clear()
+        self.loops = 0
+        self.in_case = false
+        self.f = Func { name: "", sig: -1, nodes: [Node { ty: I32, kind: .int(0) }] }
+        self.top()
+        if self.why == "" && self.kind() != END { let _ = self.refuse("something more") }
+        // Names of variables end with the function.
+        self.unbind(0)
+        if self.why != "" {
+            let name = if self.f.name != "" { self.f.name } else { "declaration" }
+            self.u.refused.push(Refused { name, why: self.why })
+        }
+    }
+}
+
+fn Reader.top(mut self) !alloc !panic {
+    if self.skip(W_TYPEDEF) {
+        if self.kind() == W_STRUCT && self.after(1) == '{' {
+            self.i += 1
+            let t = self.u.add_record("", self.outer)
+            self.fields(t, false)
+            let w = self.name()
+            if let .record(r) = self.u.types[t] { self.u.records[r].name = self.spelled(w) }
+            self.meanings[w - WORD] = .ty(t)
+        } else {
+            let t = self.ty()
+            let w = self.name()
+            self.meanings[w - WORD] = .ty(t)
+        }
+        self.want(';')
+        return
+    }
+    if self.kind() == W_STRUCT && self.after(2) == '{' {
+        self.i += 1
+        let w = self.name()
+        let t = self.tagged(w)
+        self.fields(t, false)
+        self.want(';')
+        return
+    }
+    if self.skip(W_ENUM) {
+        self.want('{')
+        let n = 0
+        while self.kind() >= WORD {
+            let w = self.name()
+            self.meanings[w - WORD] = .number(n.to_u64(), I32)
+            n += 1
+            let _ = self.skip(',')
+        }
+        self.want('}')
+        self.want(';')
+        return
+    }
+    let is_const = false
+    let never = false
+    let foreign = false
+    let own = false
+    while true {
+        let k = self.kind()
+        if k == W_CONST { is_const = true }
+        else if k == W_NORETURN { never = true }
+        else if k == W_EXTERN { foreign = true }
+        else if k == W_THREAD { own = true }
+        else if k == W_MINE { self.f.apart = .yes }
+        else if k == W_ENTRY { self.f.apart = .first }
+        else if !(k == W_STATIC || k == W_INLINE || k == W_DEF || k == W_BY_VALUE) { break }
+        self.i += 1
+    }
+    let t = self.ty()
+    let w = self.name()
+    let name = self.spelled(w)
+    if self.kind() == '(' {
+        self.function(t, w, name, never, foreign)
+        return
+    }
+    if self.outer {
+        self.want(';')
+        self.u.outside.push(Outside { name, ty: t, sig: -1, own })
+        self.meanings[w - WORD] = .symbol(.outside(self.u.outside.len() - 1))
+        return
+    }
+    if w == W_TRACE_NAMES {
+        self.trace_names()
+        return
+    }
+    self.f.name = name
+    let ty = self.maybe_array(t)
+    let bytes: Vec(u8) = []
+    let fixes: Vec(Fix) = []
+    let given = false
+    if self.skip('=') {
+        given = true
+        let v = 0
+        if self.kind() == '{' {
+            let room = if let .array(e, 0) = self.u.types[ty] { e } else { -1 }
+            v = self.build(ty)
+            // An array without a number is as long as what it gets.
+            if room >= 0 { ty = self.f.nodes[v].ty }
+        } else {
+            let x = self.expression()
+            v = self.convert(x, ty)
+        }
+        if self.why != "" { return }
+        bytes = Vec.filled(self.u.sizes[ty], 0)
+        self.fill(v, 0, mut bytes, mut fixes)
+    }
+    self.want(';')
+    if self.why != "" { return }
+    if w == W_MAY {
+        for i in 0..4 { self.u.may += bytes[i].to_i64() << (8 * i) }
+        return
+    }
+    let d = -1
+    if let .symbol(.data(n)) = self.meanings[w - WORD] { d = n } else {
+        d = self.u.data.len()
+        self.u.data.push(Data { name, size: 0, align: 1, writable: !is_const })
+        self.meanings[w - WORD] = .symbol(.data(d))
+        while self.types_of_data.len() < d { self.types_of_data.push(VOID) }
+        self.types_of_data.push(ty)
+    }
+    self.types_of_data[d] = ty
+    self.u.data[d].size = self.u.sizes[ty]
+    self.u.data[d].align = self.u.aligns[ty]
+    if given {
+        self.u.data[d].bytes = bytes
+        self.u.data[d].fixes = fixes
+    }
+}
+
+/// `{{"f39_main", "main"}, {0, 0}}`: what traces call each function.
+fn Reader.trace_names(mut self) !alloc {
+    self.want('[')
+    self.want(']')
+    self.want('=')
+    self.want('{')
+    while self.skip('{') {
+        if self.kind() == TEXT && self.after(1) == ',' && self.after(2) == TEXT {
+            let symbol = self.text(self.i)
+            let name = self.unescape(self.i + 2)
+            self.i += 3
+            if let .some(w) = self.words.get(symbol[1..symbol.len() - 1]) && let .symbol(.func(f)) = self.meanings[w - WORD] {
+                self.u.funcs[f].trace = name
+            }
+        } else {
+            self.want(NUMBER)
+            self.want(',')
+            self.want(NUMBER)
+        }
+        self.want('}')
+        let _ = self.skip(',')
+    }
+    self.want('}')
+    self.want(';')
+}
+
+fn Reader.function(mut self, result: i64, w: i64, name: str, never: bool, foreign: bool) !alloc !panic {
+    let apart = self.f.apart
+    self.f.name = name
+    // The names of the parameters count only where there is a body.
+    let has_body = self.tokens[self.tokens.len() - 2].kind == '}'
+    let s = self.params(result, has_body)
+    self.u.sigs[s].never = never
+    if self.outer || foreign {
+        let real = ""
+        if self.skip(W_ASM) {
+            self.want('(')
+            self.want(W_SYMBOL)
+            self.want('(')
+            let _ = self.name()
+            real = self.text(self.i - 1)
+            self.want(')')
+            self.want(')')
+        }
+        self.want(';')
+        self.u.outside.push(Outside { name, ty: VOID, sig: s, foreign: real })
+        self.meanings[w - WORD] = .symbol(.outside(self.u.outside.len() - 1))
+        return
+    }
+    let n = -1
+    if let .symbol(.func(x)) = self.meanings[w - WORD] {
+        n = x
+        let old = self.u.sigs[self.u.funcs[n].sig]
+        let new = self.u.sigs[s]
+        if !self.same_sig(old, new) {
+            let _ = self.refuse("another signature than before")
+            return
+        }
+        self.u.sigs[s].never = never || old.never
+    } else {
+        n = self.u.funcs.len()
+        self.u.funcs.push(Func { name, sig: s })
+        self.meanings[w - WORD] = .symbol(.func(n))
+        if w == W_MAIN { self.u.main = n }
+        if w == W_INIT { self.u.init = n }
+    }
+    if self.skip(';') { return }
+    self.f.sig = s
+    let body = self.braces()
+    if self.why != "" { return }
+    for l in self.labels { if !l.seen { let _ = self.refuse("a `goto` to nowhere") } }
+    if self.why != "" { return }
+    self.f.body = body
+    self.f.labels = self.labels.len()
+    self.f.apart = apart
+    self.f.whole = true
+    self.u.funcs[n] = self.f
+}
+
+fn Reader.same(self, a: i64, b: i64) -> bool { a == b || self.u.is_pointer(a) && self.u.is_pointer(b) }
+
+fn Reader.same_sig(self, a: Sig, b: Sig) -> bool {
+    if a.params.len() != b.params.len() || !self.same(a.result, b.result) { return false }
+    for i, p in a.params { if !self.same(p, b.params[i]) { return false } }
+    true
+}
+
+/// Writes a value that is known now into data.
+fn Reader.fill(mut self, n: i64, at: i64, mut bytes: Vec(u8), mut fixes: Vec(Fix)) !alloc !panic {
+    let ty = self.f.nodes[n].ty
+    let bits: u64 = 0
+    match self.f.nodes[n].kind {
+        .int(v) => { bits = v }
+        .real(x) => { bits = x.to_bits() }
+        .build(from, count) => {
+            for k in 0..count { self.fill(self.f.list[from + 2 * k + 1], at + self.f.list[from + 2 * k], mut bytes, mut fixes) }
+            return
+        }
+        .func(f) => {
+            fixes.push(Fix { at, to: .func(f), plus: 0 })
+            return
+        }
+        .outside_func(f) => {
+            fixes.push(Fix { at, to: .outside(f), plus: 0 })
+            return
+        }
+        .address(p) => {
+            let plus = 0
+            let q = p
+            if let .field(of, off) = self.f.nodes[p].kind {
+                plus = off
+                q = of
+            }
+            match self.f.nodes[q].kind {
+                .data(d) => fixes.push(Fix { at, to: .data(d), plus })
+                .outside(d) => fixes.push(Fix { at, to: .outside(d), plus })
+                _ => { let _ = self.refuse("an address that is not known before the program runs") }
+            }
+            return
+        }
+        _ => {
+            let _ = self.refuse("a value that is not known before the program runs")
+            return
+        }
+    }
+    for k in 0..self.u.sizes[ty] { bytes[at + k] = (bits >> (8 * k)).wrap_u8() }
+}
+
+// ---- reading: names in functions
+
+fn Reader.local(mut self, w: i64, ty: i64) !alloc -> i64 {
+    let n = self.f.locals.len()
+    self.f.locals.push(Local { name: self.spelled(w), ty })
+    self.bound.push(Bound { word: w, before: self.locals[w - WORD] })
+    self.locals[w - WORD] = n
+    n
+}
+
+/// Forgets the variables of a block that ends.
+fn Reader.unbind(mut self, depth: i64) !alloc {
+    while self.bound.len() > depth {
+        if let .some(b) = self.bound.pop() { self.locals[b.word - WORD] = b.before }
+    }
+}
+
+fn Reader.label(mut self, w: i64) !alloc -> i64 {
+    for l in self.labels { if l.word == w { return l.number } }
+    let number = self.labels.len()
+    self.labels.push(Name { word: w, number, seen: false })
+    number
+}
+
+// ---- reading: nodes
+
+fn Reader.node(mut self, ty: i64, kind: Kind) !alloc -> i64 {
+    self.f.nodes.push(Node { ty, kind })
+    self.f.nodes.len() - 1
+}
+
+fn Reader.ty_of(self, n: i64) -> i64 { self.f.nodes[n].ty }
+
+/// Takes back the newest node, which something simpler replaces.
+fn Reader.forget(mut self, n: i64) !alloc { if n > 0 && n == self.f.nodes.len() - 1 { self.f.nodes.truncate(n) } }
+
+/// What lies at a place. An array gives the address of its first element.
+fn Reader.value(mut self, n: i64) !alloc -> i64 {
+    let node = self.f.nodes[n]
+    if !node.kind.is_place() { return n }
+    if let .array(e, _) = self.u.types[node.ty] {
+        let p = self.pointer(e)
+        return self.node(p, .address(n))
+    }
+    if node.ty == VOID || node.ty == CHAR { return self.refuse("a value that has no known size or sign") }
+    self.node(node.ty, .load(n))
+}
+
+fn Reader.address(mut self, n: i64) !alloc -> i64 {
+    match self.f.nodes[n].kind {
+        // `&*p`
+        .at(p) => {
+            self.forget(n)
+            return p
+        }
+        .func(_) | .outside_func(_) => return n
+        _ => {}
+    }
+    if !self.f.nodes[n].kind.is_place() { return self.refuse("the address of a value") }
+    let p = self.pointer(self.ty_of(n))
+    self.node(p, .address(n))
+}
+
+/// Where a pointer points.
+fn Reader.behind(mut self, n: i64) !alloc -> i64 {
+    let p = self.value(n)
+    let .pointer(to) = self.u.types[self.ty_of(p)] else { return self.refuse("this is no pointer") }
+    // `*&x`, if it is read as what it is
+    if let .address(x) = self.f.nodes[p].kind && self.ty_of(x) == to {
+        self.forget(p)
+        return x
+    }
+    self.node(to, .at(p))
+}
+
+/// The place `offset` bytes into another.
+fn Reader.inside(mut self, n: i64, offset: i64, ty: i64) !alloc -> i64 {
+    if let .field(of, before) = self.f.nodes[n].kind {
+        self.f.nodes[n] = Node { ty, kind: .field(of, before + offset) }
+        return n
+    }
+    self.node(ty, .field(n, offset))
+}
+
+fn Reader.member(mut self, n: i64) !alloc -> i64 {
+    let w = self.name()
+    let of = n
+    let .record(r) = self.u.types[self.ty_of(n)] else { return self.refuse("a field of what is no struct") }
+    if !self.f.nodes[n].kind.is_place() { of = self.node(self.ty_of(n), .hold(n)) }
+    let .some(i) = self.members.get(r << 32 | w) else { return self.refuse("no such field") }
+    let at = self.u.records[r].fields[i].at
+    let ty = self.u.records[r].fields[i].ty
+    self.inside(of, at, ty)
+}
+
+/// 0 or 1: whether it is not zero.
+fn Reader.truth(mut self, n: i64) !alloc -> i64 {
+    let v = self.value(n)
+    let ty = self.ty_of(v)
+    if ty == BOOL { return v }
+    match self.f.nodes[v].kind {
+        .compare(_, _, _) | .not(_) | .both(_, _) | .either(_, _) => return v
+        _ => {}
+    }
+    if !is_int(ty) && !self.u.is_pointer(ty) { return self.refuse("a condition that is no number") }
+    let zero = self.node(ty, .int(0))
+    self.node(I32, .compare(.ne, v, zero))
+}
+
+/// As C converts where a value of another type is wanted, and where the program says so.
+fn Reader.convert(mut self, n: i64, ty: i64) !alloc -> i64 {
+    let v = self.value(n)
+    let from = self.ty_of(v)
+    if from == ty { return v }
+    let to_pointer = self.u.is_pointer(ty)
+    if self.u.is_pointer(from) {
+        if to_pointer {
+            self.f.nodes[v].ty = ty
+            return v
+        }
+        if ty == BOOL { return self.as_bool(v) }
+        if ty == I64 || ty == U64 { return self.node(ty, .convert(v)) }
+        return self.refuse("a pointer as something smaller")
+    }
+    if to_pointer {
+        if let .int(0) = self.f.nodes[v].kind {
+            self.f.nodes[v].ty = ty
+            return v
+        }
+        return self.refuse("a number as a pointer")
+    }
+    if !(is_int(from) || from == F64) || !(is_int(ty) || ty == F64) { return self.refuse("another type is wanted here") }
+    if ty == BOOL { return self.as_bool(v) }
+    if let .int(x) = self.f.nodes[v].kind && ty != F64 {
+        self.f.nodes[v] = Node { ty, kind: .int(extended(x, ty)) }
+        return v
+    }
+    self.node(ty, .convert(v))
+}
+
+fn Reader.as_bool(mut self, v: i64) !alloc -> i64 {
+    if let .int(x) = self.f.nodes[v].kind {
+        self.f.nodes[v] = Node { ty: BOOL, kind: .int(if x == 0 { 0 } else { 1 }) }
+        return v
+    }
+    if self.ty_of(v) == F64 { return self.refuse("a float as a condition") }
+    let t = self.truth(v)
+    self.node(BOOL, .convert(t))
+}
+
+/// C works with nothing smaller than `int`.
+fn Reader.promote(mut self, n: i64) !alloc -> i64 {
+    let v = self.value(n)
+    let ty = self.ty_of(v)
+    if ty == BOOL || ty == I8 || ty == I16 || ty == U8 || ty == U16 { return self.convert(v, I32) }
+    if !is_int(ty) && ty != F64 { return self.refuse("arithmetic with what is no number") }
+    v
+}
+
+/// The type in which C compares and adds two numbers that have been promoted.
+fn common(a: i64, b: i64) -> i64 {
+    if a == F64 || b == F64 { return F64 }
+    let rank = |t: i64| if t == I32 { 0 } else if t == U32 { 1 } else if t == I64 { 2 } else { 3 }
+    if rank(a) > rank(b) { a } else { b }
+}
+
+fn level(kind: i64) -> i64 {
+    if kind < '%' || kind > GE { 0 }
+    else if kind == '*' || kind == '/' || kind == '%' { 10 }
+    else if kind == '+' || kind == '-' { 9 }
+    else if kind == SHL || kind == SHR { 8 }
+    else if kind == '<' || kind == '>' || kind == LE || kind == GE { 7 }
+    else if kind == EQ || kind == NE { 6 }
+    else if kind == '&' { 5 }
+    else if kind == '^' { 4 }
+    else if kind == '|' { 3 }
+    else if kind == AND_AND { 2 }
+    else if kind == OR_OR { 1 }
+    else { 0 }
+}
+
+fn Reader.expression(mut self) !alloc !panic -> i64 {
+    let c = self.binary(1)
+    if !self.skip('?') { return c }
+    let t = self.truth(c)
+    let x = self.expression()
+    let a = self.value(x)
+    self.want(':')
+    let y = self.expression()
+    let b = self.value(y)
+    let ta = self.ty_of(a)
+    let tb = self.ty_of(b)
+    if self.u.is_pointer(ta) || self.u.is_pointer(tb) {
+        let ty = if self.u.is_pointer(ta) { ta } else { tb }
+        let pa = self.convert(a, ty)
+        let pb = self.convert(b, ty)
+        return self.node(ty, .choose(t, pa, pb))
+    }
+    if self.u.is_wide(ta) || self.u.is_wide(tb) { return self.refuse("a choice between structs") }
+    // The promotions of the first value would stand after the second one. That is fine: they do nothing else.
+    let na = self.promote(a)
+    let nb = self.promote(b)
+    let ty = common(self.ty_of(na), self.ty_of(nb))
+    let ca = self.convert(na, ty)
+    let cb = self.convert(nb, ty)
+    self.node(ty, .choose(t, ca, cb))
+}
+
+fn Reader.binary(mut self, least: i64) !alloc !panic -> i64 {
+    let a = self.unary()
+    while true {
+        let op = self.kind()
+        let l = level(op)
+        if l == 0 || l < least { return a }
+        self.i += 1
+        let b = self.binary(l + 1)
+        a = self.combine(op, a, b)
+    }
+}
+
+fn Reader.combine(mut self, op: i64, x: i64, y: i64) !alloc -> i64 {
+    if op == AND_AND || op == OR_OR {
+        let a = self.truth(x)
+        let b = self.truth(y)
+        return self.node(I32, if op == AND_AND { .both(a, b) } else { .either(a, b) })
+    }
+    let a = self.value(x)
+    let b = self.value(y)
+    let cond: Option(Cond) = if op == EQ { .some(.eq) } else if op == NE { .some(.ne) } else if op == '<' { .some(.lt) }
+    else if op == LE { .some(.le) } else if op == '>' { .some(.gt) } else if op == GE { .some(.ge) } else { .none }
+    let pa = self.u.is_pointer(self.ty_of(a))
+    let pb = self.u.is_pointer(self.ty_of(b))
+    if pa || pb {
+        if let .some(c) = cond && (c == .eq || c == .ne) {
+            let ty = if pa { self.ty_of(a) } else { self.ty_of(b) }
+            let ca = self.convert(a, ty)
+            let cb = self.convert(b, ty)
+            return self.node(I32, .compare(c, ca, cb))
+        }
+        if pa && !pb && op == '+' { return self.step(a, b) }
+        return self.refuse("arithmetic with pointers")
+    }
+    let na = self.promote(a)
+    let nb = self.promote(b)
+    if op == SHL || op == SHR {
+        if self.ty_of(na) == F64 || self.ty_of(nb) == F64 { return self.refuse("a float that is shifted") }
+        return self.node(self.ty_of(na), .binary(if op == SHL { .shl } else { .shr }, na, nb))
+    }
+    let ty = common(self.ty_of(na), self.ty_of(nb))
+    let ca = self.convert(na, ty)
+    let cb = self.convert(nb, ty)
+    if let .some(c) = cond { return self.node(I32, .compare(c, ca, cb)) }
+    let what: Op = if op == '+' { .add } else if op == '-' { .sub } else if op == '*' { .mul } else if op == '/' { .div }
+    else if op == '%' { .rem } else if op == '&' { .bit_and } else if op == '|' { .bit_or } else { .bit_xor }
+    if ty == F64 && !(what == .add || what == .sub || what == .mul || what == .div) { return self.refuse("bits of a float") }
+    self.node(ty, .binary(what, ca, cb))
+}
+
+/// `p + i`
+fn Reader.step(mut self, p: i64, i: i64) !alloc -> i64 {
+    let .pointer(to) = self.u.types[self.ty_of(p)] else { return self.refuse("this is no pointer") }
+    let size = self.u.sizes[to]
+    if size == 0 { return self.refuse("steps of an unknown size") }
+    let n = self.promote(i)
+    if self.ty_of(n) == F64 { return self.refuse("a float as an index") }
+    let wide = if self.ty_of(n) == U64 { n } else { self.convert(n, I64) }
+    self.node(self.ty_of(p), .step(p, wide, size))
+}
+
+fn Reader.unary(mut self) !alloc !panic -> i64 {
+    let k = self.kind()
+    if k == '(' && self.starts_type(1) { return self.cast() }
+    if k == '!' {
+        self.i += 1
+        let x = self.unary()
+        let t = self.truth(x)
+        return self.node(I32, .not(t))
+    }
+    if k == '-' {
+        self.i += 1
+        let x = self.unary()
+        let v = self.promote(x)
+        let ty = self.ty_of(v)
+        match self.f.nodes[v].kind {
+            .int(n) => {
+                self.f.nodes[v].kind = .int(extended((~n).wrapping_add(1), ty))
+                return v
+            }
+            .real(r) => {
+                self.f.nodes[v].kind = .real(-r)
+                return v
+            }
+            _ => {}
+        }
+        return self.node(ty, .negate(v))
+    }
+    if k == '~' {
+        self.i += 1
+        let x = self.unary()
+        let v = self.promote(x)
+        if self.ty_of(v) == F64 { return self.refuse("bits of a float") }
+        return self.node(self.ty_of(v), .bit_not(v))
+    }
+    if k == '*' {
+        self.i += 1
+        let x = self.unary()
+        return self.behind(x)
+    }
+    if k == '&' {
+        self.i += 1
+        let x = self.unary()
+        return self.address(x)
+    }
+    if k == W_SIZEOF {
+        self.i += 1
+        let size = 0
+        if self.kind() == '(' && self.starts_type(1) {
+            self.i += 1
+            let t = self.ty()
+            self.want(')')
+            size = self.u.sizes[t]
+        } else {
+            // It is only looked at, never worked out.
+            let keep = self.f.nodes.len()
+            let x = self.unary()
+            size = self.u.sizes[self.ty_of(x)]
+            self.f.nodes.truncate(keep)
+        }
+        if size == 0 { return self.refuse("an unknown size") }
+        return self.node(U64, .int(size.to_u64()))
+    }
+    let n = self.primary()
+    while true {
+        if self.kind() == '(' { n = self.call(n) }
+        else if self.skip('[') {
+            let base = self.value(n)
+            let x = self.expression()
+            self.want(']')
+            let i = self.value(x)
+            let p = self.step(base, i)
+            n = self.behind(p)
+        }
+        else if self.skip('.') { n = self.member(n) }
+        else if self.skip(ARROW) {
+            let s = self.behind(n)
+            n = self.member(s)
+        }
+        else { return n }
+    }
+}
+
+/// `(T)x`, `(T){...}` and `(T[]){...}`.
+fn Reader.cast(mut self) !alloc !panic -> i64 {
+    self.i += 1
+    let t = self.ty()
+    let ty = self.maybe_array(t)
+    self.want(')')
+    if self.kind() == '{' {
+        if !self.u.is_wide(ty) { return self.refuse("a list for what is no struct") }
+        let b = self.build(ty)
+        if self.u.is_wide(ty) && ty != t { return self.node(self.ty_of(b), .hold(b)) }
+        return b
+    }
+    let x = self.unary()
+    if ty == VOID { return self.refuse("a value as `void`") }
+    self.convert(x, ty)
+}
+
+fn Reader.primary(mut self) !alloc !panic -> i64 {
+    let k = self.kind()
+    if k == '(' {
+        self.i += 1
+        let n = self.expression()
+        self.want(')')
+        return n
+    }
+    if k == NUMBER { return self.number() }
+    if k == REAL { return self.real() }
+    if k == TEXT { return self.string() }
+    if k == W_OFFSETOF {
+        self.i += 1
+        self.want('(')
+        let ty = self.ty()
+        self.want(',')
+        let at = 0
+        while self.why == "" {
+            let w = self.name()
+            let .record(r) = self.u.types[ty] else { return self.refuse("a field of what is no struct") }
+            let .some(i) = self.members.get(r << 32 | w) else { return self.refuse("no such field") }
+            at += self.u.records[r].fields[i].at
+            ty = self.u.records[r].fields[i].ty
+            if !self.skip('.') { break }
+        }
+        self.want(')')
+        return self.node(U64, .int(at.to_u64()))
+    }
+    if k == W_UNLIKELY {
+        self.i += 1
+        self.want('(')
+        let x = self.expression()
+        self.want(')')
+        return self.truth(x)
+    }
+    if k == W_PUSH && self.after(1) == '(' { return self.push_call() }
+    if k < WORD { return self.refuse("an expression was expected") }
+    self.i += 1
+    let l = self.locals[k - WORD]
+    if l >= 0 { return self.node(self.f.locals[l].ty, .local(l)) }
+    match self.meanings[k - WORD] {
+        .number(v, ty) => self.node(ty, .int(v))
+        .nan => self.node(F64, .real(f64.from_bits(0x7ff8000000000000)))
+        .symbol(.data(d)) => self.node(self.types_of_data[d], .data(d))
+        .symbol(.func(f)) => self.node(self.type_of_func(self.u.funcs[f].sig), .func(f))
+        .symbol(.outside(o)) => {
+            let s = self.u.outside[o].sig
+            if s >= 0 { self.node(self.type_of_func(s), .outside_func(o)) } else { self.node(self.u.outside[o].ty, .outside(o)) }
+        }
+        .ty(_) => self.refuse("a type where a value belongs")
+        .unknown => {
+            self.i -= 1
+            self.refuse("`${self.text(self.i)}` is not known")
+        }
+    }
+}
+
+/// The type of a pointer to a function with this signature.
+fn Reader.type_of_func(mut self, sig: i64) !alloc -> i64 {
+    while self.func_types.len() <= sig { self.func_types.push(-1) }
+    if self.func_types[sig] < 0 {
+        let f = self.u.add_type(.func(sig), 0, 1)
+        self.func_types[sig] = self.pointer(f)
+    }
+    self.func_types[sig]
+}
+
+fn Reader.number(mut self) !alloc -> i64 {
+    let t = self.text(self.i)
+    self.i += 1
+    let v: u64 = 0
+    let j = 0
+    if t.starts_with("0x") { return self.refuse("a whole number in base 16") }
+    while j < t.len() && digit(t.byte(j)) {
+        let d = t.byte(j).to_u64() - 48
+        if v > (0xffffffffffffffff - d) / 10 { return self.refuse("a number with more than 64 bits") }
+        v = v * 10 + d
+        j += 1
+    }
+    let end = t[j..]
+    let ty = if end == "" { if v <= 0x7fffffff { I32 } else { I64 } } else if end == "LL" { I64 } else if end == "ULL" { U64 } else { VOID }
+    if ty == VOID || ty == I64 && v > 0x7fffffffffffffff { return self.refuse("a number of an unknown kind") }
+    self.node(ty, .int(v))
+}
+
+/// `0x1.8p-3`, which says each bit.
+fn Reader.real(mut self) !alloc -> i64 {
+    let t = self.text(self.i)
+    self.i += 1
+    let p = t.find("p") ?? 0
+    let exp = t[p + 1..].to_i64() ?? 99999
+    let one = t.starts_with("0x1")
+    let frac: u64 = 0
+    let digits = 0
+    if p > 4 && t.byte(3) == '.' {
+        frac = t[4..p].hex_to_u64() ?? 0
+        digits = p - 4
+    }
+    if !one && !t.starts_with("0x0") || digits > 13 || exp < -1022 || exp > 1023 { return self.refuse("a float of an unknown kind") }
+    frac = frac << (4 * (13 - digits)).to_u64()
+    if !one && frac != 0 && exp != -1022 { return self.refuse("a float of an unknown kind") }
+    let bits = if one { (exp + 1023).to_u64() << 52 | frac } else { frac }
+    self.node(F64, .real(f64.from_bits(bits)))
+}
+
+/// The address of a text, with a zero byte behind it. Equal ones are the same.
+fn Reader.string(mut self) !alloc -> i64 {
+    let raw = self.text(self.i)
+    self.i += 1
+    if self.kind() == TEXT { return self.refuse("a text in several pieces") }
+    let at = -1
+    if let .some(x) = self.texts.get(raw) { at = x } else {
+        at = self.u.data[0].bytes.len()
+        self.put_text(raw)
+        self.texts[raw] = at
+    }
+    let d = self.node(CHAR, .data(0))
+    let place = if at == 0 { d } else { self.node(CHAR, .field(d, at)) }
+    let p = self.pointer(CHAR)
+    self.node(p, .address(place))
+}
+
+/// Without its escapes, at the end of the program's text. `codegen.sq` writes `\n`, `\"`, `\\`, `\?` and three digits.
+fn Reader.put_text(mut self, raw: str) !alloc {
+    let end = raw.len() - 1
+    let i = 1
+    while i < end {
+        let next = raw.find_from("\\", i) ?? end
+        if next > end { next = end }
+        if next > i { self.u.data[0].bytes.extend(raw[i..next].bytes()) }
+        i = next
+        if i >= end { break }
+        let c = raw.byte(i + 1)
+        i += 2
+        let b: u8 = c
+        if c == 'n' { b = '\n' }
+        else if digit(c) {
+            let d1 = raw.byte(i)
+            let d2 = raw.byte(i + 1)
+            if !digit(d1) || !digit(d2) || c > '3' { let _ = self.refuse("an unknown escape") }
+            b = ((c - 48).to_i64() * 64 + (d1.to_i64() - 48) * 8 + d2.to_i64() - 48).wrap_u8()
+            i += 2
+        } else if !(c == '"' || c == '\\' || c == '?') { let _ = self.refuse("an unknown escape") }
+        self.u.data[0].bytes.push(b)
+    }
+    self.u.data[0].bytes.push(0)
+}
+
+/// The text of token `i` for people.
+fn Reader.unescape(mut self, i: i64) !alloc -> str {
+    let raw = self.text(i)
+    if !raw.contains("\\") { return raw[1..raw.len() - 1] }
+    let at = self.u.data[0].bytes.len()
+    self.put_text(raw)
+    let out = str.from_utf8_lossy(self.u.data[0].bytes[at..self.u.data[0].bytes.len() - 1])
+    self.u.data[0].bytes.truncate(at)
+    out
+}
+
+/// `{a, b}`, `{ .tag = 1, .u.v1.p0 = x }` or `{0}`, for a struct or an array.
+fn Reader.build(mut self, ty: i64) !alloc !panic -> i64 {
+    let base = self.pending.len()
+    let n = self.items(ty, 0)
+    let whole = ty
+    if let .array(e, 0) = self.u.types[ty] { whole = self.u.add_type(.array(e, n), n * self.u.sizes[e], self.u.aligns[e]) }
+    let from = self.f.list.len()
+    let count = (self.pending.len() - base) / 2
+    for k in base..self.pending.len() { self.f.list.push(self.pending[k]) }
+    self.pending.truncate(base)
+    self.node(whole, .build(from, count))
+}
+
+/// Puts pairs of an offset and a value on `pending`. Gives how many elements an array got.
+fn Reader.items(mut self, ty: i64, at: i64) !alloc !panic -> i64 {
+    self.want('{')
+    // `{0}` is all of it, whatever comes first inside.
+    if self.kind() == NUMBER && self.after(1) == '}' && self.text(self.i) == "0" {
+        self.i += 2
+        return 1
+    }
+    let i = 0
+    while self.kind() != '}' && self.kind() != END {
+        let to = at
+        let t = VOID
+        match self.u.types[ty] {
+            .array(e, _) => {
+                t = e
+                to += i * self.u.sizes[e]
+            }
+            .record(r) => {
+                if self.kind() == '.' {
+                    t = ty
+                    while self.skip('.') {
+                        let w = self.name()
+                        let .record(q) = self.u.types[t] else { return self.refuse("a field of what is no struct") }
+                        let .some(m) = self.members.get(q << 32 | w) else { return self.refuse("no such field") }
+                        to += self.u.records[q].fields[m].at
+                        t = self.u.records[q].fields[m].ty
+                    }
+                    self.want('=')
+                } else {
+                    if i >= self.u.records[r].fields.len() { return self.refuse("too many values") }
+                    to += self.u.records[r].fields[i].at
+                    t = self.u.records[r].fields[i].ty
+                }
+            }
+            _ => return self.refuse("a list for what is no struct")
+        }
+        if self.kind() == '{' {
+            let _ = self.items(t, to)
+        } else {
+            let x = self.expression()
+            let v = self.convert(x, t)
+            self.pending.push(to)
+            self.pending.push(v)
+        }
+        i += 1
+        if !self.skip(',') { break }
+    }
+    self.want('}')
+    i
+}
+
+fn Reader.call(mut self, n: i64) !alloc !panic -> i64 {
+    let f = self.value(n)
+    let .pointer(to) = self.u.types[self.ty_of(f)] else { return self.refuse("this is no function") }
+    let .func(s) = self.u.types[to] else { return self.refuse("this is no function") }
+    let base = self.pending.len()
+    self.want('(')
+    let i = 0
+    while self.kind() != ')' && self.kind() != END {
+        let x = self.expression()
+        let given = 0
+        if i < self.u.sigs[s].params.len() {
+            given = self.convert(x, self.u.sigs[s].params[i])
+        } else if self.u.sigs[s].open {
+            given = self.value(x)
+            if !self.u.is_pointer(self.ty_of(given)) { given = self.promote(given) }
+        } else {
+            return self.refuse("too many arguments")
+        }
+        self.pending.push(given)
+        i += 1
+        if !self.skip(',') { break }
+    }
+    self.want(')')
+    if i < self.u.sigs[s].params.len() { return self.refuse("too few arguments") }
+    self.finish_call(f, s, base)
+}
+
+fn Reader.finish_call(mut self, f: i64, s: i64, base: i64) !alloc -> i64 {
+    let from = self.f.list.len()
+    let count = self.pending.len() - base
+    for k in base..self.pending.len() { self.f.list.push(self.pending[k]) }
+    self.pending.truncate(base)
+    let kind: Kind = match self.f.nodes[f].kind {
+        .func(x) => .call(x, from, count)
+        .outside_func(x) => .call_outside(x, from, count)
+        _ => .call_at(f, from, count)
+    }
+    self.node(self.u.sigs[s].result, kind)
+}
+
+/// `sqx_Vec_push(v, elem, t)` is a macro for `sq_vec_put(v, elem, t, sizeof *(elem))`.
+fn Reader.push_call(mut self) !alloc !panic -> i64 {
+    self.i += 1
+    self.want('(')
+    let base = self.pending.len()
+    let .some(w) = self.words.get("sq_vec_put") else { return self.refuse("no `sq_vec_put`") }
+    let .symbol(.outside(o)) = self.meanings[w - WORD] else { return self.refuse("no `sq_vec_put`") }
+    let s = self.u.outside[o].sig
+    let size = 0
+    for i in 0..3 {
+        if i > 0 { self.want(',') }
+        let x = self.expression()
+        let v = self.value(x)
+        if i == 1 {
+            let .pointer(to) = self.u.types[self.ty_of(v)] else { return self.refuse("this is no pointer") }
+            size = self.u.sizes[to]
+        }
+        let given = self.convert(v, self.u.sigs[s].params[i])
+        self.pending.push(given)
+    }
+    self.want(')')
+    if size == 0 { return self.refuse("an unknown size") }
+    let bytes = self.node(U64, .int(size.to_u64()))
+    self.pending.push(bytes)
+    let f = self.node(self.type_of_func(s), .outside_func(o))
+    self.finish_call(f, s, base)
+}
+
+// ---- reading: statements
+
+/// `{ ... }`
+fn Reader.braces(mut self) !alloc !panic -> Vec(Stmt) {
+    let out: Vec(Stmt) = []
+    let depth = self.bound.len()
+    self.want('{')
+    while self.kind() != '}' && self.kind() != END { self.statement(mut out) }
+    self.want('}')
+    self.unbind(depth)
+    out
+}
+
+/// The statement after `if (...)` or `for (...)`.
+fn Reader.arm(mut self) !alloc !panic -> Vec(Stmt) {
+    if self.kind() == '{' { return self.braces() }
+    let out: Vec(Stmt) = []
+    let depth = self.bound.len()
+    self.statement(mut out)
+    self.unbind(depth)
+    out
+}
+
+fn Reader.statement(mut self, mut out: Vec(Stmt)) !alloc !panic {
+    let k = self.kind()
+    if k == ';' {
+        self.i += 1
+        return
+    }
+    if k == '{' {
+        let inside = self.braces()
+        if !inside.is_empty() { out.push(.block(inside)) }
+        return
+    }
+    if k == '(' && self.after(1) == W_VOID && self.after(2) == ')' {
+        self.i += 3
+        let x = self.unary()
+        self.want(';')
+        match self.f.nodes[x].kind {
+            // Only there so that the C compiler does not say that nobody reads it.
+            .local(_) | .int(_) | .real(_) => self.forget(x)
+            _ => {
+                let v = if self.f.nodes[x].kind.is_place() { self.address(x) } else { x }
+                out.push(.run(v))
+            }
+        }
+        return
+    }
+    if k >= WORD && k <= W_MEMSET {
+        if k == W_IF {
+            self.i += 1
+            self.want('(')
+            let rare = self.kind() == W_UNLIKELY
+            let x = if rare { self.unary() } else { self.expression() }
+            let c = self.truth(x)
+            self.want(')')
+            let then = self.arm()
+            let other: Vec(Stmt) = []
+            if self.skip(W_ELSE) { other = self.arm() }
+            out.push(.choose(c, then, other, rare))
+            return
+        }
+        if k == W_FOR {
+            self.i += 1
+            self.repeat(mut out)
+            return
+        }
+        if k == W_SWITCH {
+            self.i += 1
+            self.cases(mut out)
+            return
+        }
+        if k == W_BREAK || k == W_CONTINUE {
+            if self.loops == 0 || self.in_case {
+                let _ = self.refuse("no loop to leave")
+                return
+            }
+            self.i += 1
+            out.push(if k == W_BREAK { .stop } else { .next })
+            self.want(';')
+            return
+        }
+        if k == W_RETURN {
+            self.i += 1
+            let ty = self.u.sigs[self.f.sig].result
+            if self.kind() == ';' {
+                if ty != VOID { let _ = self.refuse("nothing where a value is wanted") }
+                out.push(.give_nothing)
+            } else {
+                let x = self.expression()
+                if ty == VOID {
+                    let _ = self.refuse("a value where none is wanted")
+                    return
+                }
+                let v = self.convert(x, ty)
+                out.push(.give(v))
+            }
+            self.want(';')
+            return
+        }
+        if k == W_GOTO {
+            self.i += 1
+            let w = self.name()
+            let l = self.label(w)
+            out.push(.goto(l))
+            self.want(';')
+            return
+        }
+        if k == W_UNREACHABLE {
+            self.i += 1
+            self.want('(')
+            self.want(')')
+            self.want(';')
+            out.push(.never)
+            return
+        }
+        if k == W_MEMSET {
+            // `memset(&x, 0, sizeof x)`, nothing else.
+            self.i += 1
+            self.want('(')
+            let from = self.i
+            self.want('&')
+            let place = self.unary()
+            let mid = self.i
+            self.want(',')
+            if self.kind() == NUMBER && self.text(self.i) == "0" { self.i += 1 } else { let _ = self.refuse("something else than zeros") }
+            self.want(',')
+            self.want(W_SIZEOF)
+            for j in from + 1..mid {
+                if self.why == "" && self.text(self.i) == self.text(j) { self.i += 1 } else {
+                    let _ = self.refuse("another size than that of the place")
+                    return
+                }
+            }
+            self.want(')')
+            self.want(';')
+            if !self.f.nodes[place].kind.is_place() { let _ = self.refuse("zeros for what is no place") }
+            out.push(.clear(place))
+            return
+        }
+    }
+    if k >= WORD && self.after(1) == ':' {
+        self.i += 2
+        let l = self.label(k)
+        if self.labels[l].seen { let _ = self.refuse("a label twice") }
+        self.labels[l].seen = true
+        out.push(.label(l))
+        return
+    }
+    if self.starts_type(0) {
+        self.declare(mut out)
+        self.want(';')
+        return
+    }
+    self.simple(mut out)
+    self.want(';')
+}
+
+/// `T x`, `const T *a = p, *b = q`, `T xs[] = {...}`
+fn Reader.declare(mut self, mut out: Vec(Stmt)) !alloc !panic {
+    let base = VOID
+    let more = false
+    while true {
+        let t = VOID
+        if more { t = self.stars(base) } else {
+            t = self.ty()
+            base = t
+            while let .pointer(x) = self.u.types[base] { base = x }
+            // Behind a comma only `*` counts, so `const T *a, *b` is all that is safe to read here.
+        }
+        let w = self.name()
+        let name = self.i - 1
+        let ty = self.maybe_array(t)
+        let _ = self.skip(W_UNUSED)
+        if let .array(_, 0) = self.u.types[ty] {
+            // Its size comes from the list, in which the name cannot stand.
+            self.want('=')
+            let b = self.build(ty)
+            let end = self.i
+            self.i = name + 1
+            let l = self.local(w, self.ty_of(b))
+            self.i = end
+            out.push(.begin(l))
+            let place = self.node(self.ty_of(b), .local(l))
+            out.push(.set(place, b))
+        } else {
+            let l = self.local(w, ty)
+            out.push(.begin(l))
+            if self.skip('=') {
+                let v = 0
+                if self.kind() == '{' { v = self.build(ty) } else {
+                    let x = self.expression()
+                    v = self.convert(x, ty)
+                }
+                let place = self.node(ty, .local(l))
+                out.push(.set(place, v))
+            }
+        }
+        if !self.skip(',') { return }
+        more = true
+    }
+}
+
+fn is_array(t: Type) -> bool { if let .array(_, _) = t { true } else { false } }
+
+/// `place = value`, `i++`, or a call.
+fn Reader.simple(mut self, mut out: Vec(Stmt)) !alloc !panic {
+    let x = self.expression()
+    if self.skip('=') {
+        if !self.f.nodes[x].kind.is_place() || is_array(self.u.types[self.ty_of(x)]) {
+            let _ = self.refuse("no place to put it")
+            return
+        }
+        let y = self.expression()
+        let v = self.convert(y, self.ty_of(x))
+        out.push(.set(x, v))
+        return
+    }
+    if self.skip(INC) {
+        let .local(l) = self.f.nodes[x].kind else {
+            let _ = self.refuse("`++` of what is no variable")
+            return
+        }
+        let ty = self.ty_of(x)
+        if !is_int(ty) || ty == BOOL {
+            let _ = self.refuse("`++` of what is no number")
+            return
+        }
+        let from = self.node(ty, .local(l))
+        let v = self.promote(from)
+        let one = self.node(self.ty_of(v), .int(1))
+        let sum = self.node(self.ty_of(v), .binary(.add, v, one))
+        let back = self.convert(sum, ty)
+        out.push(.set(x, back))
+        return
+    }
+    match self.f.nodes[x].kind {
+        .call(_, _, _) | .call_outside(_, _, _) | .call_at(_, _, _) => out.push(.run(x))
+        // `0;`
+        .int(_) => {}
+        _ => { let _ = self.refuse("a statement that does nothing") }
+    }
+}
+
+/// `(T i = a; i < b; i++) ...`
+fn Reader.repeat(mut self, mut out: Vec(Stmt)) !alloc !panic {
+    let whole: Vec(Stmt) = []
+    let depth = self.bound.len()
+    self.want('(')
+    if self.kind() != ';' { if self.starts_type(0) { self.declare(mut whole) } else { self.simple(mut whole) } }
+    self.want(';')
+    let c = -1
+    if self.kind() != ';' {
+        let x = self.expression()
+        c = self.truth(x)
+    }
+    self.want(';')
+    let after: Vec(Stmt) = []
+    if self.kind() != ')' { self.simple(mut after) }
+    self.want(')')
+    let in_case = self.in_case
+    self.in_case = false
+    self.loops += 1
+    let body = self.arm()
+    self.loops -= 1
+    self.in_case = in_case
+    self.unbind(depth)
+    whole.push(.loop(c, body, after))
+    if whole.len() == 1 { out.push(whole[0]) } else { out.push(.block(whole)) }
+}
+
+/// `(x) { case 1: ... break; case 2: return ...; }`. No case falls into the next.
+fn Reader.cases(mut self, mut out: Vec(Stmt)) !alloc !panic {
+    self.want('(')
+    let x = self.expression()
+    let v = self.promote(x)
+    self.want(')')
+    self.want('{')
+    let arms: Vec(Arm) = []
+    let in_case = self.in_case
+    self.in_case = true
+    while self.skip(W_CASE) {
+        let y = self.expression()
+        let c = self.convert(y, self.ty_of(v))
+        let .int(value) = self.f.nodes[c].kind else {
+            let _ = self.refuse("a case that is no number")
+            return
+        }
+        self.forget(c)
+        self.want(':')
+        let body: Vec(Stmt) = []
+        let depth = self.bound.len()
+        let ended = false
+        while self.kind() != W_CASE && self.kind() != '}' && self.kind() != END {
+            if ended { let _ = self.refuse("something after the end of a case") }
+            if self.skip(W_BREAK) {
+                self.want(';')
+                ended = true
+                continue
+            }
+            if self.kind() == W_RETURN { ended = true }
+            self.statement(mut body)
+        }
+        if !ended { let _ = self.refuse("a case that falls into the next") }
+        self.unbind(depth)
+        arms.push(Arm { value: value.wrap_i64(), body })
+    }
+    self.in_case = in_case
+    self.want('}')
+    out.push(.switch(v, arms))
+}
