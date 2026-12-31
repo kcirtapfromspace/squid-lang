@@ -84,6 +84,8 @@ pub fn run(cwd: str, build: fn(Launch) !any -> Result(session.Session, str)) !al
                 .ok(s) => {
                     a.s = s
                     a.s.prepare()
+                    // The rest can be opened.
+                    a.s.longest = 1000
                     let _ = a.answer(m, Nothing {})
                     // Now it is known where it can stop.
                     a.event("initialized", Nothing {})

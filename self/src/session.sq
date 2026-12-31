@@ -92,6 +92,8 @@ pub struct Session {
     args: Vec(str)
     /// The folder that it runs in, if not ours.
     cwd: str = ""
+    /// About how many bytes of a value are shown.
+    longest: i64 = LONGEST
     tables: stops.Tables
     diags: diag.Diags
     /// The line of each stop.
@@ -409,12 +411,16 @@ pub fn Session.depth(mut self) !alloc !io !proc -> i64 {
 
 /// `n` bytes of the program, if it has them.
 fn Session.peek(mut self, at: i64, n: i64) !alloc !io !proc -> Option(Vec(u8)) {
-    if at <= 0 || n < 0 || n > 1 << 24 || at > (1 << 62) { return .none }
+    if at <= 0 || n < 0 || n > 1 << 24 || at > 1 << 62 { return .none }
     let out: Vec(u8) = []
     let i = at
     while i < at + n {
         let page = i - i % PAGE
-        if !self._pages.contains(page) { self._pages[page] = self.ask([PEEK, page, PAGE, 0])? }
+        if !self._pages.contains(page) {
+            let b = self.ask([PEEK, page, PAGE, 0])?
+            if b.len() != PAGE { return .none }
+            self._pages[page] = b
+        }
         let from = i - page
         let to = min(PAGE, from + at + n - i)
         out.extend(self._pages[page][from..to])
@@ -429,14 +435,14 @@ fn Session.word(mut self, at: i64, size: i64) !alloc !io !proc -> Option(i64) { 
 fn Session.name_at(mut self, at: i64) !alloc !io !proc -> str {
     let out: Vec(u8) = []
     for i in 0..1000 {
-        let c = self.word(at + i, 1) ?? 0
+        let c = self.word(at.wrapping_add(i), 1) ?? 0
         if c == 0 { break }
         out.push(c.to_u8())
     }
     str.from_utf8_lossy(out)
 }
 
-fn Session.type_number(mut self, n: i64) !alloc !io !proc -> i64 { self.word(self._types + 8 * n, 8) ?? 0 }
+fn Session.type_number(mut self, n: i64) !alloc !io !proc -> i64 { self.word(self._types.wrapping_add(8 * n), 8) ?? 0 }
 
 /// What the program has written down of a type: `SqType` in runtime/squid.h.
 fn Session.type_at(mut self, at: i64) !alloc !io !proc -> Type {
@@ -449,9 +455,9 @@ fn Session.type_at(mut self, at: i64) !alloc !io !proc -> Type {
         if t.kind == ENUM && n <= 65536 {
             let list = number(b, 72, 8)
             for i in 0..n {
-                let name = self.name_at(self.word(list + 24 * i, 8) ?? 0)
-                let count = self.word(list + 24 * i + 8, 4) ?? 0
-                let fields = self.fields_at(self.word(list + 24 * i + 16, 8) ?? 0, count)
+                let name = self.name_at(self.word(list.wrapping_add(24 * i), 8) ?? 0)
+                let count = self.word(list.wrapping_add(24 * i + 8), 4) ?? 0
+                let fields = self.fields_at(self.word(list.wrapping_add(24 * i + 16), 8) ?? 0, count)
                 t.variants.push(Variant { name, fields })
             }
         }
@@ -464,7 +470,7 @@ fn Session.fields_at(mut self, at: i64, n: i64) !alloc !io !proc -> Vec(Field) {
     let out: Vec(Field) = []
     if n > 65536 { return out }
     for i in 0..n {
-        let .some(b) = self.peek(at + 32 * i, 32) else { return out }
+        let .some(b) = self.peek(at.wrapping_add(32 * i), 32) else { return out }
         out.push(Field { name: self.name_at(number(b, 0, 8)), offset: number(b, 8, 4), boxed: b[12] != 0, ty: number(b, 16, 8), hollow: number(b, 24, 8) })
     }
     out
@@ -472,7 +478,7 @@ fn Session.fields_at(mut self, at: i64, n: i64) !alloc !io !proc -> Vec(Field) {
 
 // ---- values
 
-/// How many elements and how many bytes of a value are shown.
+/// How many elements of a list are shown, and about how many bytes of a value unless somebody wants less.
 const ELEMENTS = 100
 const LONGEST = 4000
 
@@ -507,12 +513,12 @@ pub fn readable(s: str) !alloc -> str {
 
 fn Session.write(mut self, mut out: str, p: Place, deep: i64) !alloc !io !proc {
     let t = self.type_at(p.ty)
-    if out.len() > LONGEST || deep > 50 {
-        if !out.ends_with("…") { out += "…" }
+    if deep > 50 {
+        out += "…"
         return
     }
     if t.own && self.why != .fault && let .some(b) = self.ask([SHOW, p.ty, p.at, 0]) {
-        out += str.from_utf8_lossy(if b.len() > LONGEST { b[..LONGEST] } else { b }) + if b.len() > LONGEST { "…" } else { "" }
+        out += str.from_utf8_lossy(if b.len() > self.longest { b[..self.longest] } else { b }) + if b.len() > self.longest { "…" } else { "" }
         return
     }
     if let .some(q) = self.guarded(p, t) {
@@ -522,6 +528,10 @@ fn Session.write(mut self, mut out: str, p: Place, deep: i64) !alloc !io !proc {
     } else if t.kind == STRUCT {
         out += (if let .some(h) = t.name.split_once("(") { h.before } else { t.name }) + " {"
         for i, f in t.fields {
+            if out.len() > self.longest {
+                out += ", …"
+                break
+            }
             out += if i > 0 { ", " } else { " " } + f.name + ": "
             self.write(mut out, self.inside(p, f), deep + 1)
         }
@@ -534,6 +544,10 @@ fn Session.write(mut self, mut out: str, p: Place, deep: i64) !alloc !io !proc {
         out += "." + v.name
         if v.fields.is_empty() || v.fields.len() == 1 && self.type_at(v.fields[0].ty).kind == 0 { return }
         for i, f in v.fields {
+            if out.len() > self.longest {
+                out += ", …"
+                break
+            }
             out += if i > 0 { ", " } else { "(" }
             self.write(mut out, self.inside(p, f), deep + 1)
         }
@@ -541,16 +555,18 @@ fn Session.write(mut self, mut out: str, p: Place, deep: i64) !alloc !io !proc {
     } else if t.kind == VEC || t.kind == MAP {
         let n = self.count(p) ?? 0
         out += if t.kind == VEC { "[" } else { "{" }
-        for i in 0..min(n, ELEMENTS) {
+        for i in 0..n {
+            if i == ELEMENTS || i > 0 && out.len() > self.longest {
+                out += ", … ${n - i} more"
+                break
+            }
             if i > 0 { out += ", " }
-            if out.len() > LONGEST { break }
             if t.kind == MAP {
                 self.write(mut out, self.key(p, i), deep + 1)
                 out += ": "
             }
             self.write(mut out, self.element(p, i), deep + 1)
         }
-        if n > ELEMENTS { out += ", … ${n - ELEMENTS} more" }
         out += if t.kind == VEC { "]" } else { "}" }
     } else {
         out += match self.simple(p, t) {
@@ -568,7 +584,7 @@ fn Session.write(mut self, mut out: str, p: Place, deep: i64) !alloc !io !proc {
 fn Session.guarded(mut self, p: Place, t: Type) !alloc !io !proc -> Option(Place) {
     if !t.name.starts_with("Mutex(") || t.fields.len() != 1 || self.type_at(t.fields[0].ty).kind != HANDLE { return .none }
     let at = self.word(p.at, 8)?
-    .some(Place { at: at.wrapping_add(self._mutex + 16), ty: self.word(at.wrapping_add(self._mutex), 8)? })
+    .some(Place { at: at.wrapping_add(self._mutex.wrapping_add(16)), ty: self.word(at.wrapping_add(self._mutex), 8)? })
 }
 
 /// A number, a text or a truth value: what can be worked with here.
@@ -576,11 +592,11 @@ fn Session.simple(mut self, p: Place, t: Type) !alloc !io !proc -> Option(Value)
     match t.kind {
         1 => .some(.truth(self.word(p.at, 1)? != 0))
         2 | 3 | 4 | 5 => {
-            let n = self.word(p.at, t.size)?
-            let bits = 8 * t.size
-            .some(.int(if t.size < 8 && n >> (bits - 1) != 0 { n - (1 << bits) } else { n }))
+            let size = 1 << (t.kind - 2)
+            let n = self.word(p.at, size)?
+            .some(.int(if size < 8 && n >> (8 * size - 1) != 0 { n - (1 << (8 * size)) } else { n }))
         }
-        6 | 7 | 8 => .some(.int(self.word(p.at, t.size)?))
+        6 | 7 | 8 => .some(.int(self.word(p.at, 1 << (t.kind - 6))?))
         9 | 10 => {
             let b = self.peek(p.at, 8)?
             let n: u64 = 0
@@ -588,9 +604,9 @@ fn Session.simple(mut self, p: Place, t: Type) !alloc !io !proc -> Option(Value)
             .some(if t.kind == 10 { .float(f64.from_bits(n)) } else if n >> 63 == 0 { .int(n.to_i64()) } else { .big(n) })
         }
         11 => {
-            let n = self.word(p.at + 16, 8)?
-            let b = if n == 0 { [] } else { self.peek(self.word(p.at + 8, 8)?, min(n, LONGEST))? }
-            .some(.text(str.from_utf8_lossy(b) + if n > LONGEST { "…" } else { "" }))
+            let n = self.word(p.at.wrapping_add(16), 8)?
+            let b = if n == 0 { [] } else { self.peek(self.word(p.at.wrapping_add(8), 8)?, min(n, self.longest))? }
+            .some(.text(str.from_utf8_lossy(b) + if n > self.longest { "…" } else { "" }))
         }
         _ => .none
     }
@@ -598,8 +614,8 @@ fn Session.simple(mut self, p: Place, t: Type) !alloc !io !proc -> Option(Value)
 
 /// A field, also where it is in a block of its own.
 fn Session.inside(mut self, p: Place, f: Field) !alloc !io !proc -> Place {
-    if !f.boxed { return Place { at: p.at + f.offset, ty: f.ty } }
-    let box = self.word(p.at + f.offset, 8) ?? 0
+    if !f.boxed { return Place { at: p.at.wrapping_add(f.offset), ty: f.ty } }
+    let box = self.word(p.at.wrapping_add(f.offset), 8) ?? 0
     Place { at: if box == 0 { f.hollow } else { box.wrapping_add(8) }, ty: f.ty }
 }
 
@@ -652,7 +668,7 @@ pub fn Session.locals(mut self) !alloc !io !proc -> Vec(Part) {
     let out: Vec(Part) = []
     for v in self.tables.visible(self.tables.stops[f.stop].scope) {
         if out.any(|x| x.name == v.name) { continue }
-        out.push(Part { name: v.name, place: Place { at: self.word(f.vars + 8 * v.slot, 8) ?? 0, ty: self.type_number(v.ty) } })
+        out.push(Part { name: v.name, place: Place { at: self.word(f.vars.wrapping_add(8 * v.slot), 8) ?? 0, ty: self.type_number(v.ty) } })
     }
     out.reverse()
     out
@@ -740,8 +756,8 @@ fn Session.named(mut self, name: str) !alloc !io !proc -> Result(Value, str) {
     let stop = self.tables.stops[f.stop]
     for v in self.tables.visible(stop.scope) {
         if v.name != name { continue }
-        let at = self.word(f.vars + 8 * v.slot, 8) ?? 0
-        if at == 0 { return .err("`${name}` has moved on: its value belongs to somebody else now") }
+        let at = self.word(f.vars.wrapping_add(8 * v.slot), 8) ?? 0
+        if at == 0 { return .err("`${name}` has moved on: another name has its value now") }
         return .ok(self.simply(Place { at, ty: self.type_number(v.ty) }))
     }
     // Perhaps it is there a little later, or was before.

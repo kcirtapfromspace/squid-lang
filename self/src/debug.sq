@@ -231,7 +231,11 @@ fn Prompt.locals(mut self) !alloc !io !proc {
     if !self.stands() { return }
     let all = self.s.locals()
     if all.is_empty() { print("there are no names here yet") }
+    // `print` shows more of one.
+    let longest = self.s.longest
+    self.s.longest = 300
     for x in all { print("${x.name} = ${if x.place.at == 0 { "(moved on)" } else { self.s.shown(.place(x.place)) }}") }
+    self.s.longest = longest
 }
 
 fn Prompt.calls(mut self) !alloc !io !proc {

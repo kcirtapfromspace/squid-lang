@@ -1,0 +1,62 @@
+enum Seen { number(i64), word(str), pair(i64, str) }
+
+fn stop(n: i64) -> i64 {
+    let here = n
+    here
+}
+
+fn both(a: i64, b: i64) -> i64 { a + b }
+
+fn big(n: i64) -> bool { stop(n) > 10 }
+
+fn tell(s: Seen) !alloc -> str {
+    match s {
+        .number(n) if big(n) => "big ${n}"
+        .number(n) => "small ${n}"
+        .word(w) if big(w.len()) => "long ${w}"
+        .pair(n, w) => "${n}${w}"
+        .word(w) => "${w} of ${stop(w.len())}"
+    }
+}
+
+fn parse(text: str) !alloc !io -> Option(i64) {
+    let first = text + "!"
+    defer print("first ${first}")
+    let n = text.to_i64()?
+    let second = "${n}?"
+    defer {
+        let third = second + "${stop(n)}"
+        print("second ${third}")
+    }
+    let m = "${n - 1}".to_i64()?
+    .some(m)
+}
+
+fn grow(xs: Vec(i64)) !alloc -> i64 {
+    let all = xs.fold([0], |acc, x| {
+        let next = acc
+        next.push(x)
+        next
+    })
+    let sum = 0
+    for x in all
+        invariant sum >= 0
+    {
+        let twice = x * 2
+        sum += twice
+    }
+    all.len() + sum
+}
+
+fn main() !alloc !io {
+    let n = both({
+        let gone = "gone ${stop(1)}"
+        gone.len()
+    }, stop(2))
+    print(n)
+    print(tell(.number(3)))
+    print(tell(.word("ab")))
+    print(parse("x"))
+    print(parse("7"))
+    print(grow([4, 5]))
+}

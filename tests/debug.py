@@ -4,7 +4,7 @@
 tests/debug/X.txt is a session with tests/debug/X.sq: what stands behind each prompt is typed, and all the rest has to come.
 Everything is done with our own machine code and by way of C. `--write` writes the sessions down as they are now.
 """
-import concurrent.futures as cf, difflib, json, os, pathlib, pty, re, select, shutil, signal, subprocess, sys, tempfile, time
+import concurrent.futures as cf, difflib, fcntl, json, os, pathlib, pty, re, select, shutil, signal, struct, subprocess, sys, tempfile, termios, time, traceback
 import suites
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -140,21 +140,69 @@ def terminal(tmp, way):
     finally: t.end()
 
 
+KEYS = """import "std/io"
+import "std/term"
+
+fn main() !alloc !io !time {
+    let seen: Vec(u8) = []
+    let _ = term.raw(|| {
+        print("ready")
+        let _ = io.flush()
+        let got: Vec(u8) = []
+        while got.len() < 2 { got.extend(term.read(60000) ?? []) }
+        print("got ${got}")
+    })
+    print("${term.size()} ${seen}")
+}
+"""
+
+
+def keys(tmp, way):
+    """A program that takes each key as it comes. ^C is still ours, and the terminal is as before at the prompt."""
+    (tmp / "keys.sq").write_text(KEYS)
+    t = Terminal(way, "keys.sq", cwd=tmp)
+    try:
+        fcntl.ioctl(t.fd, termios.TIOCSWINSZ, struct.pack("4H", 31, 97, 0, 0))
+        t.wait("(squid) ")
+        before = termios.tcgetattr(t.fd)
+        t.type("run\n")
+        t.wait("ready")
+        t.type("a")
+        time.sleep(0.2)
+        t.type("\x03")
+        t.wait("(squid) ")
+        assert termios.tcgetattr(t.fd) == before
+        # Typed at the prompt: not a key of the program's.
+        t.do("where")
+        t.type("continue\n")
+        t.wait("continue")
+        time.sleep(0.2)
+        t.type("b")
+        t.wait("got [97, 98]")
+        assert "97" in (said := t.wait("(squid) ")) and "31" in said, said
+    finally: t.end()
+
+
 def left_alone(tmp, way):
     """If squidc is gone, so is the program."""
-    (tmp / "alone.sq").write_text('fn main() !io {\n    print("on my way")\n    let n = 0\n    while n >= 0 { n += 1 }\n}\n')
+    (tmp / "alone.sq").write_text('''import "std/fs"
+import "std/time"
+
+fn main() !alloc !fs !io !time {
+    print("on my way")
+    while fs.write_text("alive", "yes").is_ok() { time.sleep(0.01) }
+}
+''')
     t = Terminal(way, "alone.sq", cwd=tmp)
     try:
         t.wait("(squid) ")
         t.type("run\n")
         t.wait("on my way")
-        kids = subprocess.run(["pgrep", "-P", str(t.pid)], capture_output=True, text=True).stdout.split()
-        assert len(kids) == 1, kids
         os.kill(t.pid, signal.SIGKILL)
-        for _ in range(100):
-            if subprocess.run(["ps", "-o", "stat=", "-p", kids[0]], capture_output=True, text=True).stdout.strip()[:1] in ("", "Z"): return
-            time.sleep(0.1)
-        os.kill(int(kids[0]), signal.SIGKILL)
+        for _ in range(50):
+            (tmp / "alive").unlink(missing_ok=True)
+            time.sleep(0.2)
+            if not (tmp / "alive").exists(): return
         raise AssertionError("the program goes on without squidc")
     finally: t.end()
 
@@ -368,6 +416,20 @@ fn main() !alloc !io !proc {
     finally: e.end()
 
 
+def editor_flood(tmp, way):
+    """More than any pipe holds, and all of it is there before the program stops."""
+    program = tmp / "flood.sq"
+    program.write_text('fn main() !alloc !io {\n    let line = "é".repeat(5000)\n    for i in 0..300 { print(line) }\n    print("done")\n}\n')
+    e = Editor(way, cwd=tmp)
+    try:
+        e.begin(program, [{"line": 4}])
+        e.event("stopped")
+        assert e.said == ("é" * 5000 + "\n") * 300, (len(e.said), e.said.count("\ufffd"))
+        e.ask("disconnect")
+        assert e.p.wait(LONG) == 0
+    finally: e.end()
+
+
 def editor_mistake(tmp, way):
     program = tmp / "wrong.sq"
     program.write_text("fn main() { nothing() }\n")
@@ -419,11 +481,11 @@ def main():
     jobs = []
     for way in WAYS:
         for p in sorted((HERE / "debug").glob("*.sq")): jobs.append((f"session {p.stem}, {way}", lambda p=p, way=way: session(p, way)))
-        for f in (terminal, left_alone, threads, a_thread_ends, editor, editor_input, editor_mistake, untouched):
+        for f in (terminal, keys, left_alone, threads, a_thread_ends, editor, editor_input, editor_flood, editor_mistake, untouched):
             def one(f=f, way=way):
                 with tempfile.TemporaryDirectory() as tmp:
                     try: return f(pathlib.Path(tmp).resolve(), way)
-                    except AssertionError as e: return str(e) or repr(e.__traceback__.tb_next.tb_lineno)
+                    except Exception: return traceback.format_exc()
             jobs.append((f"{f.__name__}, {way}", one))
         for p in sorted((HERE / "run").glob("*.sq")): jobs.append((f"unnoticed {p.stem}, {way}", lambda p=p, way=way: unnoticed(p, way)))
     for p in sorted((HERE / "run").glob("*.sq")): jobs.append((f"walked {p.stem}", lambda p=p: walked(p, "machine code")))
