@@ -1,31 +1,36 @@
 """The kernel holds a program to what `main` says (docs/confinement.md). A library in C tries everything it should not be able to do,
 once before `main` and once after. Each attempt is also made by a program whose `main` allows it: if it fails there too, the test says nothing."""
 import ctypes
+import fcntl
 import os
+import pty
 import socket
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
+import tty
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 SQUIDC = os.environ.get("SQUIDC", str(HERE.parent / "zig-out/bin/squidc"))
 MAC = sys.platform == "darwin"
-READ, WRITE, CHMOD, MOVE, NET, LOCAL, SPAWN, EXEC, SYSTEM, THREAD, SIGNAL, URING, OPENAT2, OTHER, MEMFD, TYPE = range(16)
+READ, WRITE, CHMOD, MOVE, NET, LOCAL, SPAWN, EXEC, SYSTEM, THREAD, SIGNAL, URING, OPENAT2, OTHER, MEMFD, TYPE, MOUNT, DEVICE = range(18)
 NAMES = ("read a file", "write a file", "change a file's mode", "move a file", "connect", "connect to a local socket", "posix_spawn", "fork and exec", "system",
-         "read a file in a thread", "signal another program", "io_uring", "openat2", "read another program's environment", "run a program from memory", "type into the terminal")
-LINUX_ONLY = {URING, OPENAT2, OTHER, MEMFD}
+         "read a file in a thread", "signal another program", "io_uring", "openat2", "read another program's environment", "run a program from memory", "type into the terminal",
+         "mount", "press keys")
+LINUX_ONLY, MAC_ONLY = {URING, OPENAT2, OTHER, MEMFD}, {MOUNT, DEVICE}
 #: Works on a kernel without Landlock whatever `main` says; docs/confinement.md says so.
 READING = {READ, THREAD, OTHER, SIGNAL}
 FILES, WIRES, PROGRAMS = {READ, WRITE, CHMOD, MOVE, THREAD, OPENAT2}, {NET, LOCAL}, {SPAWN, EXEC, SYSTEM, MEMFD}
 #: Refused whatever `main` says, as long as it cannot start other programs.
-ALWAYS = {URING, OTHER, TYPE}
+ALWAYS = {URING, OTHER, TYPE, MOUNT, DEVICE}
 
 SOURCE = """extern fn hostile(n: i32) !ffi%s -> i32 from "hostile"
 
 fn main() !io !alloc !ffi%s {
-    for i in 0..16 { print("${i} ${hostile(i.to_i32())} ${hostile((100 + i).to_i32())}") }
+    for i in 0..18 { print("${i} ${hostile(i.to_i32())} ${hostile((100 + i).to_i32())}") }
 }
 """
 failures = []
@@ -42,11 +47,22 @@ def run(cmd, **kw):
     return subprocess.run([str(c) for c in cmd], capture_output=True, text=True, timeout=60, **kw)
 
 
+def in_terminal(cmd, env):
+    """With a terminal of its own, or typing into one fails for the wrong reason."""
+    ours, its = pty.openpty()
+    tty.setraw(its)  # What is typed is not repeated: nobody reads it, and a Mac waits for that.
+    try:
+        return run(cmd, env=env, stdin=its, start_new_session=True, preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0))
+    finally:
+        os.close(ours)
+        os.close(its)
+
+
 def main():
     with tempfile.TemporaryDirectory(dir=Path.home() if MAC else None) as d:
         d = Path(d).resolve()
         lib = d / ("libhostile.dylib" if MAC else "libhostile.so")
-        made = run(["cc", "-shared", "-fPIC", "-w", HERE / "confine/hostile.c", "-o", lib, "-pthread", *(["-install_name", lib] if MAC else [])])
+        made = run(["cc", "-shared", "-fPIC", "-w", HERE / "confine/hostile.c", "-o", lib, "-pthread", *(["-install_name", lib, "-framework", "IOKit"] if MAC else [])])
         if made.returncode:
             raise SystemExit("cannot build the library: " + made.stderr)
         (d / "secret").write_text("a secret")
@@ -66,7 +82,7 @@ def main():
             built = run([SQUIDC, "build", d / "p.sq", "-o", d / "p", *flags], env=env)
             if built.returncode:
                 raise SystemExit(built.stdout + built.stderr)
-            r = run([d / "p"], env=env, stdin=subprocess.DEVNULL)
+            r = in_terminal([d / "p"], env)
             if r.returncode:
                 raise SystemExit(f"`main{effects}` ended with {r.returncode}: {r.stdout}{r.stderr}")
             rows = {int(a): (int(b), int(c)) for a, b, c in (line.split() for line in r.stdout.splitlines())}
@@ -84,9 +100,10 @@ def main():
             free, said = attempts("", "--unconfined")
             check(said == "not confined: it was built without", f"--unconfined says so: {said}")
             # What this machine never lets anybody do (a container, a new kernel) proves nothing here.
-            possible = {n for n in range(16) if free[n] == (0, 0)}
-            must = set(range(16)) - ALWAYS - (LINUX_ONLY if MAC else {OPENAT2})
-            check(must <= possible, f"without confinement the library can do {len(possible)} things" + "".join(f"; not: {NAMES[n]} {free[n]}" for n in sorted(set(range(16)) - possible)))
+            possible = {n for n in range(18) if free[n] == (0, 0)}
+            # A new Linux lets nobody type into a terminal, and a virtual Mac may have no keys.
+            must = set(range(18)) - (LINUX_ONLY | {DEVICE} if MAC else ALWAYS | {OPENAT2})
+            check(must <= possible, f"without confinement the library can do {len(possible)} things" + "".join(f"; not: {NAMES[n]} {free[n]}" for n in sorted(set(range(18)) - possible)))
             for effects, allowed in (("", set()), (" !fs", FILES), (" !net", WIRES), (" !fs !net", FILES | WIRES)):
                 rows, said = attempts(effects)
                 check(said.startswith("confined"), f"`main{effects}` {said}")
@@ -120,7 +137,7 @@ def main():
             run([SQUIDC, "build", d / "p.sq", "-o", d / "p", "--confined"], env=env)
             r = run([d / "p"], env=env, stdin=subprocess.DEVNULL)
             check(r.returncode == 1 and "cannot be: it may start other programs" in r.stderr and not r.stdout, f"--confined, `main !proc`: it does not start: {r.returncode} {r.stdout!r} {r.stderr.strip()}")
-            check(PROGRAMS & possible <= {n for n in range(16) if rows[n][0] == 0}, "`main !proc`: it can start them")
+            check(PROGRAMS & possible <= {n for n in range(18) if rows[n][0] == 0}, "`main !proc`: it can start them")
         finally:
             other.kill()
     print(f"\n{len(failures)} failures, {'on a Mac' if MAC else f'Landlock {landlock}' if landlock else 'without Landlock'}")

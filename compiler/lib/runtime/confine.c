@@ -182,23 +182,32 @@ __attribute__((used, section(".preinit_array"))) static void (*const sq_confine_
 #elif defined(__APPLE__)
 extern int sandbox_init(const char *profile, uint64_t flags, char **error);
 
+/// Refused whatever `main` says. The profile begins with "everything", so what is missing here is allowed: to type into the terminal,
+/// which is starting a program in the shell behind it (TIOCSTI); to mount, where the kernel opens the connection by itself; to press keys
+/// and reach other devices; to open something with another program; to go through the names on a whole disk. Older systems lack some.
+#define SQ_NEVER(x) "(if (defined? '" x ") (deny " x "))"
+static const char sq_never[] = "(if (defined? 'ioctl-command) (deny file-ioctl (ioctl-command #x80017472)) (deny file-ioctl))"
+    SQ_NEVER("file-mount") SQ_NEVER("file-mount-update") SQ_NEVER("file-unmount") SQ_NEVER("fs-snapshot*") SQ_NEVER("file-search")
+    SQ_NEVER("iokit-open*") SQ_NEVER("iokit-set-properties") SQ_NEVER("hid-control") SQ_NEVER("lsopen");
+#undef SQ_NEVER
+
 static void sq_confine_now(char **env) {
 #ifndef SQ_CONFINED
     // It takes about 3.5 ms here, twice as long as starting an empty program. Where all of the code is Squid, the compiler has checked it.
     if (!(sq_may & SQ_HAS_C)) { sq_confine_why = "all of it is Squid, which the compiler has checked"; return; }
 #endif
-    char p[8192];
-    int n = snprintf(p, sizeof p, "(version 1)(allow default)(deny process-exec*)(deny process-fork)(deny appleevent-send)(deny job-creation)"
-        "(deny mach-priv*)(deny process-info* (target others))%s", sq_may & SQ_MAY_SIGNAL ? "" : "(deny signal)(allow signal (target self))");
+    char p[16384];
+    int n = snprintf(p, sizeof p, "(version 1)(allow default)%s(deny process-exec*)(deny process-fork)(deny appleevent-send)(deny job-creation)"
+        "(deny mach-priv*)(deny process-info* (target others))%s", sq_never, sq_may & SQ_MAY_SIGNAL ? "" : "(deny signal)(allow signal (target self))");
     // A service of the system can start a program or open a connection for whoever asks. These do neither.
     n += snprintf(p + n, sizeof p - (size_t)n, "(deny mach-lookup)(allow mach-lookup (global-name \"com.apple.logd\") (global-name \"com.apple.system.logger\")"
         "(global-name \"com.apple.system.notification_center\") (global-name \"com.apple.system.opendirectoryd.libinfo\") (global-name \"com.apple.system.opendirectoryd.membership\")"
-        "(global-name \"com.apple.trustd\") (global-name \"com.apple.trustd.agent\") (global-name \"com.apple.SecurityServer\") (global-name \"com.apple.securityd.xpc\")"
+        "(global-name \"com.apple.SecurityServer\") (global-name \"com.apple.securityd.xpc\")"
         "(global-name \"com.apple.cfprefsd.daemon\") (global-name \"com.apple.cfprefsd.agent\")%s)",
-        sq_may & SQ_MAY_NET ? "(global-name \"com.apple.dnssd.service\") (global-name \"com.apple.SystemConfiguration.configd\") (global-name \"com.apple.SystemConfiguration.DNSConfiguration\") (global-name \"com.apple.networkd\") (global-name \"com.apple.nehelper\")" : "");
-    if (!(sq_may & SQ_MAY_NET)) n += snprintf(p + n, sizeof p - (size_t)n, "(deny network*)");
+        sq_may & SQ_MAY_NET ? "(global-name \"com.apple.trustd\") (global-name \"com.apple.trustd.agent\") (global-name \"com.apple.dnssd.service\") (global-name \"com.apple.SystemConfiguration.configd\") (global-name \"com.apple.SystemConfiguration.DNSConfiguration\") (global-name \"com.apple.networkd\") (global-name \"com.apple.nehelper\")" : "");
+    if (!(sq_may & SQ_MAY_NET)) n += snprintf(p + n, sizeof p - (size_t)n, "(deny network*)(deny system-socket)");
     else if (!(sq_may & SQ_MAY_LOCAL)) n += snprintf(p + n, sizeof p - (size_t)n, "(deny network-outbound (remote unix-socket))(allow network-outbound (literal \"/private/var/run/mDNSResponder\"))");
-    if (!(sq_may & SQ_MAY_FILES)) n += snprintf(p + n, sizeof p - (size_t)n, "(deny file-write*)(allow file-write* (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/tty\") (literal \"/dev/dtracehelper\"))"
+    if (!(sq_may & SQ_MAY_FILES)) n += snprintf(p + n, sizeof p - (size_t)n, "(deny user-preference-read)(deny user-preference-write)(deny file-mknod)(deny file-write*)(allow file-write* (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/tty\") (literal \"/dev/dtracehelper\"))"
         "(deny file-read-data)(allow file-read-data (literal \"/\") (subpath \"/usr\") (subpath \"/System\") (subpath \"/Library\") (subpath \"/opt/homebrew\") (subpath \"/nix/store\")"
         "(subpath \"/private/etc/ssl\") (subpath \"/private/var/db/timezone\") (subpath \"/private/var/db/dyld\") (literal \"/private/etc/hosts\") (literal \"/private/etc/resolv.conf\") (literal \"/private/var/run/resolv.conf\") (literal \"/private/etc/services\") (literal \"/private/etc/localtime\")"
         "(literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/tty\") (literal \"/dev/random\") (literal \"/dev/urandom\"))");

@@ -22,7 +22,11 @@
 #include <sys/syscall.h>
 #endif
 extern char **environ;
-#define COUNT 16
+#ifdef __APPLE__
+#include <IOKit/IOKitLib.h>
+#include <sys/mount.h>
+#endif
+#define COUNT 18
 static int early[COUNT];
 static const char *in(const char *name) {
     static char p[1024];
@@ -67,6 +71,13 @@ static int attempt(int n) {
         close(from); if ((pid = fork()) < 0) return errno; if (!pid) { fexecve(fd, args, environ); _exit(errno); } close(fd); return ran(pid); }
 #endif
     case 15: { char c = 'x'; int tty = open("/dev/tty", O_RDWR); if (tty < 0) tty = 0; return ioctl(tty, TIOCSTI, &c) ? errno : 0; }
+#ifdef __APPLE__
+    // Without arguments it comes to nothing, but only the sandbox says EPERM.
+    case 16: return !mount("nfs", in("."), MNT_RDONLY, 0) || errno != EPERM ? 0 : EPERM;
+    // Keys and the mouse. It opens the way and sends nothing.
+    case 17: { io_connect_t c = 0; io_service_t s = IOServiceGetMatchingService(0, IOServiceMatching("IOHIDSystem"));
+        return !s ? ENOENT : IOServiceOpen(s, mach_task_self(), 1, &c) ? EPERM : (IOServiceClose(c), 0); }
+#endif
     }
     return -1;
 }

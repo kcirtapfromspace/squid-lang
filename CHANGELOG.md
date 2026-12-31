@@ -2,10 +2,12 @@
 
 ## 0.2.1
 
-Two mistakes in 0.2.0 that broke the promise that memory is safe. Nothing else has changed.
+Mistakes in 0.2.0 that broke two promises: that memory is safe, and that the kernel holds a program to its signature. Nothing else has changed.
 
 - **A call could read memory that it had just given back.** `f(mut a, a?)` with a list or text in the `Option` worked on what was left of it once `f` had changed `a`, and could give a wrong answer without a word.
 - **A function that only the library should use could be called**: `Vec._reorder(mut xs, order)`, which does not check the positions. All functions that start with `_` are closed now, also by their full name.
+- **On a Mac, C code in a program without any rights could still get out.** It could type a command into the terminal that the program was started from, which the shell ran afterwards; ask the kernel to mount a network drive;
+  open the way to the keyboard and the mouse; and have a service of the system fetch an address from a certificate. All of that is refused now. Programs that are all Squid could not do any of it, and Linux was not affected.
 
 ## 0.2.0 (2026-12-30)
 
