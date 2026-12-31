@@ -1,4 +1,4 @@
-"""The compiler that has `prove`: the one written in Squid. Built here if SQUIDC is the other one."""
+"""The compiler that has `prove` and `debug`: the one written in Squid. Built here if SQUIDC is the other one."""
 import os, pathlib, subprocess, tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent

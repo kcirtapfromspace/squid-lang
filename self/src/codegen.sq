@@ -8,6 +8,7 @@ import "./check"
 import "./constants"
 import "./diag"
 import "./sema"
+import "./stops"
 import "./tir"
 import "./tree"
 import "./types"
@@ -18,6 +19,8 @@ pub struct Options {
     filter: Option(str) = .none
     /// Tells the C compiler which line of the program each line of C comes from.
     lines: bool = false
+    /// The program can be held at each statement.
+    debug: bool = false
     target: types.Target = .native
 }
 
@@ -29,11 +32,13 @@ pub struct Output {
     libs: Vec(str)
     /// What each C function is called in the program; only with `lines`.
     names: HashMap(str, Name)
+    /// Only with `debug`.
+    tables: stops.Tables = stops.Tables {}
 }
 
 pub fn generate(mut s: sema.Sema, options: Options) !alloc !panic -> Output {
     let empty = sema.Sema { diags: diag.Diags {}, packages: [], modules: [], root: 0 }
-    let g = Gen { s, lines: options.lines }
+    let g = Gen { s, lines: options.lines, debug: options.debug }
     s = empty
     g.program(options)
     let code = "\n// types\n"
@@ -52,8 +57,9 @@ pub fn generate(mut s: sema.Sema, options: Options) !alloc !panic -> Output {
     if options.target == .native { code += "const SqTraceName sq_trace_names[] = {\n" + g.trace_names + "    {0, 0}\n};\n" }
     let libs = g.libs.items()
     let names = g.names
+    let tables = g.tables
     s = g.s
-    Output { code, libs, names, may }
+    Output { code, libs, names, may, tables }
 }
 
 struct Gen {
@@ -91,6 +97,8 @@ struct Gen {
     names: HashMap(str, Name) = HashMap.new()
     n_sites: i64 = 0
     n_lambdas: i64 = 0
+    debug: bool = false
+    tables: stops.Tables = stops.Tables {}
 }
 
 // ---- types
@@ -825,6 +833,7 @@ fn Gen.thunk(mut self, id: i64) !alloc !panic -> str {
 fn Gen.body(mut self, b: tir.Body, header: str, prologue: str, panic_above: bool) !alloc !panic {
     let f = Fun { body: b, ret: b.ret, at: b.body.span }
     f.set_body(b)
+    f.watched = self.debug && !self.is_library(b)
     if self.lines || self.s.target == .native { self.note(b, header, panic_above) }
     f.w += prologue
     for p in b.params {
@@ -834,6 +843,7 @@ fn Gen.body(mut self, b: tir.Body, header: str, prologue: str, panic_above: bool
         f.line(self, "(void)${cn};")
     }
     for k in b.captures { f.text[k.inner] = "env->c${k.inner}" }
+    if f.watched { f.begin(mut self, header) }
     f.push_frame()
     // Snapshots outlive the normal unwind, including deferred actions.
     for k in b.snapshots {
@@ -848,6 +858,7 @@ fn Gen.body(mut self, b: tir.Body, header: str, prologue: str, panic_above: bool
         }
     }
     for r in b.pre { f.contract(mut self, r, "a `requires` contract is broken") }
+    f.stop_in(mut self, b.body)
     let v = f.expr(mut self, b.body)
     if b.body.ty != types.NEVER {
         let out: Option(str) = if b.ret == types.UNIT || b.ret == types.NEVER {
@@ -859,7 +870,8 @@ fn Gen.body(mut self, b: tir.Body, header: str, prologue: str, panic_above: bool
     }
     f.pop_frame(mut self, false)
     if self.lines { self.bodies += self.line_mark(b.body.span) }
-    self.bodies += "${header} {\n${f.w}}\n${self.no_line()}\n"
+    let frame = if f.watched { f.end(mut self) } else { "" }
+    self.bodies += "${header} {\n${frame}${f.w}}\n${self.no_line()}\n"
 }
 
 /// What follows is in no file of the program.
@@ -872,10 +884,12 @@ fn Gen.line_mark(self, at: tree.Span) !alloc -> str {
     "#line ${line} ${c_string(self.s.diags.files[at.file].path)}\n"
 }
 
-fn Gen.mine(self, b: tir.Body) -> str {
-    let is_std = self.s.diags.files[b.body.span.file].path.starts_with("std/")
-    if self.s.target == .native && !is_std { "SQ_MINE " } else { "" }
-}
+fn Gen.mine(self, b: tir.Body) -> str { if self.s.target == .native && !self.is_std(b) { "SQ_MINE " } else { "" } }
+
+fn Gen.is_std(self, b: tir.Body) -> bool { self.s.diags.files[b.body.span.file].path.starts_with("std/") }
+
+/// The same by where it comes from: a program may have a folder `std` of its own.
+fn Gen.is_library(self, b: tir.Body) !alloc -> bool { self.s.modules.any(|m| m.file == b.body.span.file && self.s.packages[m.package].is_std) }
 
 /// Notes what the C function that starts with `header` is in the program.
 fn Gen.note(mut self, b: tir.Body, header: str, panic_above: bool) !alloc !panic {
@@ -890,7 +904,7 @@ fn Gen.note(mut self, b: tir.Body, header: str, panic_above: bool) !alloc !panic
             break
         }
     }
-    let text = if header.byte(start) == 'l' { "closure in ${b.name}" } else { b.name }
+    let text = title(b, header[start..end])
     if !panic_above { self.trace_names += "    {" + c_string(header[start..end]) + ", " + c_string(text) + "},\n" }
     if !self.lines { return }
     let at = b.body.span
@@ -902,6 +916,9 @@ fn Gen.note(mut self, b: tir.Body, header: str, panic_above: bool) !alloc !panic
         is_std: path.starts_with("std/")
     }
 }
+
+/// What people call the C function `symbol`.
+fn title(b: tir.Body, symbol: str) !alloc -> str { if symbol.starts_with("l") { "closure in ${b.name}" } else { b.name } }
 
 fn Gen.param_list(mut self, b: tir.Body, first: str) !alloc !panic -> str {
     let ps = first
@@ -1088,6 +1105,12 @@ fn Gen.program(mut self, o: Options) !alloc !panic {
         k += 1
     }
     self.protos += "static void init_constants(void);\n"
+    if self.debug {
+        let n = self.tables.stops.len()
+        self.decls += "static SqFlag sq_debug_at[${n + 1}];\nstatic SqFlag sq_debug_left;\n"
+        self.descs += "static const SqType *const sq_debug_types[] = {${self.tables.types.join(", ")}${if self.tables.types.is_empty() { "0" } else { "" }}};\n"
+        init = "    sqx_debug_start(sq_debug_at, &sq_debug_left, ${n}, sq_debug_types);\n" + init
+    }
     self.bodies += "static void init_constants(void) {\n${init}}\n\n${main}"
 }
 
@@ -1820,7 +1843,8 @@ struct Val {
 
 enum Cleanup {
     drop(str, i64)
-    later(tir.Node)
+    /// With the names that it can see.
+    later(tir.Node, i64)
 }
 
 /// A place with its indexes worked out, waiting for its address.
@@ -1850,6 +1874,16 @@ struct Fun {
     is_test: bool = false
     /// What the code written now is for.
     at: tree.Span = tree.Span {}
+    /// For the debugger: whether it can stop in here, the function's number, where the code written now belongs to, and how long
+    /// `fv` has to be. `scope` is the innermost name that can be seen, `scopes` and `places` what it and `now` were at the start
+    /// of each frame.
+    watched: bool = false
+    routine: i64 = 0
+    now: i64 = 0
+    room: i64 = 1
+    scope: i64 = -1
+    scopes: Vec(i64) = []
+    places: Vec(i64) = []
 }
 
 fn empty_body() -> tir.Body {
@@ -1897,11 +1931,20 @@ fn Fun.site(self, mut g: Gen, span: tree.Span) !alloc -> str {
 
 fn Fun.push_frame(mut self) !alloc {
     self.frames.push([])
+    if !self.watched { return }
+    self.scopes.push(self.scope)
+    self.places.push(self.now)
 }
 
 fn Fun.pop_frame(mut self, mut g: Gen, reached: bool) !alloc !panic {
+    let place = self.places.pop() ?? 0
+    // What comes now belongs to the statement around it.
+    if reached && self.watched { self.withdraw(mut g, self.frames.len() - 1, place) }
     if reached { self.unwind(mut g, self.frames.len() - 1) }
     let _ = self.frames.pop()
+    if !self.watched { return }
+    self.scope = self.scopes.pop() ?? -1
+    self.now = place
 }
 
 /// Code that leaves every frame from the innermost down to `depth`.
@@ -1910,6 +1953,9 @@ fn Fun.unwind(mut self, mut g: Gen, depth: i64) !alloc !panic {
     let entry = self.entry
     self.entry = .none
     defer { self.entry = entry }
+    let scope = self.scope
+    let now = self.now
+    if self.watched { self.withdraw(mut g, depth, now) }
     let i = self.frames.len()
     while i > depth {
         i -= 1
@@ -1921,20 +1967,25 @@ fn Fun.unwind(mut self, mut g: Gen, depth: i64) !alloc !panic {
                     let dt = g.drop_text(ty, name)
                     self.line(g, dt)
                 }
-                .later(n) => {
+                .later(n, names) => {
                     // From before a loop: it may do what the loop does not.
                     let seen = self.seen
                     self.seen = seen.filter(|x| x.depth <= i)
                     self.line(g, "{ // defer")
+                    self.scope = names
                     self.push_frame()
+                    self.stop_in(mut g, n)
                     let _ = self.expr(mut g, n)
                     self.pop_frame(mut g, true)
                     self.line(g, "}")
+                    if self.watched { self.withdraw(mut g, depth, now) }
                     self.seen = seen
                 }
             }
         }
     }
+    self.scope = scope
+    self.now = now
 }
 
 fn Fun.own(mut self, mut g: Gen, name: str, ty: i64) !alloc !panic {
@@ -1956,6 +2007,83 @@ fn Fun.disown(mut self, name: str) !alloc {
             }
         }
     }
+}
+
+// ---- for the debugger: where it can stop, and what can be seen there
+
+/// The frame that is told of at the start of the function, and its parameters.
+fn Fun.begin(mut self, mut g: Gen, header: str) !alloc !panic {
+    let b = self.body
+    let head = header[..header.find("(").unwrap()]
+    let symbol = head[max(head.find_last(" ") ?? -1, head.find_last("*") ?? -1) + 1..]
+    let result = if b.ret == types.UNIT || b.ret == types.NEVER { -1 } else { g.type_number(b.ret) }
+    self.routine = g.tables.routines.len()
+    self.now = g.tables.stop(self.routine, b.body.span, -1, .enter)
+    g.tables.routines.push(stops.Routine { name: title(b, symbol), at: b.body.span, first: self.now, result })
+    for k in b.captures { self.reveal(mut g, k.inner, "") }
+    for p in b.params { self.reveal(mut g, p, "") }
+    g.tables.stops[self.now].scope = self.scope
+}
+
+/// The first line of the function, once all of it is written.
+fn Fun.end(self, mut g: Gen) !alloc -> str {
+    let first = g.tables.routines[self.routine].first
+    let count = g.tables.stops.len() - first
+    g.tables.routines[self.routine].count = count
+    "    SqFrame fr; void *fv[${self.room}]; sqx_debug_enter(&fr, fv, ${first}, ${count});\n"
+}
+
+fn Fun.stop(mut self, mut g: Gen, at: tree.Span, kind: stops.Kind) !alloc {
+    if !self.watched { return }
+    self.now = g.tables.stop(self.routine, at, self.scope, kind)
+    let n = self.now
+    self.line(g, "fr.at = ${n};${if kind == .silent { "" } else { " if (SQ_UNLIKELY(sq_debug_at[${n}])) sqx_debug_stop(&fr);" }}")
+}
+
+/// The names of the frames from `depth` inwards are about to end: from here on nobody may look at them.
+fn Fun.withdraw(mut self, mut g: Gen, depth: i64, place: i64) !alloc {
+    if self.scope == self.scopes[depth] { return }
+    self.scope = self.scopes[depth]
+    self.stop(mut g, g.tables.stops[place].at, .silent)
+}
+
+/// After an `if`, a `match` or a block that has a value: the rest belongs to the statement around it again.
+fn Fun.back(mut self, mut g: Gen, place: i64) !alloc { if self.watched { self.stop(mut g, g.tables.stops[place].at, .silent) } }
+
+/// Before an expression that stands where a statement could. A block has its own.
+fn Fun.stop_in(mut self, mut g: Gen, n: tir.Node) !alloc {
+    if !self.watched { return }
+    if let .block(_, _) = n.kind { return }
+    self.stop(mut g, n.span, .statement)
+}
+
+/// The variable has its value now and can be seen, to the end of the frame. `name` is what to call it, if not by its own.
+fn Fun.reveal(mut self, mut g: Gen, id: i64, name: str) !alloc !panic {
+    if !self.watched { return }
+    let l = self.body.locals[id]
+    let ty = g.type_number(l.ty)
+    self.scope = g.tables.bind(if name == "" { l.name } else { name }, id, ty, self.scope, self.now, l.span)
+    let slot = g.tables.vars[self.scope].slot
+    self.room = max(self.room, slot + 1)
+    self.line(g, "fv[${slot}] = &${self.text[id]};")
+}
+
+fn Fun.reveal_all(mut self, mut g: Gen, p: tir.Pattern) !alloc !panic {
+    if !self.watched { return }
+    let names: Vec(i64) = []
+    binds(p, mut names)
+    for id in names { self.reveal(mut g, id, "") }
+}
+
+/// Its value has moved on.
+fn Fun.hide(mut self, mut g: Gen, id: i64) !alloc {
+    if !self.watched { return }
+    for v in g.tables.visible(self.scope) { if v.id == id { return self.line(g, "fv[${v.slot}] = 0;") } }
+}
+
+fn Gen.type_number(mut self, t: i64) !alloc !panic -> i64 {
+    let d = self.desc(t)
+    self.tables.type_of(d)
 }
 
 // ---- values
@@ -1992,6 +2120,7 @@ fn Fun.take_leaving(mut self, mut g: Gen, n: tir.Node, v: Val, depth: i64) !allo
     let c = g.c_type(v.ty)
     self.line(g, "${c} ${t} = ${v.code};")
     self.line(g, "memset(&${v.code}, 0, sizeof ${v.code});")
+    if self.watched && let .local(id) = n.kind { self.hide(mut g, id) }
     t
 }
 
@@ -2004,7 +2133,7 @@ fn Fun.movable(self, n: tir.Node, depth: i64) -> bool {
         for c in self.frames[i] {
             match c {
                 // It may still read the variable.
-                .later(_) => return false
+                .later(_, _) => return false
                 .drop(dname, _) => if dname == name { found = true }
             }
         }
@@ -2067,6 +2196,7 @@ fn Fun.pointer(mut self, mut g: Gen, v: Val) !alloc !panic -> Val {
 }
 
 fn Fun.contract(mut self, mut g: Gen, n: tir.Node, what: str) !alloc !panic {
+    self.stop(mut g, n.span, .silent)
     self.line(g, "{")
     self.push_frame()
     let v = self.expr(mut g, n)
@@ -2090,11 +2220,25 @@ fn Fun.ret_(mut self, mut g: Gen, code: Option(str)) !alloc !panic {
         let saved = self.frames
         let seen = self.seen
         let entry = self.entry
+        let scope = self.scope
+        let scopes = self.scopes
+        let places = self.places
+        let now = self.now
         self.frames = []
         self.seen = []
         self.entry = .none
+        if self.watched {
+            // The variables are gone by now.
+            self.scope = scopes[0]
+            for k in self.body.snapshots { self.reveal(mut g, k.inner, "old(${if k.path == "" { self.body.locals[k.outer].name } else { k.path }})") }
+            if let .some(r) = self.body.result_local { self.reveal(mut g, r, "result") }
+        }
         self.push_frame()
         for e in self.body.post { self.contract(mut g, e, "an `ensures` contract is broken") }
+        if self.watched {
+            self.scopes = scopes
+            self.withdraw(mut g, 0, now)
+        }
         for k in self.body.snapshots {
             let ty = self.body.locals[k.inner].ty
             if g.managed(ty) {
@@ -2105,6 +2249,14 @@ fn Fun.ret_(mut self, mut g: Gen, code: Option(str)) !alloc !panic {
         self.frames = saved
         self.seen = seen
         self.entry = entry
+        self.scope = scope
+        self.scopes = scopes
+        self.places = places
+        self.now = now
+    }
+    if self.watched {
+        self.line(g, "*fr.top = fr.up;")
+        self.line(g, "if (SQ_UNLIKELY(sq_debug_left)) sqx_debug_leave(&fr, ${if code.is_some() { "&" + name } else { "0" }});")
     }
     if code.is_some() { self.line(g, "return ${name};") } else { self.line(g, "return;") }
 }
@@ -2315,7 +2467,8 @@ fn Fun.statements(mut self, mut g: Gen, block: tir.Node, stmts: Vec(tir.Stmt)) !
         let saved = false
         if let .bind(id, value) = s && let .call(_, args) = value.kind {
             let next = g.pieces(value)
-            if !next.is_empty() {
+            // In the debugger the list has to be there.
+            if !next.is_empty() && !self.watched {
                 for j in (i + 1)..stmts.len() {
                     let .each(_, _, iter, _, _) = stmts[j] else { continue }
                     let .local(k) = iter.kind else { continue }
@@ -2356,6 +2509,20 @@ fn Fun.statement(mut self, mut g: Gen, s: tir.Stmt, stream: str) !alloc !panic {
         .each_number(_, from, _, _, _) => from.span
         .each(_, _, iter, _, _) => iter.span
     }
+    let at = self.at
+    if self.watched {
+        match s {
+            // A loop stops before each round, and what is put off when it runs.
+            .loop(_, _, _) | .later(_) => {}
+            .bind(id, _) => self.stop(mut g, self.body.locals[id].span, .statement)
+            .expr(n) => {
+                if let .block(_, _) = n.kind { self.stop(mut g, n.span, .silent) }
+                self.stop_in(mut g, n)
+            }
+            _ => self.stop(mut g, at, .statement)
+        }
+    }
+    let here = self.now
     match s {
         .bind(local_id, value) => {
             let local = self.body.locals[local_id]
@@ -2369,12 +2536,15 @@ fn Fun.statement(mut self, mut g: Gen, s: tir.Stmt, stream: str) !alloc !panic {
             if value.ty != types.NEVER {
                 let taken = if given { v.code } else { self.take(mut g, v) }
                 self.line(g, "${name} = ${taken};")
+                if given && let .local(i) = value.kind { self.hide(mut g, i) }
             }
             self.pop_frame(mut g, value.ty != types.NEVER)
             self.line(g, "}")
             if value.ty == types.NEVER { return }
             self.line(g, "(void)${name};")
             self.own(mut g, name, local.ty)
+            self.now = here
+            self.reveal(mut g, local_id, "")
         }
         .bind_pattern(pattern, value, other) => {
             // What it was taken from stays until the names have their own copies.
@@ -2410,6 +2580,8 @@ fn Fun.statement(mut self, mut g: Gen, s: tir.Stmt, stream: str) !alloc !panic {
                 let name = self.c_name(b)
                 self.line(g, "(void)${name};")
                 self.own(mut g, name, self.body.locals[b].ty)
+                self.now = here
+                self.reveal(mut g, b, "")
             }
         }
         .assign(target, op, value, span) => {
@@ -2497,6 +2669,7 @@ fn Fun.statement(mut self, mut g: Gen, s: tir.Stmt, stream: str) !alloc !panic {
             self.push_frame()
             self.line(g, "bool ${go} = false;")
             for v in inv { self.contract(mut g, v, "an `invariant` is broken") }
+            self.stop(mut g, at, .statement)
             self.conditions(mut g, conds, 0, go, body, .none)
             self.line(g, "if (!${go}) break;")
             self.pop_frame(mut g, true)
@@ -2519,7 +2692,10 @@ fn Fun.statement(mut self, mut g: Gen, s: tir.Stmt, stream: str) !alloc !panic {
             self.line(g, "for (${c} ${i} = ${from.code}; ${i} < ${to.code}; ${i}++) {")
             self.loops.push(self.frames.len())
             self.push_frame()
+            self.now = here
+            self.reveal(mut g, local_id, "")
             for v in inv { self.contract(mut g, v, "an `invariant` is broken") }
+            self.stop(mut g, at, .again)
             let _ = self.expr(mut g, body)
             self.pop_frame(mut g, body.ty != types.NEVER)
             let _ = self.loops.pop()
@@ -2624,6 +2800,9 @@ fn Fun.statement(mut self, mut g: Gen, s: tir.Stmt, stream: str) !alloc !panic {
             }
             self.loops.push(self.frames.len())
             self.push_frame()
+            self.now = here
+            for x in [first, second] { if let .some(id) = x { self.reveal(mut g, id, "") } }
+            self.stop(mut g, at, .again)
             let _ = self.expr(mut g, body)
             self.pop_frame(mut g, body.ty != types.NEVER)
             let _ = self.loops.pop()
@@ -2634,7 +2813,7 @@ fn Fun.statement(mut self, mut g: Gen, s: tir.Stmt, stream: str) !alloc !panic {
         }
         .later(n) => {
             let last = self.frames.len() - 1
-            self.frames[last].push(.later(n))
+            self.frames[last].push(.later(n, self.scope))
         }
     }
 }
@@ -2651,8 +2830,10 @@ fn Fun.alias(mut self, mut g: Gen, v: Val) !alloc !panic -> Val {
 fn Fun.subject(mut self, mut g: Gen, n: tir.Node, later: Vec(tir.Node)) !alloc !panic -> Val {
     let ev = self.expr(mut g, n)
     let v = self.steady(mut g, n, ev, later)
-    if v.owned || v.cheap { return v }
+    if v.owned || v.cheap && !self.watched { return v }
     let is_local = match n.kind { .local(_) => true, _ => false }
+    // For the debugger it has to have an address, so a literal will not do.
+    if v.cheap && is_local { return v }
     if root(n).is_some() && !is_local { return self.pointer(mut g, v) }
     if is_local { return v }
     self.alias(mut g, v)
@@ -2662,6 +2843,7 @@ fn Fun.subject(mut self, mut g: Gen, n: tir.Node, later: Vec(tir.Node)) !alloc !
 fn Fun.conditions(mut self, mut g: Gen, conds: Vec(tir.Cond), i: i64, go: str, then: tir.Node, out: Option(str)) !alloc !panic {
     if i == conds.len() {
         self.line(g, "${go} = true;")
+        self.stop_in(mut g, then)
         self.into(mut g, then, out)
         return
     }
@@ -2682,6 +2864,10 @@ fn Fun.conditions(mut self, mut g: Gen, conds: Vec(tir.Cond), i: i64, go: str, t
         self.line(g, "if (${cv.code}) {")
     }
     self.push_frame()
+    if let .some(p) = c.pattern {
+        self.reveal_all(mut g, p)
+        if i + 1 < conds.len() { self.stop(mut g, conds[i + 1].node.span, .silent) }
+    }
     self.conditions(mut g, conds, i + 1, go, then, out)
     self.pop_frame(mut g, then.ty != types.NEVER)
     self.line(g, "}")
@@ -3085,11 +3271,13 @@ fn Fun.expr_of(mut self, mut g: Gen, n: tir.Node) !alloc !panic -> Val {
                 self.line(g, "{")
                 self.push_frame()
                 self.statements(mut g, n, stmts)
+                self.stop_in(mut g, val)
                 let v = self.expr(mut g, val)
                 let taken = self.take_leaving(mut g, val, v, self.frames.len() - 1)
                 self.line(g, "${t} = ${taken};")
                 self.pop_frame(mut g, true)
                 self.line(g, "}")
+                self.back(mut g, self.now)
                 self.own(mut g, t, n.ty)
                 Val { code: t, ty: n.ty, owned: g.managed(n.ty), cheap: true }
             } else {
@@ -3100,6 +3288,7 @@ fn Fun.expr_of(mut self, mut g: Gen, n: tir.Node) !alloc !panic -> Val {
             }
         }
         .choose(conds, then, other) => {
+            let now = self.now
             let has = n.ty != types.UNIT && n.ty != types.NEVER
             let t: Option(str) = if has { .some(self.temp()) } else { .none }
             if let .some(r) = t {
@@ -3110,11 +3299,13 @@ fn Fun.expr_of(mut self, mut g: Gen, n: tir.Node) !alloc !panic -> Val {
                 let cv = self.expr(mut g, conds[0].node)
                 self.line(g, "if (${cv.code}) {")
                 self.push_frame()
+                self.stop_in(mut g, then)
                 self.into(mut g, then, t)
                 self.pop_frame(mut g, then.ty != types.NEVER)
                 if let .some(e) = other {
                     self.line(g, "} else {")
                     self.push_frame()
+                    self.stop_in(mut g, e)
                     self.into(mut g, e, t)
                     self.pop_frame(mut g, e.ty != types.NEVER)
                 }
@@ -3126,6 +3317,7 @@ fn Fun.expr_of(mut self, mut g: Gen, n: tir.Node) !alloc !panic -> Val {
                 if let .some(e) = other {
                     self.line(g, "if (!${go}) {")
                     self.push_frame()
+                    self.stop_in(mut g, e)
                     self.into(mut g, e, t)
                     self.pop_frame(mut g, e.ty != types.NEVER)
                     self.line(g, "}")
@@ -3136,10 +3328,12 @@ fn Fun.expr_of(mut self, mut g: Gen, n: tir.Node) !alloc !panic -> Val {
             if n.ty == types.NEVER { self.line(g, "__builtin_unreachable();") }
             if !has { return Val { code: "0", ty: types.UNIT, cheap: true } }
             let r = t.unwrap()
+            self.back(mut g, now)
             self.own(mut g, r, n.ty)
             Val { code: r, ty: n.ty, owned: g.managed(n.ty), cheap: true }
         }
         .matches(subject_node, arms) => {
+            let now = self.now
             let has = n.ty != types.UNIT && n.ty != types.NEVER
             let t: Option(str) = if has { .some(self.temp()) } else { .none }
             if let .some(r) = t {
@@ -3169,10 +3363,13 @@ fn Fun.expr_of(mut self, mut g: Gen, n: tir.Node) !alloc !panic -> Val {
                 self.line(g, "${prefix}if (${cond}) {")
                 self.bind(mut g, a.pattern, v.code)
                 self.push_frame()
+                self.reveal_all(mut g, a.pattern)
                 if let .some(x) = a.guard {
+                    self.stop(mut g, x.span, .silent)
                     let gv = self.expr(mut g, x)
                     self.line(g, "if (${gv.code}) {")
                     self.push_frame()
+                    self.stop_in(mut g, a.body)
                     self.into(mut g, a.body, t)
                     self.pop_frame(mut g, a.body.ty != types.NEVER)
                     if a.body.ty != types.NEVER {
@@ -3182,6 +3379,7 @@ fn Fun.expr_of(mut self, mut g: Gen, n: tir.Node) !alloc !panic -> Val {
                     self.line(g, "}")
                     self.pop_frame(mut g, true)
                 } else {
+                    self.stop_in(mut g, a.body)
                     self.into(mut g, a.body, t)
                     self.pop_frame(mut g, a.body.ty != types.NEVER)
                     if !chain && a.body.ty != types.NEVER { self.line(g, "goto ${end};") }
@@ -3197,6 +3395,7 @@ fn Fun.expr_of(mut self, mut g: Gen, n: tir.Node) !alloc !panic -> Val {
             if n.ty == types.NEVER { self.line(g, "__builtin_unreachable();") }
             if !has { return Val { code: "0", ty: types.UNIT, cheap: true } }
             let r = t.unwrap()
+            self.back(mut g, now)
             self.own(mut g, r, n.ty)
             Val { code: r, ty: n.ty, owned: g.managed(n.ty), cheap: true }
         }

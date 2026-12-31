@@ -146,6 +146,103 @@ Eight is the most states the search may keep, including the empty shelf. Check `
 The search tries the model. If two senders can each see a free place before either puts a parcel down,
 looking and putting must be separate moves in the model too.
 
+## Stopping to look
+
+A test says that something is wrong, and often you would like to see what the program had in its hands at that
+moment. This one weighs a parcel that is not there.
+
+```squid
+// trap: there is one parcel too many
+struct Order { name: str, grams: i64 }
+
+fn price(orders: Vec(Order), at: i64) -> i64 {
+    let order = orders[at]
+    if order.grams <= 500 { 90 } else { 150 }
+}
+
+fn total(orders: Vec(Order)) -> i64 {
+    let sum = 0
+    for i in 0..orders.len() + 1 { sum += price(orders, i) }
+    sum
+}
+
+fn main() !io !alloc {
+    print("weighing")
+    print(total([Order { name: "bulbs", grams: 420 }, Order { name: "seed", grams: 900 }]))
+}
+```
+
+Save it as `parcels.sq` and give it to `squidc debug`. You get a prompt, and nothing runs yet. Everything
+after `(squid)` is typed.
+
+```text
+$ squidc debug parcels.sq
+parcels.sq:15: `main`. `run` starts it, `help` says what else there is.
+(squid) run
+weighing
+trap: index 2 is out of range; the length is 2
+price at parcels.sq:5
+>    5 |     let order = orders[at]
+(squid) where
+> 0  price at parcels.sq:5
+  1  total at parcels.sq:11
+  2  main at parcels.sq:17
+(squid) locals
+orders = [Order { name: "bulbs", grams: 420 }, Order { name: "seed", grams: 900 }]
+at = 2
+(squid) up
+total at parcels.sq:11
+>   11 |     for i in 0..orders.len() + 1 { sum += price(orders, i) }
+(squid) print sum
+240
+(squid) print orders[1].grams > 500
+true
+(squid) quit
+```
+
+The program stops at the trap, before it ends, with all its values still there. `where` lists who called whom,
+`locals` every name that can be seen in this place, and `up` goes to the caller. `print` takes a name, a field,
+an index, `len()`, arithmetic and comparisons. It calls no functions of yours, but for a
+type with a `show` of its own.
+
+You need not wait for a trap. Set a breakpoint on a line or a function, with a condition if you like.
+
+```text
+$ squidc debug parcels.sq
+parcels.sq:15: `main`. `run` starts it, `help` says what else there is.
+(squid) break price if at == 1
+breakpoint 1: price at parcels.sq:5
+(squid) run
+weighing
+breakpoint 1
+price at parcels.sq:5
+>    5 |     let order = orders[at]
+(squid) next
+price at parcels.sq:6
+>    6 |     if order.grams <= 500 { 90 } else { 150 }
+(squid) print order
+Order { name: "seed", grams: 900 }
+(squid) finish
+it gave 150
+total at parcels.sq:11
+>   11 |     for i in 0..orders.len() + 1 { sum += price(orders, i) }
+(squid) quit
+```
+
+`next` goes to the next line, `step` goes into the functions that are called on the way, and `finish` runs to
+the end of this one and shows what it gave. An empty line does the last thing again, and `help` lists the rest.
+Ctrl-C stops a program that is busy or waits for something.
+
+When one thread stops, so do the others, each at its next statement. `threads` lists them and `thread 2` looks at
+another one. A thread that waits for a lock or for the network stays where it waits.
+
+A name that has no value yet, or has given its value away, says so. The library is one step: a trap inside of it
+stops at your line that called it. What you type while the program runs goes to the program.
+
+`squidc debug parcels.sq -- a b` gives it arguments. The program runs somewhat slower than with `run`: two to
+five times if it does little but call functions and count, hardly at all if it works with text and lists.
+`editors/README.md` in the repository says how to do the same from VS Code and others.
+
 ## Checking a run
 
 For extra checks on memory accesses, undefined behaviour and leaks, run the native tests with `--sanitize`.

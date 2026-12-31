@@ -33,7 +33,6 @@ Rust has nearly all of this, the last row above all. Where that matters, take Ru
 
 1. **Narrower than "files" and "network".** `!fs` is every file and `!net` every address, and that is where [our own trial](evals/supply/README.md) still loses. A program should be able to say which folders and which hosts, in `squid.toml` or after it
    has read its arguments, and the kernel should hold it to that.
-2. **A debugger**: breakpoints, steps and variables by the names in the source.
-3. **HTTP/2 and HTTP/3**, with TLS in the server.
+2. **HTTP/2 and HTTP/3**, with TLS in the server.
 
 Not planned: Windows, windows and buttons, graphics cards, a registry before there are packages.

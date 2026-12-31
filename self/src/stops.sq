@@ -1,0 +1,78 @@
+//! What `squidc debug` knows of a program that it has compiled: where it can stop, and which names can be seen there.
+//! The program itself only knows the numbers (runtime/debug.c).
+import "./tree"
+
+pub enum Kind {
+    /// The start of a function, before its first statement. Nothing stops there.
+    enter
+    statement
+    /// The next round of a `for`. Stepping stops there, a breakpoint does not.
+    again
+    /// A contract, or the end of a block: only for what is shown if something happens there.
+    silent
+}
+
+pub struct Stop {
+    /// In `Tables.routines`.
+    routine: i64
+    at: tree.Span
+    /// The innermost name that can be seen, or -1.
+    scope: i64
+    kind: Kind
+}
+
+pub struct Var {
+    name: str
+    /// Its number among the body's variables.
+    id: i64
+    /// In the program's `sq_debug_types`.
+    ty: i64
+    /// Where a frame has its address: as many names are around it. So `fv` is only as long as the most names at once.
+    slot: i64
+    /// The next name outwards, or -1.
+    outer: i64
+    /// The stop after which it has its value, and where it is written.
+    stop: i64
+    at: tree.Span
+}
+
+/// A function of the program, or a closure. A generic one is here once for each set of types.
+pub struct Routine { name: str, at: tree.Span, first: i64, count: i64 = 0, result: i64 = -1 }
+
+pub struct Tables {
+    stops: Vec(Stop) = []
+    vars: Vec(Var) = []
+    routines: Vec(Routine) = []
+    types: Vec(str) = []
+    _numbers: HashMap(str, i64) = HashMap.new()
+}
+
+/// The number of the type with this description.
+pub fn Tables.type_of(mut self, desc: str) !alloc -> i64 {
+    if let .some(n) = self._numbers.get(desc) { return n }
+    self._numbers[desc] = self.types.len()
+    self.types.push(desc)
+    self.types.len() - 1
+}
+
+pub fn Tables.stop(mut self, routine: i64, at: tree.Span, scope: i64, kind: Kind) !alloc -> i64 {
+    self.stops.push(Stop { routine, at, scope, kind })
+    self.stops.len() - 1
+}
+
+pub fn Tables.bind(mut self, name: str, id: i64, ty: i64, outer: i64, stop: i64, at: tree.Span) !alloc -> i64 {
+    let slot = if outer < 0 { 0 } else { self.vars[outer].slot + 1 }
+    self.vars.push(Var { name, id, ty, slot, outer, stop, at })
+    self.vars.len() - 1
+}
+
+/// The names from `scope` outwards, the innermost first. One that hides another comes before it.
+pub fn Tables.visible(self, scope: i64) !alloc -> Vec(Var) {
+    let out: Vec(Var) = []
+    let at = scope
+    while at >= 0 {
+        out.push(self.vars[at])
+        at = self.vars[at].outer
+    }
+    out
+}

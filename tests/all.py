@@ -7,7 +7,7 @@ from suites import suites
 
 start = time.time()
 names = ["run", "kept", "std", "cli", "confine", "docs", "lsp", "regex", "libs", "libs_numbers", "libs_services", "term", "libs_media", "libs_packing", "fuzz", "flow", "lengths", "alias", "threads",
-         "audit", "prove", "prove_fuzz", "http_stress", "ws", "tls", "profile", "wasm", "postgres"]
+         "audit", "prove", "prove_fuzz", "http_stress", "ws", "tls", "profile", "wasm", "postgres", "debug"]
 good = suites(names, random_args=sys.argv[1:] or ["200", "1"])
 left = len(names) - len(good)
 print(f"{sum(good)} of {len(good)}{f' ({left} left out)' if left else ''} in {time.time() - start:.0f} s")

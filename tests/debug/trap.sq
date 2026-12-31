@@ -1,0 +1,22 @@
+struct Order { id: i64, price: f64, tags: Vec(str) }
+
+fn price_of(orders: Vec(Order), at: i64) -> f64 {
+    let extra = 0.5
+    let order = orders[at]
+    order.price + extra
+}
+
+fn total(orders: Vec(Order), wanted: Vec(i64)) -> f64 {
+    let sum = 0.0
+    for w in wanted { sum += price_of(orders, w) }
+    sum
+}
+
+fn main() !alloc !io {
+    let orders = [Order { id: 7, price: 1.25, tags: ["new", "red"] }, Order { id: 8, price: 3.0, tags: [] }]
+    let stock: HashMap(str, i64) = HashMap.new()
+    stock["red"] = 4
+    print("adding up")
+    print(total(orders, [1, 0, 2]))
+    print(stock)
+}

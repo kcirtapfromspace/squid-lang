@@ -50,7 +50,7 @@ zig build --release -p ~/.local      # puts squidc in ~/.local/bin
 ```
 
 The compiler also exists in Squid, in `self/`: `squidc run self/pack.sq && squidc build self -o squidc2`. The two give
-the same C for every program. The release has the one in Squid; only that one has `squidc prove`.
+the same C for every program. The release has the one in Squid; only that one has `squidc prove` and `squidc debug`.
 
 `squidc` itself needs only a C compiler: the one that the installer brings along from 0.3.0 on, `cc`, or `$SQUID_CC`. Programs that use `std/http`, `std/sqlite`
 or `std/gzip` link libcurl, libsqlite3 or zlib; macOS has them, on Debian they are
@@ -71,6 +71,7 @@ squidc doc std/http       # what a module offers
 | `prove` | which contracts, indexes, sums and divisions can never fail, and what it could not show about the others |
 | `check` `run` `test` `build` | `check --json` for tools and models; `build -o app` makes one binary; `--target web` or `wasm` makes WebAssembly |
 | `profile` | where a program spends its time and memory, by function and line; `--folded` for flame graph viewers |
+| `debug` | holds a program at a trap, a breakpoint or a step, and shows what its variables have; `--dap` for editors |
 | `fmt` `fix` | one style; `fix` applies what the compiler is sure about, such as missing effects |
 | `lsp` | errors as you type, completion, hover, go to definition, rename (`editors/`) |
 | `add` `fetch` | packages from a path or a git tag, pinned by commit, each held to the effects you allow it |

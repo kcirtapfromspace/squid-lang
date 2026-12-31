@@ -1,0 +1,27 @@
+struct Celsius { of: f64 }
+fn Celsius.show(self) !alloc -> str { "${self.of} °C" }
+
+struct Broken { n: i64 }
+fn Broken.show(self) !alloc -> str { "${[1, 2][self.n]}" }
+
+struct Endless { n: i64 }
+fn Endless.show(self) -> str {
+    let k = self.n
+    while k >= 0 { k += 1 }
+    "never"
+}
+
+enum Tree { leaf, node(Tree, i64, Tree) }
+
+struct All { small: i8, big: u64, byte: u8, low: i64, x: f64, yes: bool, f: fn(i64) -> i64 }
+
+fn look(t: Celsius, b: Broken, e: Endless, tree: Tree, all: All, long: Vec(i64), text: str) !alloc !io {
+    let days = [t, Celsius { of: -3.5 }]
+    print(days.len() + long.len())
+    print(text)
+}
+
+fn main() !alloc !io {
+    let all = All { small: -128, big: 18446744073709551615, byte: 200, low: -9223372036854775808, x: 1e100, yes: true, f: |x| x + 1 }
+    look(Celsius { of: 21.0 }, Broken { n: 2 }, Endless { n: 0 }, .node(.leaf, 5, .node(.leaf, 6, .leaf)), all, Vec.filled(250, 1), "a \"b\"\n\u{1b}[31m ü")
+}

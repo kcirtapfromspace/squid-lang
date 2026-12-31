@@ -1,0 +1,93 @@
+steps.sq:12: `main`. `run` starts it, `help` says what else there is.
+(squid) step
+main at steps.sq:13
+>   13 |     let f = fact(4)
+(squid) step
+fact at steps.sq:2
+>    2 |     if n <= 1 { return 1 }
+(squid) step
+fact at steps.sq:3
+>    3 |     let below = fact(n - 1)
+(squid) step
+fact at steps.sq:2
+>    2 |     if n <= 1 { return 1 }
+(squid) where
+> 0  fact at steps.sq:2
+  1  fact at steps.sq:3
+  2  main at steps.sq:13
+(squid) next
+fact at steps.sq:3
+>    3 |     let below = fact(n - 1)
+(squid) print below
+`below` has no value yet: it gets one on line 3
+(squid) finish
+it gave 6
+fact at steps.sq:3
+>    3 |     let below = fact(n - 1)
+(squid) finish
+it gave 24
+main at steps.sq:13
+>   13 |     let f = fact(4)
+(squid) next
+main at steps.sq:14
+>   14 |     print(f)
+(squid) next
+24
+main at steps.sq:15
+>   15 |     let base = 10
+(squid) step
+main at steps.sq:16
+>   16 |     let ys = [1, 2].map(|y| {
+(squid) 
+closure in main at steps.sq:17
+>   17 |         let z = y + base
+(squid) print y
+1
+(squid) print base
+10
+(squid) next
+closure in main at steps.sq:18
+>   18 |         z * 2
+(squid) where
+> 0  closure in main at steps.sq:18
+  1  main at steps.sq:16
+(squid) next
+main at steps.sq:20
+>   20 |     print(ys)
+(squid) 
+[22, 24]
+main at steps.sq:21
+>   21 |     print(twice(5))
+(squid) print ys
+[22, 24]
+(squid) break twice
+breakpoint 1: twice at steps.sq:8
+(squid) breaks
+1  steps.sq:8  twice  0 times
+(squid) continue
+breakpoint 1
+twice at steps.sq:8
+>    8 |     let one = "${x}"
+(squid) locals
+x = 5
+(squid) continue
+55
+breakpoint 1
+twice at steps.sq:8
+>    8 |     let one = "${x}"
+(squid) locals
+x = "ab"
+(squid) finish
+it gave "abab"
+main at steps.sq:22
+>   22 |     print(twice("ab"))
+(squid) breaks
+1  steps.sq:8  twice  2 times
+(squid) continue
+abab
+The program has ended.
+(squid) continue
+the program is not running; `run` starts it
+(squid) step
+the program is not running; `run` starts it
+(squid) quit

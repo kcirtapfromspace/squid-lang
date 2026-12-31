@@ -11,6 +11,8 @@
   when time is up. A stopped task sees what it sees when a time limit has passed, so there is nothing new to handle.
 - **Arrays of fixed size.** `[i64; 4]` is a type: four numbers that lie in the value itself, in a struct for instance, with no memory of their own. `[0; 4]` makes one. A trie with two links in each node takes 1.04 times as long as the same in Rust,
   and three to four times as long when a `Vec` holds the links.
+- **A debugger.** `squidc debug app.sq` holds a program at a line, at a function or when a condition is true, goes on by lines, and shows variables by their names, as `print` would. A trap stops at your line, with everything still there.
+  It works with threads, and in VS Code, Neovim and other editors that speak the Debug Adapter Protocol (`editors/README.md`). `docs/book/08-tests.md` has a session.
 - **Fixed: a call could read memory that it had just given back.** `f(mut a, a?)` with a list or text in the `Option` worked on what was left of it once `f` had changed `a`, and could give a wrong answer without a word. **0.2.0 has this mistake.**
   Until you have a newer one, write `let x = a?` on a line of its own before the call.
 - Fixed: generic code calls the method of the trait, also where the type has one of the same name by itself. Such a program may print something else now.

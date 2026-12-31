@@ -1,0 +1,139 @@
+names.sq:33: `main`. `run` starts it, `help` says what else there is.
+(squid) break 7
+breakpoint 1: area at names.sq:7
+(squid) break 8
+breakpoint 2: area at names.sq:8
+(squid) break 11
+breakpoint 3: area at names.sq:11
+(squid) run
+breakpoint 3
+area at names.sq:11
+>   11 |             for i, one in all { sum += area(one) + i.to_f64() }
+(squid) locals
+s = .group([.dot, .circle(2.0), .box(2, 3)])
+all = [.dot, .circle(2.0), .box(2, 3)]
+sum = 0.0
+(squid) next
+breakpoint 1
+area at names.sq:7
+>    7 |         .circle(r) => r * r
+(squid) locals
+s = .circle(2.0)
+r = 2.0
+(squid) continue
+breakpoint 2
+area at names.sq:8
+>    8 |         .box(w, h) => (w * h).to_f64()
+(squid) locals
+s = .box(2, 3)
+w = 2
+h = 3
+(squid) next
+area at names.sq:12
+>   12 |             sum
+(squid) print w * h
+`w` is not there any more: it belongs to line 8
+(squid) up
+main at names.sq:34
+>   34 |     print(area(.group([.dot, .circle(2.0), .box(2, 3)])))
+(squid) locals
+there are no names here yet
+(squid) delete 1
+(squid) delete 2
+(squid) delete 3
+(squid) break 38
+breakpoint 4: main at names.sq:38
+(squid) continue
+13.0
+breakpoint 4
+main at names.sq:38
+>   38 |         print("${key}${value}")
+(squid) print key
+"a"
+(squid) print value == 1
+true
+(squid) next
+a1
+main at names.sq:40
+>   40 |     print(load(.none))
+(squid) next
+leaving
+nothing
+main at names.sq:41
+>   41 |     print(load(.some("12")))
+(squid) print key
+`key` is not there any more: it belongs to line 37
+(squid) break load
+breakpoint 5: load at names.sq:19
+(squid) continue
+breakpoint 5
+load at names.sq:19
+>   19 |     let .some(text) = have else { return "nothing" }
+(squid) locals
+have = .some("12")
+(squid) print text
+`text` has no value yet: it gets one on line 19
+(squid) next
+load at names.sq:20
+>   20 |     let list: Vec(str) = [text]
+(squid) next
+load at names.sq:21
+>   21 |     let kept = list
+(squid) next
+load at names.sq:22
+>   22 |     let least = 5
+(squid) next
+load at names.sq:23
+>   23 |     while let .some(last) = kept.pop() {
+(squid) next
+load at names.sq:24
+>   24 |         if let .some(n) = last.to_i64() && n > least {
+(squid) print n > least
+`n` has no value yet: it gets one on line 24
+(squid) next
+load at names.sq:25
+>   25 |             let last = n + 1
+(squid) next
+load at names.sq:26
+>   26 |             print("before ${last}")
+(squid) next
+before 13
+load at names.sq:23
+>   23 |     while let .some(last) = kept.pop() {
+(squid) print last
+`last` has no value yet: it gets one on line 23
+(squid) locals
+have = .some("12")
+text = "12"
+list = ["12"]
+kept = []
+least = 5
+(squid) next
+load at names.sq:29
+>   29 |     let shown = "${text} ${list}"
+(squid) print last
+`last` is not there any more: it belongs to line 23
+(squid) next
+load at names.sq:30
+>   30 |     shown
+(squid) locals
+have = .some("12")
+text = "12"
+list = ["12"]
+kept = []
+least = 5
+shown = "12 [\"12\"]"
+(squid) break 18
+breakpoint 6: load at names.sq:18
+(squid) continue
+breakpoint 6
+load at names.sq:18
+>   18 |     defer print("leaving")
+(squid) locals
+have = .some("12")
+(squid) finish
+leaving
+it gave "12 [\"12\"]"
+main at names.sq:41
+>   41 |     print(load(.some("12")))
+(squid) quit

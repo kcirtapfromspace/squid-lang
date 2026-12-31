@@ -1,0 +1,42 @@
+enum Shape { dot, circle(f64), box(i64, i64), group(Vec(Shape)) }
+
+fn area(s: Shape) -> f64 {
+    match s {
+        .dot => 0.0
+        .circle(r) if r > 100.0 => 1.0
+        .circle(r) => r * r
+        .box(w, h) => (w * h).to_f64()
+        .group(all) => {
+            let sum = 0.0
+            for i, one in all { sum += area(one) + i.to_f64() }
+            sum
+        }
+    }
+}
+
+fn load(have: Option(str)) !alloc !io -> str {
+    defer print("leaving")
+    let .some(text) = have else { return "nothing" }
+    let list: Vec(str) = [text]
+    let kept = list
+    let least = 5
+    while let .some(last) = kept.pop() {
+        if let .some(n) = last.to_i64() && n > least {
+            let last = n + 1
+            print("before ${last}")
+        }
+    }
+    let shown = "${text} ${list}"
+    shown
+}
+
+fn main() !alloc !io {
+    print(area(.group([.dot, .circle(2.0), .box(2, 3)])))
+    let m: HashMap(str, i64) = HashMap.new()
+    m["a"] = 1
+    for key, value in m {
+        print("${key}${value}")
+    }
+    print(load(.none))
+    print(load(.some("12")))
+}

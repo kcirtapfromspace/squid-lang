@@ -613,6 +613,22 @@ static inline void sq_fn_drop(SqFn f) {
     if (f.env && sq_release(&f.env->h)) sq_free_deep(f.env, f.env->drop, 0);
 }
 
+// ---- for `squidc debug` (debug.c)
+
+/// One for each statement: whether to stop there.
+typedef _Atomic uint8_t SqFlag;
+typedef struct SqFrame SqFrame;
+/// A call of one of the program's own functions.
+struct SqFrame {
+    SqFrame *up;
+    SqFrame **top;
+    void **vars;
+    uint64_t id;
+    int64_t first;
+    int64_t count;
+    int64_t at;
+};
+
 // ---- C objects shared by count: locks, sockets, databases
 
 typedef struct SqHandle {

@@ -6,6 +6,8 @@ import "std/path"
 import "std/proc"
 import "std/native"
 import "./codegen"
+import "./dap"
+import "./debug"
 import "./diag"
 import "./doc"
 import "./format"
@@ -23,6 +25,7 @@ import "./project"
 import "./proofs"
 import "./report" as diagnostics
 import "./sema"
+import "./session"
 import "./types"
 import "./wasm"
 import "./wyhash"
@@ -40,6 +43,7 @@ const USAGE = """
                                       --confined: stop where the system cannot hold it to what `main` says; --unconfined
         run, test, build              --sanitize (address, undefined, leaks) or --sanitize=thread (native)
       squidc profile [PATH] [-- ARGS]  where the time goes     --folded FILE for a flame graph viewer; --json
+      squidc debug [PATH] [-- ARGS]  hold it, step, look inside  --dap for editors
       squidc fmt [PATHS]            lay the code out           --check only says which files differ
       squidc fix [PATH]             apply the fixes that `check` suggests
       squidc doc std/NAME [ITEM]    what a module offers       also ./file.sq; alone it lists the modules
@@ -64,6 +68,7 @@ struct App {
     out: Option(str) = .none
     filter: Option(str) = .none
     all: bool = false
+    dap: bool = false
     folded: Option(str) = .none
     names: HashMap(str, codegen.Name) = HashMap.new()
     thread_sanitize: bool = false
@@ -200,6 +205,7 @@ fn with_runtime(s: sema.Sema, out: codegen.Output, options: codegen.Options) !al
     if options.target == .native { code += no_include(library.runtime("trace.c").unwrap()) }
     code += no_include(library.runtime("squid.c").unwrap())
     if options.lines { code += no_include(library.runtime("profile.c").unwrap()) }
+    if options.debug { code += no_include(library.runtime("debug.c").unwrap()) }
     if options.target == .native { code += no_include(library.runtime("confine.c").unwrap()) }
     code += "\n// native modules\n"
     let modules = ""
@@ -227,9 +233,23 @@ fn no_include(c: str) -> str {
 fn App.machine(self, s: sema.Sema, out: codegen.Output, cache: str) !alloc !env !fs !io !panic !proc {
     let wish = env.get("SQUID_NATIVE") ?? ""
     if wish == "no" { return }
-    let bringing = with_library(s, out.libs)
-    let why = match self.image(out, bringing) {
+    let args = [s.modules[s.root].name]
+    args.extend(self.rest)
+    let why = match self.runner(s, out, cache, false) {
         .err(e) => e
+        .ok(r) => "the runner cannot be started: ${native.start(r.program, r.dir, r.image, out.may, args)}"
+    }
+    if wish == "only" { fatal("this has no machine code of ours: ${why}") }
+}
+
+/// What it takes to start a program without a C compiler for it.
+struct Runner { program: str, dir: str, image: Vec(u8) }
+
+fn App.runner(self, s: sema.Sema, out: codegen.Output, cache: str, debug: bool) !alloc !env !fs !io !panic !proc -> Result(Runner, str) {
+    let bringing = with_library(s, out.libs)
+    if debug { bringing.push(library.runtime("debug.c").unwrap()) }
+    match self.image(out, bringing) {
+        .err(e) => .err(e)
         .ok(image) => {
             let objects = project.join(cache, "build/objects")
             make_dir(objects)
@@ -237,15 +257,10 @@ fn App.machine(self, s: sema.Sema, out: codegen.Output, cache: str) !alloc !env 
             for c in bringing { for lib in if c.contains("#define SQ_TLS 1\n") { ["curl"] } else { links(c) } { if !libs.contains(lib) { libs.push(lib) } } }
             let cc = env.get("SQUID_CC") ?? env.get("CC") ?? (if libs.is_empty() { own_cc() } else { .none }) ?? "cc"
             let flags = [cc, "-std=gnu17", "-O2", "-fno-strict-aliasing", "-fno-finite-loops", "-ffp-contract=off", "-w", "-pthread", "-fno-omit-frame-pointer"]
-            let runner = native.compile_one(objects, runner_code(bringing), flags, link_flags(libs))
-            if let .some(bin) = runner.strip_prefix("=") {
-                let args = [s.modules[s.root].name]
-                args.extend(self.rest)
-                "the runner cannot be started: ${native.start(bin, objects, image, out.may, args)}"
-            } else { "the runner cannot be built: ${runner[1..]}" }
+            let runner = native.compile_one(objects, (if debug { "#define SQ_DEBUG 1\n" } else { "" }) + runner_code(bringing), flags, link_flags(libs))
+            if let .some(program) = runner.strip_prefix("=") { .ok(Runner { program, dir: objects, image }) } else { .err("the runner cannot be built: ${runner[1..]}") }
         }
     }
-    if wish == "only" { fatal("this has no machine code of ours: ${why}") }
 }
 
 fn App.image(self, out: codegen.Output, bringing: Vec(str)) !alloc !env !panic -> Result(Vec(u8), str) {
@@ -342,6 +357,12 @@ fn App.compile(mut self, mut f: Program, options: codegen.Options) !alloc !env !
     opts.target = self.target
     let out = codegen.generate(mut f.s, opts)
     if self.starts { self.machine(f.s, out, f.p.cache) }
+    self.by_c(f, out, opts)
+}
+
+/// The program, made by a C compiler.
+fn App.by_c(mut self, f: Program, out: codegen.Output, options: codegen.Options) !alloc !env !fs !io !panic !proc -> str {
+    let opts = options
     let c = with_runtime(f.s, out, opts)
     self.names = c.names
     let cc = ""
@@ -362,6 +383,7 @@ fn App.compile(mut self, mut f: Program, options: codegen.Options) !alloc !env !
         }
         if self.thread_sanitize { flags.extend(["-g", "-DSQ_TSAN", "-fsanitize=thread"]) }
         if self.sanitize { flags.extend(["-g", "-DSQ_LEAKS", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"]) }
+        if options.debug { flags.push("-DSQ_DEBUG") }
         if options.lines { flags.extend(["-g", "-DSQ_PROFILE", "-fno-optimize-sibling-calls"]) }
         // The sanitizers and the profiler open files and start programs themselves.
         if self.unconfined || options.lines || self.sanitize || self.thread_sanitize { flags.push("-DSQ_UNCONFINED") }
@@ -512,6 +534,49 @@ fn App.cmd_run(mut self) !alloc !env !fs !io !panic !proc !thread {
     if f.s.main.is_none() { fatal("there is no `main` in ${f.s.modules[f.s.root].name}") }
     self.starts = true
     self.exec(self.compile(mut f, codegen.Options {}))
+}
+
+/// With a stop at each statement, and all that `session.sq` has to know of it.
+fn App.held(mut self, mut f: Program) !alloc !env !fs !io !panic !proc -> session.Session {
+    let opts = codegen.Options { debug: true }
+    let out = codegen.generate(mut f.s, opts)
+    let args = [f.s.modules[f.s.root].name]
+    args.extend(self.rest)
+    let x = session.Session { program: "", args, tables: out.tables, diags: f.s.diags }
+    let wish = env.get("SQUID_NATIVE") ?? ""
+    let why = "it was asked for something else"
+    if wish != "no" {
+        match self.runner(f.s, out, f.p.cache, true) {
+            .err(e) => { why = e }
+            .ok(r) => return session.Session { program: r.program, dir: r.dir, image: r.image, may: out.may, args, tables: x.tables, diags: x.diags }
+        }
+    }
+    if wish == "only" { fatal("this has no machine code of ours: ${why}") }
+    x.program = self.by_c(f, out, opts)
+    x
+}
+
+/// The same for an editor, which wants to be told what is wrong.
+fn App.launch(self, x: dap.Launch) !alloc !env !fs !io !panic !proc -> Result(session.Session, str) {
+    let app = self
+    app.rest = x.args
+    if x.program != "" { app.paths = [x.program] } else if app.paths.is_empty() { app.paths = [x.cwd] }
+    if !fs.exists(app.paths[0]) { return .err("there is no ${app.paths[0]}\n") }
+    let f = app.analyse(false)
+    f.s.diags.sort()
+    if f.s.diags.errors > 0 { return .err(diagnostics.text(f.s.diags)) }
+    if f.s.main.is_none() { return .err("there is no `main` in ${f.s.modules[f.s.root].name}\n") }
+    let s = app.held(mut f)
+    s.cwd = x.cwd
+    .ok(s)
+}
+
+fn App.cmd_debug(mut self) !alloc !env !fs !io !panic !proc {
+    if self.target != .native { fatal("`squidc debug` works for native programs only") }
+    if self.dap { return dap.run(env.cwd() ?? "", |x| self.launch(x)) }
+    let f = self.front(false)
+    if f.s.main.is_none() { fatal("there is no `main` in ${f.s.modules[f.s.root].name}") }
+    debug.run(self.held(mut f))
 }
 
 fn App.cmd_profile(mut self) !alloc !env !fs !io !panic !proc {
@@ -887,6 +952,7 @@ fn App.flags(mut self, args: Vec(str)) !alloc !io !proc {
                 self.sampling.push(next_value(args, mut i))
             }
             "--all" => { self.all = true }
+            "--dap" => { self.dap = true }
             "--filter" => { self.filter = .some(next_value(args, mut i)) }
             "--target" => { self.target = wasm.parse_target(next_value(args, mut i)) }
             _ => {
@@ -924,6 +990,7 @@ fn main() !alloc !env !fs !io !panic !proc !thread {
         "test" => app.cmd_test()
         "prove" => app.cmd_prove()
         "profile" => app.cmd_profile()
+        "debug" => app.cmd_debug()
         "version" | "--version" => stdout("squidc ${VERSION}\n", "BrokenPipe")
         "help" | "--help" => stdout(USAGE, "BrokenPipe")
         _ => fatal("there is no command `${cmd}`; see `squidc help`")

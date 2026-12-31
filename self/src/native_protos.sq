@@ -193,6 +193,8 @@ pub const PROTOS = """
     bool sq_sampling;
     int sq_continue(int result, SqStr message);
     int sq_samples(const SqTest *tests, int n);
+    void sq_debug_trap(const SqSite *site, const char *kind, SqStr what);
+    void sq_debug_fault(const char *what);
     _Noreturn void sq_die(const SqSite *site, const char *kind, SqStr what);
     void sq_pool_end(void *q);
     void sq_pool_once(void);
@@ -413,6 +415,10 @@ pub const PROTOS = """
     bool sqx__search_parallel(void);
     int64_t sqx__search_filter(SqStr s, int64_t i, SqVec *sets, const SqSite *site);
     int64_t sqx__search_scan(SqStr s, int64_t i, SqVec *first, const SqSite *site);
+    void sqx_debug_enter(SqFrame *fr, void **vars, int64_t first, int64_t count);
+    void sqx_debug_stop(SqFrame *fr);
+    void sqx_debug_leave(SqFrame *fr, const void *result);
+    void sqx_debug_start(SqFlag *at, SqFlag *left, int64_t n, const SqType *const *types);
     SqVec *sqx_env_args(void);
     SqStr sqx_env_program(void);
     SqMap *sqx_env_all(void);
@@ -462,6 +468,16 @@ pub const PROTOS = """
     SqStr sqx_native_compile_one(SqStr dir, SqStr code, SqVec *flags, SqVec *libs);
     SqStr sqx_native_machine(void);
     SqStr sqx_native_start(SqStr runner, SqStr dir, SqVec *image, int64_t may, SqVec *args);
+    void sqx_native_debug_keys(bool raw);
+    int64_t sqx_native_debug_end(void);
+    SqStr sqx_native_debug_start(SqStr runner, SqStr dir, SqVec *image, int64_t may, SqVec *args, SqStr cwd, int64_t how);
+    bool sqx_native_debug_send(SqVec *bytes);
+    void sqx_native_debug_feed(SqVec *bytes);
+    void sqx_native_debug_signal(int64_t sig);
+    SqVec *sqx_native_debug_wait(int64_t ms, bool keys);
+    int64_t sqx_native_debug_ended(void);
+    SqVec *sqx_native_debug_line(void);
+    bool sqx_native_debug_terminal(int64_t fd);
     SqHandle *sqx_net__open(SqStr host, int64_t *port, double timeout, bool server, int64_t *code, SqStr *peer);
     SqHandle *sqx_net__tls(SqStr host, int64_t port, double timeout, SqStr ca, SqStr server, int64_t *code, SqStr *peer, SqStr *error);
     SqHandle *sqx_net__accept(SqHandle *h, int64_t *code, SqStr *peer);

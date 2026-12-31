@@ -328,6 +328,9 @@ const RUNTIME = """
     typedef struct { size_t len; bool locked; char data[128]; } SqLine;
     typedef struct { const char *name; const char *at; void (*run)(void); const char *source; } SqTest;
     typedef struct { const char *symbol; const char *name; } SqTraceName;
+    typedef uint8_t SqFlag;
+    typedef struct SqFrame SqFrame;
+    struct SqFrame { SqFrame *up; SqFrame **top; void **vars; uint64_t id; int64_t first; int64_t count; int64_t at; };
     enum { SQ_UNIT, SQ_BOOL, SQ_I8, SQ_I16, SQ_I32, SQ_I64, SQ_U8, SQ_U16, SQ_U32, SQ_U64, SQ_F64, SQ_STR, SQ_PTR, SQ_HANDLE, SQ_VEC, SQ_MAP, SQ_STRUCT, SQ_ENUM, SQ_FN, SQ_ARRAY };
     FILE *stdout;
     FILE *stderr;

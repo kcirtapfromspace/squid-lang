@@ -1,0 +1,6 @@
+fn down(n: i64) -> i64 { down(n + 1) + 1 }
+
+fn main() !io {
+    let start = 3
+    print(down(start))
+}

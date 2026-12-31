@@ -1,0 +1,21 @@
+fn half(n: i64) -> i64
+    requires n >= 0
+    ensures result * 2 == n
+{
+    let r = n / 2
+    r
+}
+
+fn grow(mut n: i64)
+    ensures n == old(n) + 1
+{
+    let by = if n > 5 { 2 } else { 1 }
+    n += by
+}
+
+fn main() !io {
+    let n = 5
+    grow(mut n)
+    print(half(n))
+    print(half(n + 1))
+}

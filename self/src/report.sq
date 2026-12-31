@@ -3,7 +3,8 @@ import "std/json" as js
 import "./diag"
 import "./tree"
 
-fn line_text(d: diag.Diags, file: i64, line: i64) -> str {
+/// One line of a file, without its end.
+pub fn line_text(d: diag.Diags, file: i64, line: i64) -> str {
     let f = d.files[file]
     let start = f.line_starts[line - 1]
     f.source[start..f.source.find_from("\n", start) ?? f.source.len()]

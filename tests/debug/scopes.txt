@@ -1,0 +1,168 @@
+scopes.sq:51: `main`. `run` starts it, `help` says what else there is.
+(squid) break stop
+breakpoint 1: stop at scopes.sq:4
+(squid) run
+breakpoint 1
+stop at scopes.sq:4
+>    4 |     let here = n
+(squid) up
+main at scopes.sq:53
+>   53 |         let gone = "gone ${stop(1)}"
+(squid) locals
+there are no names here yet
+(squid) continue
+breakpoint 1
+stop at scopes.sq:4
+>    4 |     let here = n
+(squid) up
+main at scopes.sq:52
+>   52 |     let n = both({
+(squid) locals
+there are no names here yet
+(squid) print gone
+`gone` is not there any more: it belongs to line 53
+(squid) continue
+8
+breakpoint 1
+stop at scopes.sq:4
+>    4 |     let here = n
+(squid) up
+big at scopes.sq:10
+>   10 | fn big(n: i64) -> bool { stop(n) > 10 }
+(squid) print n
+3
+(squid) up
+tell at scopes.sq:14
+>   14 |         .number(n) if big(n) => "big ${n}"
+(squid) print n
+3
+(squid) locals
+s = .number(3)
+n = 3
+(squid) continue
+small 3
+breakpoint 1
+stop at scopes.sq:4
+>    4 |     let here = n
+(squid) up
+big at scopes.sq:10
+>   10 | fn big(n: i64) -> bool { stop(n) > 10 }
+(squid) up
+tell at scopes.sq:16
+>   16 |         .word(w) if big(w.len()) => "long ${w}"
+(squid) locals
+s = .word("ab")
+w = "ab"
+(squid) continue
+breakpoint 1
+stop at scopes.sq:4
+>    4 |     let here = n
+(squid) up
+tell at scopes.sq:18
+>   18 |         .word(w) => "${w} of ${stop(w.len())}"
+(squid) locals
+s = .word("ab")
+w = "ab"
+(squid) delete 1
+(squid) break 22
+breakpoint 2: parse at scopes.sq:23; line 22 has no statement
+(squid) break 26
+breakpoint 3: parse at scopes.sq:26
+(squid) continue
+ab of 2
+breakpoint 2
+parse at scopes.sq:23
+>   23 |     let first = text + "!"
+(squid) locals
+text = "x"
+(squid) continue
+first x!
+.none
+breakpoint 2
+parse at scopes.sq:23
+>   23 |     let first = text + "!"
+(squid) locals
+text = "7"
+(squid) next
+parse at scopes.sq:25
+>   25 |     let n = text.to_i64()?
+(squid) locals
+text = "7"
+first = "7!"
+(squid) continue
+breakpoint 3
+parse at scopes.sq:26
+>   26 |     let second = "${n}?"
+(squid) locals
+text = "7"
+first = "7!"
+n = 7
+(squid) next
+parse at scopes.sq:31
+>   31 |     let m = "${n - 1}".to_i64()?
+(squid) locals
+text = "7"
+first = "7!"
+n = 7
+second = "7?"
+(squid) break 37
+breakpoint 4: closure in grow at scopes.sq:37
+(squid) break 46
+breakpoint 5: grow at scopes.sq:46
+(squid) continue
+second 7?7
+first 7!
+.some(6)
+breakpoint 4
+closure in grow at scopes.sq:37
+>   37 |         let next = acc
+(squid) print acc
+[0]
+(squid) next
+closure in grow at scopes.sq:38
+>   38 |         next.push(x)
+(squid) print acc
+`acc` has moved on: another name has its value now
+(squid) print next
+[0]
+(squid) locals
+acc = (moved on)
+x = 4
+next = [0]
+(squid) next
+closure in grow at scopes.sq:39
+>   39 |         next
+(squid) next
+breakpoint 4
+closure in grow at scopes.sq:37
+>   37 |         let next = acc
+(squid) up
+grow at scopes.sq:36
+>   36 |     let all = xs.fold([0], |acc, x| {
+(squid) locals
+xs = [4, 5]
+(squid) continue
+breakpoint 5
+grow at scopes.sq:46
+>   46 |         sum += twice
+(squid) print acc
+there is no `acc` here; `locals` shows what there is
+(squid) print xs
+[4, 5]
+(squid) continue
+breakpoint 5
+grow at scopes.sq:46
+>   46 |         sum += twice
+(squid) locals
+xs = [4, 5]
+all = [0, 4, 5]
+sum = 0
+x = 4
+twice = 8
+(squid) next
+grow at scopes.sq:42
+>   42 |     for x in all
+(squid) next
+grow at scopes.sq:45
+>   45 |         let twice = x * 2
+(squid) quit
