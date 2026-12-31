@@ -1,0 +1,65 @@
+# What Squid says about itself, and how it is tried. README.md has the rules. Another sentence or other conditions are another claim, which starts at zero.
+
+[closed]
+says = "What was asked for is held, or the program does not start: `--confined`, and every line of `[limits]`."
+under = "Programs of `squidc build`. macOS; Linux with glibc, with or without Landlock. Not: WebAssembly, `squidc test`, `--sanitize`, `--unconfined`, which hold nothing and say so."
+refuted = "A program that starts although what was asked for is not held, or a call of `std/limits` that says yes when nothing holds."
+way = "tested"
+every = "change"
+on = ["linux", "macos"]
+check = "claims/checks/closed.py"
+cases = { linux = 16, macos = 17 }
+
+[kept]
+says = "The programs and signatures that were saved from a release compile, run and print the same with the next one, as they are or after `squidc fix`."
+under = "The programs of the guide, the book, the examples and tests/run, and every public signature of the library, saved when the release was published. Not: what the library does where no saved program looks. Another program can still break; whoever shows one adds it."
+refuted = "One of them that does not. A reason, however good, does not undo it."
+way = "tested"
+every = "change"
+on = ["linux", "macos"]
+check = "tests/kept.py"
+cases = { linux = 3116, macos = 3116 }
+
+# From here on: said in our documents, and not on the label. `waits` is what is missing.
+
+[held]
+says = "A finished program cannot do what its `main` does not say, not even through C."
+waits = "Too wide. C can still read the clock and the environment, a program that may start others is not held at all, and on a Mac only programs with foreign code are, unless `--confined` is given. To be cut into sentences by system, one for each thing that the kernel refuses. evals/supply.py prints that a secret was stolen, and ends as if all were well."
+broke = ["2026-12-31 0.2.0 on Macs: C code got out of the sandbox (0.2.1)"]
+
+[memory]
+says = "A program that calls no C of its own cannot touch memory that is not its own."
+waits = "The random programs are the same ones each time. They need new seeds, a least number of finished ones, and planted faults."
+broke = ["2026-12-30 `?` on an Option inside its own type read freed memory (67eee35)", "2026-12-31 0.2.0: `f(mut a, a?)` read freed memory (0.2.1)"]
+
+[loud]
+says = "No mistake with memory, sizes, indices, missing values or errors goes on in silence."
+waits = "evals/safety.py finds a silent case and ends as if all were well. It has to know which cases may be silent, and fail for all others."
+
+[proved]
+says = "A check that `squidc prove` calls proved never stops a program."
+waits = "Tested and not proved: a kernel checks the steps, but nobody has checked the way from Squid to the statements. Two checks at one place cannot be told apart by the random programs, so one of them could be wrong unseen."
+broke = ["2026-12-30 a bound that held on one path only was called proved, found by a reviewer"]
+
+[input]
+says = "What comes from outside cannot stop a program that uses the library, or make it work or remember without end."
+waits = "evals/security.py prints crashes and hangs, and ends as if all were well. `Without end` needs numbers: so much time and memory for each byte."
+broke = ["2026-12-30 keys chosen to collide made a HashMap slow", "2026-12-31 a client could end a server with HTTP/3, not released (8e312fa)"]
+
+[twins]
+says = "Two compilers, written in two languages, make the same C and the same messages of every program that we tried."
+waits = "New random programs each time; the command named for it left them out."
+
+[fast]
+says = "On twelve programs that nobody had tuned for, Squid takes 1.10 times as long as Rust or less, and none takes more than 1.5 times."
+waits = "**It does not hold.** The mean was 1.08, and `prefixes` took 2.7 times as long. The next set of twelve decides. An old set can be run again, but nobody can be blind twice."
+broke = ["2026-12-30 `prefixes` took 2.7 times as long"]
+
+[small]
+says = "Release programs stay below a size that is written down."
+waits = "Which programs, which limits."
+broke = ["2026-12-31 a service had doubled from 0.44 to 0.95 MB in two days, and nobody had noticed"]
+
+[runs]
+says = "A service in Squid answers for months without being started again for a fault of Squid."
+waits = "Somebody has to watch squid-lang.org from outside, and count each start."

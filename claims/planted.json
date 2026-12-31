@@ -1,0 +1,98 @@
+[
+ {
+  "claim": "kept",
+  "what": "Use the population denominator for sample variance.",
+  "breaks": "Running.variance after observations 2 and 4 returns 1 instead of 2.",
+  "changes": [
+   {
+    "file": "compiler/lib/std/stats.sq",
+    "old": ".ok(self._xx / (self._n - 1).to_f64())",
+    "new": ".ok(self._xx / self._n.to_f64())"
+   }
+  ]
+ },
+ {
+  "claim": "kept",
+  "what": "Split the extension at the first dot.",
+  "breaks": "path.extension(\"archive.tar.gz\") returns tar.gz instead of gz.",
+  "changes": [
+   {
+    "file": "compiler/lib/std/path.sq",
+    "old": "let i = s.find_last(\".\")?",
+    "new": "let i = s.find(\".\")?"
+   }
+  ]
+ },
+ {
+  "claim": "kept",
+  "what": "Multiply before dividing when converting degrees to radians.",
+  "breaks": "math.radians(1e308) overflows even though the result should be finite.",
+  "changes": [
+   {
+    "file": "compiler/lib/std/math.sq",
+    "old": "degrees / 180.0 * PI",
+    "new": "degrees * PI / 180.0"
+   }
+  ]
+ },
+ {
+  "claim": "kept",
+  "what": "Apply prerelease number rules to build metadata.",
+  "breaks": "semver.parse(\"1.2.3+001\") rejects a valid version.",
+  "changes": [
+   {
+    "file": "compiler/lib/std/semver.sq",
+    "old": "if !identifiers(build, false)",
+    "new": "if !identifiers(build, true)"
+   }
+  ]
+ },
+ {
+  "claim": "kept",
+  "what": "Treat the upper end of a character range as exclusive.",
+  "breaks": "The compiled glob [a-z] fails to match z.",
+  "changes": [
+   {
+    "file": "compiler/lib/std/glob.sq",
+    "old": "if s.lo <= c && c <= s.hi",
+    "new": "if s.lo <= c && c < s.hi"
+   }
+  ]
+ },
+ {
+  "claim": "kept",
+  "what": "Count one line per CSV record.",
+  "breaks": "csv.records on \"\\\"a\\nb\\\"\\nc\" reports the second record on line 2 instead of line 3.",
+  "changes": [
+   {
+    "file": "compiler/lib/std/csv.sq",
+    "old": "line += _ends(text, counted, i)",
+    "new": "line += if counted < i { 1 } else { 0 }"
+   }
+  ]
+ },
+ {
+  "claim": "kept",
+  "what": "Truncate color channels when converting them to bytes.",
+  "breaks": "A Color with all three channels set to 0.5 produces #7f7f7f instead of #808080 from css().",
+  "changes": [
+   {
+    "file": "compiler/lib/std/color.sq",
+    "old": "fn octet(x: f64) -> u8 { (clip(x) * 255.0).round().to_u8() }",
+    "new": "fn octet(x: f64) -> u8 { (clip(x) * 255.0).to_u8() }"
+   }
+  ]
+ },
+ {
+  "claim": "kept",
+  "what": "Use the caller's ordering directly in the bounded heap.",
+  "breaks": "heap.smallest([7, 1, 5], 2) retains 7 and discards 5.",
+  "changes": [
+   {
+    "file": "compiler/lib/std/heap.sq",
+    "old": "let h = by(|a: T, b: T| before(b, a))",
+    "new": "let h = by(|a: T, b: T| before(a, b))"
+   }
+  ]
+ }
+]

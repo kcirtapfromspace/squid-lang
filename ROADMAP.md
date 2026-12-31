@@ -29,12 +29,30 @@ Nobody outside has used it. That is the largest gap, and no line of code closes 
 
 Rust has nearly all of this, the last row above all. Where that matters, take Rust.
 
-## Next
+## The way there
 
-The last list is done: tasks that end together, arrays of fixed size, a debugger, limits to folders and hosts, HTTP/2 and HTTP/3. All of it goes out with 0.3.0. What it left open:
+Squid was built in days. What it says about itself now has to stand for months, in the open, with its [age and its proof](claims/README.md) next to it. So the next steps are not features. A step ends when its last column is true, and not on a date.
+
+| Step | What happens | Done when |
+|---|---|---|
+| **1. A clean barrel** | The changes that our [first large program](#who-decides-what-gets-built) needed come back into this repository. A change reaches `v1` only after GitHub's machines have passed it, and one command runs here what they run there. | ten changes in a row go in without a red run |
+| **2. Laid down** | `closed` and `kept` are tried with every change, on every system that we release for. The tests of each released library are saved too. 0.3.0 goes out with its `GUARANTEE.json`, signed. The front page of the repository says what there is. | a stranger can take the release and check its label, with nothing from us but the files |
+| **3. More on the label** | One claim after the other gets a verdict and a proof: `held`, cut into sentences for each system; then `memory`, `input`, `twins`. `fast` gets twelve new programs, and both limits decide. | nothing in the readme is missing from the label |
+| **4. Tasted by others** | A first small round of the [trial with models](evals/agents/README.md), then the full one. Three to five people who have not made Squid build something of their own, and we write down where they get stuck. Somebody who knows compilers is asked to read ours. | the results are published, whatever they say |
+| **5. Aged** | A year in which somebody looked. The label for programs that people build themselves. | the claims in the headline have a year, and faults by strangers are found. Only then is 1.0 a question |
+
+**What would make us stop.** If models finish more than ten points fewer tasks in Squid than in the better of Go and Python, or hand in as many wrong programs as finished, the reason for Squid does not hold. Then it stays what it is good for, the language of our own
+programs, and this page says so.
+
+## Who decides what gets built
+
+A feature comes when a real program needs it, and not because another language has it. There are two such programs: one of more than 50,000 lines that is not public yet, and squid-lang.org. What people from outside get stuck on counts like a third.
+Until step 4 is done, there are no new modules without such a need.
+
+Known and waiting for it:
 
 - HTTP/3 has one thread for all connections. With a hundred of them, nghttpx answers thirteen times as many requests.
 - WebSockets over HTTP/2.
 - The debugger cannot change values and does not stop in tests.
 
-Not planned: Windows, windows and buttons, graphics cards, a registry before there are packages.
+Not planned: Windows, graphics cards, a registry before there are packages.

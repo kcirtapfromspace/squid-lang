@@ -20595,3 +20595,21 @@ And I had put the pages of 2 MB down to glibc 2.43 on ARM as such, while its man
 A name that begins with `.L` is one that the assembler keeps to itself, so it finds no such group. `SQ_NAMELESS` does nothing now with `--sanitize` and `--sanitize=thread`, or when Clang says that it has one of the two; without them, sizes stay as they were. I had looked at Linux before the push, but with the `cc` of the container, which is GCC, while GitHub takes Clang.
 From now on the look at Linux sets `SQUID_CC=clang`, and has a run with `--sanitize` in it.
 Codex read the repair and found nothing in release builds: each part of a program has its own copy of the places. My first words here about the cause were not exact, and are put right above.
+
+## Round 34: age and proof, 2026-12-31
+
+The owner, after a look back at the first days: "age into our claims and prove them (like a fine wine, whiskey, or soy sauce, kimchi). So we need a clear roadmap of what to do, how to measure claims, and a proof of guarantee system." Squid is to be for others and for our own programs.
+
+**The first design** had claims with an age, stages from young to aged, records that hang together by hashes, and signatures by GitHub. Codex was asked to be the opponent, and had twelve points. The first: "Today you could publish an honestly signed, year-old claim that was refuted every week by its own check." I looked each of the
+serious ones up in the code, and they are so:
+
+- `evals/supply.py`, `evals/security.py`, `evals/safety.py` and `evals/heldout2/run.py` print a refutation and end with 0.
+- A release needs `pack` alone, and none of the tests.
+- "A finished program cannot do what its `main` does not say" is too wide: `docs/confinement.md` names the exceptions, and the sentence does not.
+- `tests/prove_fuzz.py` lets a trap pass when any check at that place was open, so a wrong "proved" next to it goes unseen. And that the prover is right is tested, not proved.
+- "Making it harder keeps the age" would turn a year below 2.0 into a year below 1.1.
+
+Thrown out: the stages, the chain of hashes (git has one), the claims about the prover and about models, and nine claims in all from the label, until each has a check with a verdict. **Taken against Codex's advice: age stays**, as the owner wants it, but never alone. Next to it stands the proof: how many faults, planted on purpose, the check finds.
+
+**What the first two proofs showed.** `closed`, new, finds 11 of 11 faults, all by its own author; Codex would not write faults that weaken a confinement. `kept`, which had looked strong with its 3,116 cases, finds 6 of 17, and **none of the eight that Codex wrote without having seen it**: a variance over n, an extension cut at the
+first dot, a range without its end. It sees the language and the signatures, and not what the library does. The tests that stood in the library at 0.2.1, put under the library of today, find 5 of those 8. They are to be saved with each release from now on.

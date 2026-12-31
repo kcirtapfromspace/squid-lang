@@ -1,0 +1,55 @@
+# Age and proof
+
+Anybody can write "safe" and "fast". On a bottle of whiskey stand two numbers that nobody can talk up: how long it has lain, and how strong it is. This folder puts the same two on what Squid says about itself.
+
+- **Age**: since when a claim has held, on this system, while somebody was looking.
+- **Proof**: how many faults, put into the compiler on purpose, its check finds. Without it, age says little: a check that sees nothing can grow old in peace.
+
+    claims/claims.py label             the label
+    claims/claims.py try [NAME...]     try a claim, with the compiler that you have
+    claims/claims.py proof [NAME...]   try the check
+
+## Where it stands
+
+31 December 2026, on a Mac, all of it the first day:
+
+| Claim | Holds | Proof | |
+|---|---|---|---|
+| `closed`: what was asked for is held, or the program does not start | in 17 cases, on Linux in 16 | 11 of 11 | The faults are by the author of the check, so this is the upper end. |
+| `kept`: what was saved from a release compiles, runs and prints the same with the next one | in 3,116 cases | **6 of 17** | **0 of 8** of the faults by somebody who had not seen the check. It sees changes of the language and of signatures, and hardly any of what the library does. The tests that were in the library at the last release find 5 of those 8, and are the next to be saved. |
+
+Nine more things that our documents say are in [`claims.toml`](claims.toml), and not on the label, each with what is missing. One of them, `fast`, does not hold.
+
+## Rules
+
+1. **A claim is a sentence that can be wrong**, with the conditions under which it holds, and with what would refute it, so that a stranger could do it.
+2. **The check gives a verdict**: held, broken or unclear. It says how many cases it has to have; fewer are unclear, and so is a tool that is missing. Unclear is not held.
+3. **Another sentence is another claim.** With other words, other conditions, another limit or another system it starts at zero, also when it is stricter: a year below 2.0 is not a year below 1.1.
+4. **Age counts only days with a look.** `every` says how often. A gap ends the age. A run that was cancelled or repeated is on record like any other.
+5. **A break takes the age**, whoever finds it, also in a version that was never released, also if there was a good reason. It stays on the label.
+6. **Faults for the proof are written before the check is tried on them**, and by somebody who has not seen it. A fault that a check misses stays in the list. The library has to compile with it: what the compiler finds by itself proves nothing.
+7. **Nobody is blind twice.** Programs for speed that we have seen count as a guard against getting slower, and not as proof of being fast.
+8. **What we say elsewhere is what is on the label**, with its age and proof next to it. What is not on it is said with what is missing, or not at all.
+
+There are four ways to know: `held` by the kernel of the system while the program runs, `tested` with attacks and random programs, `measured` as a number against a limit, `lived` by something real that runs. "Proved" is said of a single check in a single program that `squidc prove` has
+shown, and not of Squid.
+
+## The guarantee
+
+With every release goes `GUARANTEE.json`: for the exact files of that release, by their SHA-256, which claims were tried on them, with cases, age, proof, everything that broke, and everything that is missing. GitHub signs it together with the files
+([attestation](https://docs.github.com/en/actions/concepts/security/artifact-attestations)), so `gh attestation verify` shows that this repository's workflow made it, from which commit, and when.
+
+The signature shows where the paper comes from. It does not show that the checks are good, which is what the proof is for, nor that we have told of every break that somebody reported to us. That remains our word.
+
+What we promise is this, and no more:
+
+- **This very file passed these checks under these conditions, and here is everything that failed.**
+- No release goes out with a broken claim on its label. It is repaired, or taken off, and the notes say so.
+- A break is on the label before it is repaired, and leaves a test behind.
+
+The licence still says "no warranty". This is about being able to look.
+
+## Later: a label for your own program
+
+`squidc build --label` could write the same for what you build: what this program can do, by its effects and limits; which of its checks are proved and which can stop it; what each dependency is allowed; and the hashes of source, compiler and binary. Whoever gets a program from
+a model or a stranger then reads one page, and can have it checked. It waits until the label of the compiler is worth something.
