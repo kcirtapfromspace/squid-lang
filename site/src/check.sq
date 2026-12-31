@@ -20,17 +20,16 @@ pub struct Desk {
 struct Span { line: i64, start: i64, end: i64 }
 struct Note { text: str }
 struct Fix { text: str }
-struct Diagnostic { message: str, code: str, span: Span, notes: Vec(Note) = [], fix: Option(Fix) = .none }
+struct Diagnostic { severity: str, message: str, code: str, span: Span, notes: Vec(Note) = [], fix: Option(Fix) = .none }
 
-fn errors(code: str, output: str) !alloc -> Result(str) {
+fn shown(code: str, output: str) !alloc -> Result(str) {
     let faults: Vec(verdict.Fault) = []
     for line in output.lines() {
         if line.trim() == "" { continue }
         let d: Diagnostic = json.decode(line)?
-        faults.push(verdict.Fault { code: d.code, message: d.message, line: d.span.line, start: d.span.start, end: d.span.end, notes: d.notes.map(|n| n.text), can_repair: d.fix.is_some() })
+        faults.push(verdict.Fault { warning: d.severity == "warning", code: d.code, message: d.message, line: d.span.line, start: d.span.start, end: d.span.end, notes: d.notes.map(|n| n.text), can_repair: d.fix.is_some() })
     }
-    if faults.is_empty() { return .err(error("no diagnostics")) }
-    .ok(verdict.failed(code, faults))
+    .ok(verdict.page(code, faults))
 }
 
 fn identifier(b: u8) -> bool {
@@ -84,8 +83,8 @@ fn compile(exe: str, mut code: str, fix: bool) !fs !proc !alloc !time -> Result(
     let left = deadline - time.monotonic()
     if left <= 0.0 { return .err(error("timeout")) }
     let result = limited(exe, dir, ["check", "--json", "main.sq"], left).run()?
-    if result.code == 0 { return .ok(verdict.passed(code)) }
-    errors(code, result.text())
+    if result.code != 0 && result.out.is_empty() { return .err(error("no diagnostics")) }
+    shown(code, result.text())
 }
 
 pub fn new(exe: str, dir: str) !alloc !fs !proc !time !thread -> Result(Desk) {
@@ -112,8 +111,8 @@ fn page(desk: Desk, head: str, name: str, code: str, result: str, status: i64) !
         let current = if ex.name == name { " aria-current=page" } else { "" }
         out += "<a href=\"/try/${url.encode(ex.name)}\"${current}>${html.escape(ex.title)}</a>"
     }
-    out += "</nav><form method=post action=/try/><input type=hidden name=example value=\"${html.escape(name)}\"><textarea name=\"code\" aria-label=\"Squid source\" spellcheck=false>\n${html.escape(code)}</textarea>"
-    out += "<button name=action value=\"check\">Check</button> <button name=action value=\"fix\">Fix</button></form>"
+    out += "</nav><form method=post action=/try/><input type=hidden name=example value=\"${html.escape(name)}\"><div class=paper><pre aria-hidden=true></pre><pre aria-hidden=true></pre><textarea name=\"code\" aria-label=\"Squid source\" spellcheck=false>\n${html.escape(code)}</textarea></div>"
+    out += "<button name=action value=\"check\">Check</button> <button name=action value=\"fix\">Fix</button><p class=aloud role=status></p></form>"
     http.html(status, out + "<section class=result>" + result + "</section></body></html>")
 }
 

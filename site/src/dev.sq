@@ -16,7 +16,8 @@ fn stamps(root: str) !alloc !fs -> HashMap(str, f64) {
             if let .ok(at) = fs.modified(path) { out[path] = at }
         }
     }
-    for dir in ["/../docs/", "/../docs/book/", "/../examples/"] {
+    // The compiler is part of the page: "Try Squid" runs it in the browser.
+    for dir in ["/../docs/", "/../docs/book/", "/../examples/", "/../self/src/"] {
         for file in fs.list(root + dir) ?? [] {
             if let .ok(at) = fs.modified(root + dir + file) { out[root + dir + file] = at }
         }

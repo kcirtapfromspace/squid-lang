@@ -12,15 +12,15 @@ pub fn text(letters: i32) !alloc -> str { "a".repeat(letters.to_i64()) + "!" }
 /// Seconds that Squid needs for it, from as many rounds as fit into a fiftieth of a second.
 pub fn squid(letters: i32) !alloc !time !panic -> f64 {
     let pattern = regex.compile("^(a+)+$").unwrap()
-    // A different end each time, and somebody who counts: work whose result is known or unused would be left out by the C compiler.
-    let lines = ["!", "?", ".", ",", ";", ":", "-", "a"].map(|end| "a".repeat(letters.to_i64()) + end)
+    // Eight copies, and somebody who counts: work whose result is known or unused would be left out by the C compiler.
+    let lines = [0, 1, 2, 3, 4, 5, 6, 7].map(|_| text(letters))
     let rounds = 8
     while true {
         let found = 0
         let start = time.monotonic()
         for i in 0..rounds { if pattern.matches(lines[i % 8]) { found += 1 } }
         let took = time.monotonic() - start
-        assert_eq(found, rounds / 8)
+        assert_eq(found, 0)
         if took > 0.02 || rounds > 1 << 24 { return took / rounds.to_f64() }
         rounds *= 2
     }
@@ -53,11 +53,11 @@ pub fn lane(name: str, seconds: f64, state: i32, wide: f64) !alloc -> str {
 }
 
 /// What the race means, in a sentence.
-pub fn outcome(letters: i32, squid: f64, other: f64, stopped: bool, wide: f64) !alloc -> str {
+pub fn outcome(squid: f64, other: f64, stopped: bool, wide: f64) !alloc -> str {
     let s = cells(each(wide))
     if stopped { return "Your browser was not done when we stopped it. ${s}" }
     let times = other / max(squid, 1e-9)
-    if times < 2.0 { return "Your browser knows a way around this one. ${s}" }
+    if times < 2.0 { return "This time your browser was about as fast. ${s}" }
     let digits = max(0.0, times.log10().floor() - 1.0)
     let round = (times / 10.0.pow(digits)).round() * 10.0.pow(digits)
     "Your browser took about ${grouped(round.to_i64())} times as long as Squid. ${s}"
@@ -79,8 +79,8 @@ test "numbers can be read" {
     assert_eq(grouped(1234567), "1,234,567")
     assert_eq(grouped(12), "12")
     assert_eq([0.0000000512, 0.0000182, 0.0123, 1.149].map(|x| shown(x)), ["51 ns", "18.2 µs", "12.3 ms", "1.15 s"])
-    assert(outcome(28, 0.00002, 1.149, false, 900.0).contains("57,000 times"))
-    assert(outcome(28, 0.00002, 0.00001, false, 900.0).contains("knows a way"))
+    assert(outcome(0.00002, 1.149, false, 900.0).contains("57,000 times"))
+    assert(outcome(0.00002, 0.00001, false, 900.0).contains("about as fast"))
 }
 
 test "the longest bar fits" {

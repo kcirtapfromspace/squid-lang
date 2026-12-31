@@ -1,39 +1,40 @@
 //! "Try Squid" in the browser: the compiler itself looks at every change. `squidc build --target web` makes a module of it, and
 //! `site/live/try.js` carries the text to and fro.
+import "std/json"
 import "std/time"
 import "squidc" as compiler
-import "./highlight"
 import "./verdict"
 
 fn faults(code: str) !alloc !env !fs !panic -> Vec(verdict.Fault) {
-    compiler.check(code).map(|f| verdict.Fault { code: f.code, message: f.message, line: f.line, start: f.start, end: f.end, notes: f.notes, can_repair: f.can_repair })
+    compiler.check(code).map(|f| verdict.Fault { warning: f.warning, code: f.code, message: f.message, line: f.line, start: f.start, end: f.end, notes: f.notes, can_repair: f.can_repair })
 }
 
-/// The text in colours.
-pub fn colours(code: str) !alloc -> str { highlight.html(code) }
-
-/// Three texts with a zero between them: what the page shows, the marks under the text, and one line to be read aloud.
+/// A list of three texts as JSON: what the page shows, the marks under the text, and one line to be read aloud.
 pub fn check(code: str) !alloc !env !fs !panic !time -> str {
+    if code.len() > verdict.MOST {
+        let text = "Please write at most 20 kB of code here."
+        return json.encode(["<p>${text}</p>", "", text])
+    }
     let start = time.monotonic()
     let all = faults(code)
     let took = ((time.monotonic() - start) * 1000.0).to_fixed(1)
-    let shown = if all.is_empty() { verdict.passed(code) } else { verdict.failed(code, all) }
-    let said = match all.len() {
-        0 => "Check passed."
-        1 => "One fault: ${all[0].message}"
-        n => "${n} faults. The first: ${all[0].message}"
-    }
-    "${shown}<p class=small>The compiler looked at it in your browser. That took ${took} ms.</p>\0${verdict.under(code, all)}\0${said}"
+    json.encode(["${verdict.page(code, all)}<p class=small>The compiler looked at it in your browser. That took ${took} ms.</p>", verdict.under(code, all), verdict.line(all)])
 }
 
-pub fn fix(code: str) !alloc !env !fs !panic -> str { compiler.fix(code) }
+pub fn fix(code: str) !alloc !env !fs !panic -> str { if code.len() > verdict.MOST { code } else { compiler.fix(code) } }
 
 test "the browser says what squidc says" {
     let code = "import \"std/fs\"\n\nfn f(path: str) -> str { fs.read_text(path) ?? \"\" }\n"
-    let [shown, marks, said] = check(code).split("\0") else { panic("three texts") }
+    let parts: Vec(str) = json.decode(check(code))?
+    let [shown, marks, said] = parts else { panic("three texts") }
     assert(shown.contains("EFF_MISSING") && shown.contains("Fix can repair this."))
     assert(marks.contains("fn <mark>f</mark>(path"))
     assert(said.starts_with("One fault: `f` uses"))
     let good = fix(code)
-    assert(check(good).starts_with("<p>Check passed.</p>") && check(good).contains("e-fs on"))
+    assert(check(good).contains("Check passed.") && check(good).contains("e-fs on"))
+    // What the compiler only warns of has passed, and a zero in the text is a letter like others.
+    assert(check("fn main() !io {}\n").contains("Check passed, with a warning"))
+    let odd: Vec(str) = json.decode(check("fn main() {\0}\n"))?
+    assert_eq(odd.len(), 3)
+    assert(check("a".repeat(20001)).contains("at most 20 kB"))
 }

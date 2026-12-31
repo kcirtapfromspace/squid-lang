@@ -1,0 +1,20 @@
+//! The colours of the text in "Try Squid", for the browser. They have to be there at once, so they do not wait for the compiler, which
+//! works in another thread.
+import "std/html"
+import "std/json"
+import "./highlight"
+import "./verdict"
+
+/// The text in colours. One that is too long for the compiler is left as it is.
+pub fn colours(code: str) !alloc -> str { if code.len() > verdict.MOST { html.escape(code) } else { highlight.html(code) } }
+
+/// What the page says when the compiler was stopped, as `check` of the editor does.
+pub fn stopped(late: bool) !alloc -> str {
+    let text = if late { "The compiler was not done after five seconds, so it was stopped." } else { "This was too much for the compiler in your browser. It has started again." }
+    json.encode(["<p>${text}</p>", "", text])
+}
+
+test "a long text stays as it is" {
+    assert(colours("fn f() {}").contains("<span"))
+    assert_eq(colours("<" + "a".repeat(verdict.MOST)), "&lt;" + "a".repeat(verdict.MOST))
+}

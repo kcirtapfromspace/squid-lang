@@ -143,12 +143,14 @@ fn links(root: str, out: str) !alloc !fs -> Result(unit) {
 
 /// What runs in the browser is a Squid program of its own, with the scripts that start it. Those files belong together, so they share a
 /// directory whose name changes with them.
-fn bundle(root: str, exe: str, program: str, scripts: Vec(str)) !alloc !fs !proc -> Result(str) {
+fn bundle(root: str, exe: str, programs: Vec(str), scripts: Vec(str)) !alloc !fs !proc -> Result(str) {
     let dir = root + "/out/run/"
-    let new = dir + "new-" + program
+    let new = dir + "new-" + programs[0]
     fs.make_dir(new)?
-    let _ = compiler([exe, "build", "--target", "web", "-o", "${new}/${program}.wasm", "${root}/src/${program}.sq"])?
-    fs.remove("${new}/${program}.d.ts")?
+    for program in programs {
+        let _ = compiler([exe, "build", "--target", "web", "-o", "${new}/${program}.wasm", "${root}/src/${program}.sq"])?
+        fs.remove("${new}/${program}.d.ts")?
+    }
     let all = ""
     for name in scripts { fs.copy("${root}/live/${name}", "${new}/${name}")? }
     let names = fs.list(new)?
@@ -182,10 +184,11 @@ fn build(root: str) !alloc !io !fs !env !proc !panic -> Result(unit) {
     if fs.exists(out) { fs.remove_all(out)? }
     fs.make_dir(out)?
     site.assets()?
-    let water = bundle(root, exe, "water", ["live.js"])?
-    let racing = bundle(root, exe, "racing", ["race.js", "runner.js"])?
+    let water = bundle(root, exe, ["water"], ["live.js", "gl.js"])?
+    let shoal = bundle(root, exe, ["shoal"], ["deep.js", "gl.js"])?
+    let racing = bundle(root, exe, ["racing"], ["race.js", "runner.js"])?
     // The page of the editor comes from the server, which looks here for the address.
-    fs.write_text(out + "/run/editor", bundle(root, exe, "editor", ["try.js"])?)?
+    fs.write_text(out + "/run/editor", bundle(root, exe, ["editor", "colours"], ["try.js", "compiler.js"])?)?
     let made = art.made(root)?
     art.write(root, out, made)?
     let modules = modules(exe)?
@@ -195,6 +198,7 @@ fn build(root: str) !alloc !io !fs !env !proc !panic -> Result(unit) {
     for name in art.FILMS { parts[name] = made[name] }
     parts["water"] = water
     parts["racing"] = racing
+    parts["shoal"] = shoal
     site.write("index.html", home.render(root, template, version, parts)?)?
     site.write("tour/index.html", home.render(root, fs.read_text(root + "/templates/tour.html")?, version, parts)?)?
     site.urls.push("/tour/")

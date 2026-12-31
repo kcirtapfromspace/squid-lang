@@ -3,5 +3,6 @@ name = "site"
 version = "1.0.0"
 entry = "src/main.sq"
 
+# The compiler, for "Try Squid". Its library is packed first: `squidc run self/pack.sq` in the folder above.
 [dependencies]
 squidc = { path = "../self", effects = ["alloc", "env", "fs", "panic"] }

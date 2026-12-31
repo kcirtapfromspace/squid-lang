@@ -147,6 +147,9 @@ iframe{display:block;width:100%;border:0;background:none}
 
 .deep{position:relative;background:#0c0a1f;color:#e9f4f3;--quiet:#93a5b5}
 .shoal{position:absolute;inset:0 0 100px auto;width:66%;height:calc(100% - 100px);object-fit:cover;mask:linear-gradient(90deg,#0000 16%,#000 60%) intersect,linear-gradient(0deg,#0000,#000 14%)}
+canvas.shoal{inset:0;width:100%;height:100%;mask:none;touch-action:pan-y pinch-zoom;user-select:none;-webkit-user-select:none;-webkit-tap-highlight-color:transparent;animation:shown .9s both}
+.deep .hint{display:none}.deep.alive .hint{display:block;bottom:auto;top:clamp(20px,3vw,40px);background:#ffffff17;color:#c9e9ee}
+.deep.alive .wide{pointer-events:none}.deep.alive .wide>*{pointer-events:auto;width:fit-content}.deep.alive .wide>footer,.deep.alive .wide>#community{width:auto}
 .deep .wide{position:relative;display:flex;flex-direction:column;justify-content:flex-end;min-height:max(100svh,820px);padding-bottom:36px;padding-top:120px}
 .deep h2{margin-bottom:.45em}
 .deep .tabs>label{margin-bottom:22px}
@@ -252,6 +255,7 @@ figcaption b{display:block;font-size:clamp(30px,3.6vw,58px);line-height:1;font-w
   .reasons,.experiments{grid-template-columns:1fr}
   .row{flex-wrap:wrap;gap:0 12px}.row b{flex:0 0 100%}.row .track{flex:0 0 100%}.row em{font-size:19px}
   .shoal{inset:0;width:100%;height:37%}
+  canvas.shoal{height:42%;mask:linear-gradient(0deg,#0000,#000 24%)}
   .deep .wide{min-height:max(100svh,900px)}
   .tabs>label{padding:9px 15px 8px;margin-right:2px}
   .deep pre{white-space:pre-wrap;overflow-wrap:anywhere}

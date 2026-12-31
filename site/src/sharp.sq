@@ -1,0 +1,90 @@
+//! How sharp a live picture is: as sharp as the machine can draw it at sixty pictures a second.
+
+/// How many points the picture has for one of the page, and what that is decided by.
+pub struct Sharp {
+    dense: f64 = 1.0
+    /// Seconds from one picture to the next, on average, seconds since something changed, and since the beginning.
+    pace: f64 = 0.0167, since: f64 = 0.0, age: f64 = 0.0
+    /// How it was before the last try with fewer points.
+    before: Option(Vec(f64)) = .none
+    /// Fewer points do not make it faster than this. A phone that saves power shows 30 pictures a second, whatever we do.
+    limit: f64 = 0.0
+    /// How long it has to run well before it gets more points again. Longer each time.
+    patience: f64 = 4.0
+    waits: i64 = 0
+}
+
+pub enum Next { same, other, never }
+
+/// Another picture came after `gone` seconds.
+pub fn Sharp.after(mut self: Sharp, gone: f64, best: f64) !alloc -> Next {
+    self.age += gone
+    let small = min(0.5, best)
+    let was = self.dense
+    self.dense = min(self.dense, best)
+    // While the page still loads, or after a rest, the clock tells nothing. Several long waits in a row are no rest.
+    self.waits = if gone > 0.5 { self.waits + 1 } else { 0 }
+    if self.age < 1.5 || gone <= 0.0 || self.waits == 1 || self.waits == 2 { return if self.dense == was { .same } else { .other } }
+    self.pace += (gone - self.pace) * min(0.5, gone * 3.0)
+    self.since += gone
+    if self.dense != was { return .other }
+    if self.since < 1.2 { return .same }
+    // Whatever held it back is gone.
+    if self.pace < self.limit * 0.7 { self.limit = 0.0 }
+    if let .some(tried) = self.before {
+        self.before = .none
+        if self.pace > tried[1] * 0.92 {
+            self.limit = self.pace * 1.12
+            self.dense = min(tried[0], best)
+            self.since = 0.0
+            return .other
+        }
+    }
+    if self.pace > max(0.0215, self.limit) && self.dense > small {
+        self.before = .some([self.dense, self.pace])
+        self.dense = max(small, self.dense * max(0.6, (0.0167 / self.pace).sqrt()))
+        self.since = 0.0
+        return .other
+    }
+    if self.pace > 0.045 && (self.dense <= small || self.limit > 0.045) && self.since > 2.5 { return .never }
+    if self.pace < 0.0185 && self.dense < best && self.since > self.patience {
+        self.dense = min(best, self.dense * 1.25)
+        self.patience *= 2.0
+        self.since = 0.0
+        return .other
+    }
+    .same
+}
+
+/// The most points for one of the page: what the screen has, but no more than two, three million in all, and none that a card has no room for.
+pub fn best(wide: f64, tall: f64, dense: f64) -> f64 { min(min(min(dense, 2.0), (3000000.0 / (wide * tall)).sqrt()), 4096.0 / max(wide, tall)) }
+
+test "sharpness follows what the machine can do" {
+    // `cost` is how long a picture with one point for each of the page takes, `least` how fast the screen is.
+    let run = |mut s: Sharp, cost: f64, least: f64, seconds: f64| {
+        let t = 0.0
+        while t < seconds {
+            let gone = max(least, cost * s.dense * s.dense)
+            t += gone
+            if s.after(gone, 2.0) == .never { return false }
+        }
+        true
+    }
+    let fast = Sharp { dense: 2.0 }
+    assert(run(mut fast, 0.001, 0.0167, 20.0) && fast.dense == 2.0)
+    // Something else was busy for a while.
+    assert(run(mut fast, 0.012, 0.0167, 10.0) && fast.dense < 1.9)
+    assert(run(mut fast, 0.001, 0.0167, 60.0) && fast.dense == 2.0)
+    // Thirty pictures a second, however small they are.
+    let saving = Sharp { dense: 2.0 }
+    assert(run(mut saving, 0.001, 0.0333, 30.0) && saving.dense == 2.0)
+    let weak = Sharp { dense: 2.0 }
+    assert(run(mut weak, 0.040, 0.0167, 30.0) && weak.dense < 0.8)
+    // First a phone that saves power, then it stops doing that, and then something is really slow.
+    assert(run(mut saving, 0.001, 0.0167, 10.0) && run(mut saving, 0.007, 0.0167, 20.0) && saving.dense < 1.9)
+    // The window moves to a screen with fewer points.
+    let moved = Sharp { dense: 2.0 }
+    assert(moved.after(0.0167, 1.0) == .other && moved.dense == 1.0)
+    let hopeless = Sharp { dense: 2.0 }
+    assert(!run(mut hopeless, 0.4, 0.0167, 30.0))
+}

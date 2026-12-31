@@ -54,13 +54,14 @@ done
 [ $n -gt 120 ] || bad "only $n pages"
 [ "$(get -o /dev/null -w '%{http_code}' $site/nowhere)" = 404 ] || bad 404
 [ "$(get -o /dev/null -w '%{http_code} %{redirect_url}' $site/index.html)" = "308 $site/" ] || [ "$(get -o /dev/null -w '%{http_code}' $site/index.html)" = 308 ] || bad index.html
-for want in "/ live.js water.js water.wasm" "/ race.js racing.js racing.wasm runner.js" "/try/ try.js editor.js editor.wasm"; do
+for want in "/ live.js gl.js water.js water.wasm" "/ race.js racing.js racing.wasm runner.js" "/ deep.js gl.js shoal.js shoal.wasm" "/try/ try.js compiler.js editor.js editor.wasm colours.js colours.wasm"; do
     set -- $want
     dir=$(get "$site$1" | grep -o "/run/[0-9a-f]*/$2" | head -1)
     shift
     [ -n "$dir" ] || bad "nothing starts $1"
     for f in "$@"; do
         get -f -D /tmp/headers -o /tmp/file "$site${dir%/*}/$f" || bad "$f"
+        grep -qi "script-src 'self' 'wasm-unsafe-eval'" /tmp/headers || bad "$f may not start a program"
         grep -qi '^cache-control: .*immutable' /tmp/headers || bad "$f caching"
         case $f in
         *.js) grep -qi '^content-type: text/javascript' /tmp/headers || bad "$f type" ;;

@@ -1,0 +1,509 @@
+//! The shoal at the bottom of the front page, live: `squidc build --target web`. Firefly squid light their way through dark water that is
+//! full of plankton, and plankton glows where it is stirred. They give way to a hand, scatter from a flash, and come to a lamp.
+import "std/math"
+import "std/task"
+import "./sharp"
+import "./space"
+import "./webgl"
+
+const TICK: f64 = 0.016666666666666666
+/// A pointer that stays down for so long is a lamp.
+const HOLD: f64 = 0.24
+/// A flash runs outwards for so many seconds, at so many points a second.
+const FLASH: f64 = 1.6
+const FAST: f64 = 620.0
+/// Side of the squares in which a hand looks for plankton.
+const BOX: f64 = 64.0
+
+struct Fish {
+    at: space.V, v: space.V, size: f64
+    /// How much it turns, a moment late, so that the arms follow the body.
+    turn: f64 = 0.0, phase: f64 = 0.0, fear: f64 = 0.0, lit: f64 = 0.0
+}
+
+/// A speck of plankton: where it is, where it belongs, and how bright it is.
+struct Speck { at: space.V, home: space.V, v: space.V, glow: f64 = 0.0, own: f64 = 0.0 }
+
+struct Wave { at: space.V, age: f64 = 0.0, force: f64 = 1.0 }
+
+struct Kit { water: webgl.Program, skin: webgl.Program, light: webgl.Program, buffer: webgl.Made }
+
+struct Deep {
+    gl: webgl.Gl = webgl.Gl {}, kit: Option(Kit) = .none
+    fish: Vec(Fish) = [], specks: Vec(Speck) = [], waves: Vec(Wave) = []
+    wide: f64 = 0.0, tall: f64 = 0.0, w: i64 = 0, h: i64 = 0
+    time: f64 = 0.0, before: f64 = -1.0, left: f64 = 0.0
+    sharp: sharp.Sharp = sharp.Sharp {}
+    hand: space.V = space.V { x: -9000.0, y: 0.0 }, last: space.V = space.V { x: -9000.0, y: 0.0 }
+    there: bool = false, down: bool = false, held: f64 = 0.0, lamp: f64 = 0.0
+}
+
+const LIVE: task.Mutex(Deep) = task.Mutex.new(Deep {})
+
+/// The measure of everything, so that a small window has small squid.
+fn Deep.unit(self) -> f64 { space.clamp(min(self.wide, self.tall * 1.5) / 1250.0, 0.5, 1.25) }
+
+/// The part of the window that is for the shoal: beside the text where there is room, or all of it.
+fn Deep.middle(self) -> space.V { if self.wide > 760.0 { space.V { x: self.wide * 0.70, y: self.tall * 0.44 } } else { space.V { x: self.wide * 0.55, y: self.tall * 0.30 } } }
+
+fn Deep.fill(mut self: Deep) !alloc {
+    let u = self.unit()
+    let area = self.wide * self.tall
+    let many = space.clamp(area / (9500.0 * u * u), 22.0, 105.0).to_i64()
+    let middle = self.middle()
+    while self.fish.len() > many { let _ = self.fish.pop() }
+    for i in self.fish.len()..many {
+        let a = space.scatter(i) * math.TAU
+        let far = space.scatter(i + 99)
+        self.fish.push(Fish {
+            at: middle.plus(space.V { x: self.wide * 0.24 * a.cos() * far, y: self.tall * 0.3 * a.sin() * far })
+            v: space.V { x: -60.0, y: 20.0 * a.sin() }, size: 0.5 + 0.95 * space.scatter(i * 3 + 1).pow(1.6), phase: space.scatter(i + 7) * math.TAU
+        })
+    }
+    // The small ones are further away, so they are drawn first.
+    self.fish.sort_by(|a, b| a.size < b.size)
+    self.specks = []
+    for i in 0..space.clamp(area / 300.0, 600.0, 4200.0).to_i64() {
+        let home = space.V { x: space.scatter(i * 2 + 11) * self.wide, y: space.scatter(i * 2 + 5012) * self.tall }
+        self.specks.push(Speck { at: home, home, v: space.V { x: 0.0, y: 0.0 }, own: space.scatter(i + 900).pow(6.0) })
+    }
+}
+
+/// The pointer: `kind` is 0 when it moves, 1 when it goes down, 2 when it comes up and 3 when it leaves.
+pub fn point(kind: i32, x: f64, y: f64) !alloc !thread {
+    LIVE.with(|mut s| {
+        s.hand = space.V { x, y }
+        if !s.there { s.last = s.hand }
+        s.there = kind != 3
+        if kind == 1 {
+            s.down = true
+            s.held = 0.0
+            if s.waves.len() < 6 { s.waves.push(Wave { at: s.hand }) }
+        }
+        if kind >= 2 { s.down = false }
+    })
+}
+
+/// Whether the pointer is a lamp now. Then a finger does not scroll the page.
+pub fn holds() !thread -> bool { LIVE.with(|mut s| s.down && s.held > HOLD) }
+
+/// How far `p` is from the way between two places.
+fn beside(p: space.V, a: space.V, b: space.V) -> f64 {
+    let way = b.minus(a)
+    let t = space.clamp(p.minus(a).dot(way) / (way.dot(way) + 1e-9), 0.0, 1.0)
+    p.minus(a.plus(way.times(t))).length()
+}
+
+fn Deep.swim(mut self: Deep) !alloc {
+    let u = self.unit()
+    let middle = self.middle()
+    let t = self.time * 0.26
+    let goals = [0.0, 0.9, 2.1].map(|late| middle.plus(space.V { x: self.wide * 0.21 * (t - late).cos(), y: self.tall * if self.wide > 760.0 { 0.27 } else { 0.18 } * (2.0 * (t - late)).sin() }))
+    let calling = self.lamp > 0.05
+    let before = self.fish
+    for i, s in before {
+        let others = space.V { x: 0.0, y: 0.0 }
+        let way = space.V { x: 0.0, y: 0.0 }
+        let apart = space.V { x: 0.0, y: 0.0 }
+        let near = 0.0
+        for j, o in before {
+            if i == j { continue }
+            let d = s.at.minus(o.at)
+            let far = d.length() / u
+            if far > 95.0 { continue }
+            others = others.plus(o.at)
+            way = way.plus(o.v)
+            near += 1.0
+            apart = apart.plus(d.times((95.0 - far) / (far + 1.0) / u))
+        }
+        let goal = goals[i % 3]
+        let pull = goal.minus(s.at).times(0.22)
+        if near > 0.0 { pull = pull.plus(others.times(1.0 / near).minus(s.at).times(0.3)).plus(way.times(1.0 / near).minus(s.v).times(0.7)) }
+        pull = pull.plus(apart.times(if calling { 3.4 } else { 5.0 } * u))
+        let f = s
+        let from = s.at.minus(self.hand)
+        let far = from.length() / u
+        if calling {
+            // Around the lamp, not into it.
+            let round = from.left().unit().times(if i % 2 == 0 { 210.0 } else { 150.0 } * u)
+            let ring = from.unit().times((120.0 + 70.0 * space.scatter(i)) * u).minus(from)
+            pull = pull.times(1.0 - 0.8 * self.lamp).plus(ring.times(2.6 * self.lamp)).plus(round.minus(s.v).times(1.3 * self.lamp))
+            f.lit = max(f.lit, self.lamp * space.smooth(420.0, 80.0, far))
+        } else if self.there && far < 150.0 {
+            pull = pull.plus(from.unit().times((150.0 - far) * 9.0 * u))
+            f.fear = max(f.fear, 0.5 * (1.0 - far / 150.0))
+        }
+        for w in self.waves {
+            let away = s.at.minus(w.at)
+            let front = w.age * FAST * u
+            if (away.length() - front).abs() < 26.0 * u {
+                let force = w.force * (1.0 - w.age / FLASH)
+                pull = pull.plus(away.unit().times(2600.0 * force * u))
+                f.fear = max(f.fear, force)
+                f.lit = max(f.lit, 1.4 * force)
+            }
+        }
+        // Whoever has left the picture comes back.
+        if s.at.x < -60.0 || s.at.x > self.wide + 60.0 || s.at.y < -60.0 || s.at.y > self.tall + 60.0 { pull = pull.plus(middle.minus(s.at).times(0.8)) }
+        let stroke = 1.0 + 0.28 * s.phase.sin()
+        let v = s.v.plus(pull.times(TICK))
+        let fast = space.clamp(v.length(), 46.0 * u, (185.0 + 420.0 * f.fear) * u)
+        f.v = v.unit().times(v.length() + (fast - v.length()) * 0.3)
+        f.at = s.at.plus(f.v.times(TICK * stroke))
+        let turned = space.wrap(f.v.y.atan2(f.v.x) - s.v.y.atan2(s.v.x)) / TICK
+        f.turn += (space.clamp(turned, -3.2, 3.2) - f.turn) * 0.09
+        f.phase = (s.phase + TICK * (4.2 + 0.035 * f.v.length() / u)).rem(math.TAU)
+        f.fear *= 0.972
+        f.lit *= 0.965
+        self.fish[i] = f
+    }
+}
+
+fn Deep.stir(mut self: Deep) !alloc {
+    let u = self.unit()
+    let moved = self.hand.minus(self.last)
+    let speed = if self.there { moved.length() } else { 0.0 }
+    // Which squares have a squid that hurries.
+    let cols = (self.wide / BOX).to_i64() + 1
+    let rows = (self.tall / BOX).to_i64() + 1
+    let busy = Vec.filled(cols * rows, -1)
+    for i, f in self.fish {
+        let c = (f.at.x / BOX).floor().to_i64()
+        let r = (f.at.y / BOX).floor().to_i64()
+        if c < 0 || r < 0 || c >= cols || r >= rows { continue }
+        busy[r * cols + c] = i
+    }
+    let reach = 66.0 * u
+    let left = min(self.hand.x, self.last.x) - reach
+    let right = max(self.hand.x, self.last.x) + reach
+    let top = min(self.hand.y, self.last.y) - reach
+    let bottom = max(self.hand.y, self.last.y) + reach
+    let time = self.time
+    for i, s in self.specks {
+        let p = s
+        let glow = p.glow * 0.968
+        if speed > 0.4 && p.at.x > left && p.at.x < right && p.at.y > top && p.at.y < bottom {
+            let far = beside(p.at, self.last, self.hand) / reach
+            if far < 1.0 {
+                let near = (1.0 - far) * (1.0 - far)
+                glow = min(1.5, glow + near * min(1.0, speed / (9.0 * u)) * (0.62 + 0.6 * p.own.sqrt()))
+                // It goes along with the hand, and turns behind it.
+                p.v = p.v.plus(moved.times(near * 2.6)).plus(p.at.minus(self.hand).left().times(near * 0.5))
+            }
+        }
+        for w in self.waves {
+            let away = p.at.minus(w.at)
+            let far = away.length()
+            if (far - w.age * FAST * u).abs() < 22.0 * u {
+                let force = w.force * (1.0 - w.age / FLASH)
+                glow = max(glow, force * (0.45 + 0.9 * p.own.sqrt()))
+                p.v = p.v.plus(away.times(26.0 * force * u / (far + 1.0)))
+            }
+        }
+        let c = (p.at.x / BOX).floor().to_i64()
+        let r = (p.at.y / BOX).floor().to_i64()
+        if c >= 0 && r >= 0 && c < cols && r < rows && busy[r * cols + c] >= 0 {
+            let f = self.fish[busy[r * cols + c]]
+            let far = f.at.minus(p.at).length() / (30.0 * f.size * u)
+            if far < 1.0 { glow = min(1.2, glow + (1.0 - far) * (0.018 + 0.16 * f.fear)) }
+        }
+        let drift = space.V { x: 5.0 * (time * 0.21 + p.home.y * 0.011).sin(), y: 4.0 * (time * 0.17 + p.home.x * 0.009).cos() }
+        p.v = p.v.times(0.955)
+        p.at = p.at.plus(p.v.times(TICK)).plus(p.home.plus(drift.times(3.0)).minus(p.at).times(0.006))
+        p.glow = glow
+        self.specks[i] = p
+    }
+    self.last = self.hand
+}
+
+fn Deep.tick(mut self: Deep) !alloc {
+    self.time += TICK
+    if self.down { self.held += TICK }
+    let lamp = if self.down && self.held > HOLD { 1.0 } else { 0.0 }
+    self.lamp += (lamp - self.lamp) * 0.06
+    for i in 0..self.waves.len() { self.waves[i].age += TICK }
+    self.waves = self.waves.filter(|w| w.age < FLASH)
+    self.swim()
+    self.stir()
+}
+
+// ---- the picture
+
+const HEAD = "precision highp float;precision highp int;\nuniform vec4 u[2];\n"
+/// How much is seen of something at `p`: less where the text stands, which is on the left, or below in a narrow window.
+const CLEAR = "float clear(vec2 p){vec2 q=p*u[0].z/u[0].xy;return u[1].x>.5?smoothstep(.62,.26,q.y):smoothstep(.26,.56,q.x);}\n"
+
+/// All of the window: dark water, a little lighter where the shoal lives and around a lamp.
+fn water_corner() !alloc -> str { HEAD + "void main(){gl_Position=vec4(vec2(gl_VertexID==1?3.:-1.,gl_VertexID==2?3.:-1.),0.,1.);}" }
+fn water_point() !alloc -> str {
+    HEAD + """
+    out vec4 o;
+    float grain(vec2 p){return fract(sin(dot(p,vec2(12.9898,78.233)))*43758.5453);}
+    void main(){
+      vec2 p=vec2(gl_FragCoord.x,u[0].y-gl_FragCoord.y)/u[0].z,size=u[0].xy/u[0].z;
+      vec2 q=(p-u[1].zw)/(size*vec2(.52,.62));
+      vec3 c=vec3(12.,10.,31.)/255.;
+      c+=vec3(.004,.030,.062)*exp(-2.6*dot(q,q))*smoothstep(0.,.12,p.y/size.y)*smoothstep(1.,.86,p.y/size.y);
+      o=vec4(c+(grain(gl_FragCoord.xy)-.5)/255.,1.);
+    }
+    """
+}
+
+/// A strip of skin. `a` is the place, -1 to 1 across it, and how bright it is; fins have a brightness below 0.
+fn skin_corner() !alloc -> str {
+    HEAD + CLEAR + """
+    in vec4 a;
+    out vec3 v;
+    void main(){
+      vec2 p=a.xy/6.;
+      v=vec3(a.zw/16000.,clear(p));
+      gl_Position=vec4(p*u[0].z/u[0].xy*vec2(2.,-2.)+vec2(-1.,1.),0.,1.);
+    }
+    """
+}
+fn skin_point() !alloc -> str {
+    HEAD + """
+    in vec3 v;
+    out vec4 o;
+    void main(){
+      float e=abs(v.x),lit=abs(v.y),fin=step(v.y,0.);
+      vec3 c=mix(vec3(.105,.120,.36),vec3(.34,.47,.93),smoothstep(.35,1.,e)*.62)*(.35+.85*lit);
+      c+=vec3(.10,.42,.46)*max(0.,lit-.75);
+      float a=mix(1.,.62,fin)*mix(.34-.2*u[1].x,1.,v.z);
+      o=vec4(c*a,a);
+    }
+    """
+}
+
+/// Light: `a` is the place, the size, and how strong it is; whitish below 0.
+fn light_corner() !alloc -> str {
+    HEAD + CLEAR + """
+    in vec4 a;
+    flat out vec2 v;
+    void main(){
+      vec2 p=a.xy/6.;
+      gl_PointSize=min(255.,max(1.6,a.z/16.*u[0].z));
+      v=vec2(a.w/8000.*mix(.42-.3*u[1].x,1.,clear(p)),step(a.w,0.));
+      gl_Position=vec4(p*u[0].z/u[0].xy*vec2(2.,-2.)+vec2(-1.,1.),0.,1.);
+    }
+    """
+}
+fn light_point() !alloc -> str {
+    HEAD + """
+    flat in vec2 v;
+    out vec4 o;
+    float grain(vec2 p){return fract(sin(dot(p,vec2(12.9898,78.233)))*43758.5453);}
+    void main(){
+      vec2 q=gl_PointCoord*2.-1.;
+      float d=dot(q,q);
+      if(d>1.)discard;
+      float f=(1.-d)*(1.-d);
+      vec3 c=mix(vec3(.16,.86,.80),vec3(.62,.72,1.),v.y);
+      vec3 l=c*f*f*abs(v.x)+vec3(.75,1.,.97)*pow(f,9.)*min(1.,abs(v.x))*.9;
+      o=vec4(l+(grain(gl_FragCoord.xy)-.5)/255.*f,0.);
+    }
+    """
+}
+
+fn build(mut gl: webgl.Gl) !alloc -> Kit {
+    let water = gl.program(water_corner(), water_point(), [])
+    let skin = gl.program(skin_corner(), skin_point(), [])
+    let light = gl.program(light_corner(), light_point(), [])
+    let buffer = gl.make("createBuffer", "")
+    gl.call("bindBuffer", "${webgl.CORNERS},${buffer.js()}")
+    gl.call("enableVertexAttribArray", "0")
+    gl.call("vertexAttribPointer", "0,4,${webgl.SHORT},false,8,0")
+    Kit { water, skin, light, buffer }
+}
+
+/// Where the outline of the mantle and the head is: along the body, and from its middle.
+const BODY = [[34.0, 0.0], [31.0, 3.2], [26.0, 6.0], [18.0, 8.6], [8.0, 9.8], [-2.0, 9.2], [-8.0, 8.0], [-10.5, 6.6], [-14.0, 7.6], [-18.0, 7.0], [-22.0, 4.6], [-24.0, 2.6]]
+/// The edge of a fin: along the body, and out from it.
+const FIN = [[33.5, 0.6], [28.0, 7.5], [20.0, 15.8], [13.5, 15.2], [10.0, 9.4], [6.0, 9.6]]
+
+struct Sheet { skin: Vec(i64) = [], lights: Vec(i64) = [] }
+
+fn Sheet.put(mut self: Sheet, p: space.V, across: f64, lit: f64) !alloc {
+    self.skin.push((space.clamp(p.x, -900.0, 5400.0) * 6.0).round().to_i64())
+    self.skin.push((space.clamp(p.y, -900.0, 5400.0) * 6.0).round().to_i64())
+    self.skin.push((across * 16000.0).to_i64())
+    self.skin.push((space.clamp(lit, -2.0, 2.0) * 16000.0).to_i64())
+}
+
+/// Two corners without any room lead from one strip to the next.
+fn Sheet.jump(mut self: Sheet, p: space.V) !alloc {
+    if self.skin.is_empty() { return }
+    let n = self.skin.len()
+    for k in 0..4 { self.skin.push(self.skin[n - 4 + k]) }
+    self.put(p, 0.0, 0.0)
+}
+
+fn Sheet.light(mut self: Sheet, p: space.V, size: f64, strong: f64) !alloc {
+    if strong.abs() < 0.012 { return }
+    self.lights.push((space.clamp(p.x, -900.0, 5400.0) * 6.0).round().to_i64())
+    self.lights.push((space.clamp(p.y, -900.0, 5400.0) * 6.0).round().to_i64())
+    self.lights.push((size * 16.0).to_i64())
+    self.lights.push((space.clamp(strong, -4.0, 4.0) * 8000.0).to_i64())
+}
+
+fn Sheet.squid(mut self: Sheet, f: Fish, u: f64, time: f64, number: i64) !alloc {
+    let k = f.size * u
+    let ahead = f.v.unit()
+    let side = space.V { x: -ahead.y, y: ahead.x }
+    let pulse = 1.0 + 0.11 * f.phase.sin()
+    let bend = -f.turn * 0.16
+    let place = |x: f64, y: f64| {
+        // Behind the head it bends, more and more towards the ends.
+        let back = max(0.0, -6.0 - x) / 48.0
+        let wave = 5.0 * back * (f.phase * 1.0 - back * 4.2).sin()
+        f.at.plus(ahead.times((x + back * back * bend.abs() * 9.0) * k)).plus(side.times((y + back * back * bend * 46.0 + wave * back) * k))
+    }
+    let lit = 0.30 + 0.42 * space.smooth(0.45, 1.4, f.size) + 0.75 * f.lit
+    for hand in [-1.0, 1.0] {
+        let first = true
+        for p in FIN {
+            let flap = 0.80 + 0.24 * (f.phase * 1.0 + p[0] * 0.16 + hand).sin()
+            let inner = place(p[0] - 1.0, hand * min(p[1], 3.0))
+            if first { self.jump(inner) }
+            first = false
+            self.put(inner, 0.1, -lit * 0.8)
+            self.put(place(p[0], hand * (p[1] - 3.0) * flap + hand * 3.0), 1.0, -lit)
+        }
+    }
+    for arm in 0..6 {
+        let y = arm.to_f64() - 2.5
+        let long = if arm == 1 || arm == 4 { 36.0 } else { 25.0 + 3.0 * (arm % 3).to_f64() }
+        let open = (0.09 + 0.05 * (f.phase * 1.0 + 1.2).sin()) * y
+        for i in 0..6 {
+            let t = i.to_f64() / 5.0
+            let x = -21.0 - long * t
+            let away = y * 1.25 + open * long * t + 1.5 * t * (time * 2.1 + arm.to_f64() * 1.9 + f.phase).sin()
+            let half = 1.35 * (1.0 - 0.72 * t)
+            let a = place(x, away - half)
+            if i == 0 { self.jump(a) }
+            self.put(a, -0.8, lit * 0.95)
+            self.put(place(x, away + half), 0.8, lit * 0.95)
+        }
+        if arm == 1 || arm == 4 {
+            let tip = place(-21.0 - long, y * 1.25 + open * long + 1.5 * (time * 2.1 + arm.to_f64() * 1.9 + f.phase).sin())
+            let glow = 0.62 + 0.30 * (time * 1.7 + number.to_f64() * 2.4 + arm.to_f64()).sin() + 1.3 * f.lit
+            self.light(tip, 15.0 * k, glow)
+        }
+    }
+    let first = true
+    for p in BODY {
+        let wide = p[1] * if p[0] > -10.0 { pulse } else { 1.0 }
+        let a = place(p[0], -wide)
+        if first { self.jump(a) }
+        first = false
+        self.put(a, -1.0, lit)
+        self.put(place(p[0], wide), 1.0, lit)
+    }
+    // Rows of small lights under the skin, and two strong ones at the eyes.
+    let dim = space.smooth(0.4, 1.3, f.size)
+    for i in 0..15 {
+        let t = (i.to_f64() + 0.5) / 15.0
+        let y = ((i.to_f64() * 0.618).rem(1.0) - 0.5) * 13.0 * (math.PI * (0.14 + 0.8 * t)).sin()
+        let twinkle = 0.55 + 0.45 * (time * (1.1 + 0.13 * i.to_f64()) + (number * 7 + i).to_f64()).sin()
+        self.light(place(28.0 - 46.0 * t, y * pulse), 3.6 * k + 1.2, -(0.24 + 0.4 * dim) * twinkle - 0.9 * f.lit)
+    }
+    for hand in [-1.0, 1.0] { self.light(place(-15.0, hand * 5.8), 12.0 * k, 0.55 + 0.35 * dim + 1.1 * f.lit) }
+    self.light(place(-4.0, 0.0), 92.0 * k, 0.055 + 0.05 * dim + 0.22 * f.lit)
+}
+
+fn Deep.sheet(self) !alloc -> Sheet {
+    let u = self.unit()
+    let out = Sheet {}
+    for s in self.specks {
+        let twinkle = 0.5 + 0.5 * (self.time * 0.9 + s.home.x * 0.37 + s.home.y * 0.21).sin()
+        out.light(s.at, (2.4 + 2.2 * s.own + 6.5 * min(1.0, s.glow)) * (0.6 + 0.4 * u), 0.07 + 0.30 * s.own * twinkle + 1.15 * s.glow)
+    }
+    for i, f in self.fish { out.squid(f, u, self.time, i) }
+    if self.lamp > 0.01 {
+        out.light(self.hand, 120.0 * u, 0.55 * self.lamp)
+        out.light(self.hand, 26.0 * u, 1.6 * self.lamp)
+    }
+    out
+}
+
+fn Deep.draw(mut self: Deep, kit: Kit) !alloc {
+    let sheet = self.sheet()
+    let middle = self.middle()
+    let dense = self.w.to_f64() / self.wide
+    let numbers = [self.w.to_f64(), self.h.to_f64(), dense, 0.0, if self.wide > 760.0 { 0.0 } else { 1.0 }, 0.0, middle.x, middle.y]
+    self.gl.frame(.none, self.w, self.h)
+    self.gl.call("disable", "3042")
+    self.gl.run(kit.water, numbers)
+    self.gl.call("drawArrays", "${webgl.TRIANGLES},0,3")
+    for n in sheet.skin { self.gl.short(n) }
+    for n in sheet.lights { self.gl.short(n) }
+    self.gl.call("bufferData", "${webgl.CORNERS},${self.gl.since(0, "b")},35040")
+    self.gl.call("enable", "3042")
+    self.gl.call("blendFunc", "1,771")
+    self.gl.run(kit.skin, numbers)
+    self.gl.call("vertexAttribPointer", "0,4,${webgl.SHORT},false,8,0")
+    self.gl.call("drawArrays", "${webgl.STRIP},0,${sheet.skin.len() / 4}")
+    self.gl.call("blendFunc", "1,1")
+    self.gl.run(kit.light, numbers)
+    self.gl.call("vertexAttribPointer", "0,4,${webgl.SHORT},false,8,${sheet.skin.len() * 2}")
+    self.gl.call("drawArrays", "${webgl.POINTS},0,${sheet.lights.len() / 4}")
+}
+
+/// The next picture at `now` milliseconds, for a window that is `wide` and `tall` with `dense` points of the screen to one of the page.
+pub fn frame(now: f64, wide: f64, tall: f64, dense: f64) !alloc !thread -> Vec(u8) {
+    LIVE.with(|mut s| {
+        if !(wide >= 1.0 && tall >= 1.0 && dense > 0.0) { return s.gl.take() }
+        let first = s.kit.is_none()
+        if first { s.kit = .some(build(mut s.gl)) }
+        let .some(kit) = s.kit else { return s.gl.take() }
+        let gone = if s.before < 0.0 { TICK } else { (now - s.before) / 1000.0 }
+        s.before = now
+        let best = sharp.best(wide, tall, dense)
+        let changed = first || wide != s.wide || tall != s.tall
+        if first { s.sharp.dense = best }
+        if changed {
+            s.wide = wide
+            s.tall = tall
+            s.fill()
+        }
+        match s.sharp.after(gone, best) {
+            .same => {}
+            .other => changed = true
+            .never => s.gl.call("stop", "")
+        }
+        if changed {
+            s.w = max(16, (wide * s.sharp.dense).round().to_i64())
+            s.h = max(16, (tall * s.sharp.dense).round().to_i64())
+            s.gl.call("size", "${s.w},${s.h}")
+        }
+        s.left = min(s.left + max(0.0, gone), 5.0 * TICK)
+        let steps = (s.left / TICK + 0.25).floor().to_i64()
+        s.left -= steps.to_f64() * TICK
+        for _ in 0..steps { s.tick() }
+        if steps > 0 || changed { s.draw(kit) }
+        s.gl.take()
+    })
+}
+
+test "the shoal stays in the picture, whatever a visitor does" {
+    let s = Deep { wide: 1280.0, tall: 800.0 }
+    s.fill()
+    assert(s.fish.len() > 60)
+    let seen = |s: Deep| s.fish.count(|f| f.at.x > 0.0 && f.at.x < 1280.0 && f.at.y > 0.0 && f.at.y < 800.0)
+    for _ in 0..600 { s.tick() }
+    assert(seen(s) > s.fish.len() * 3 / 4)
+    // A flash drives them off, and lights up what it passes.
+    s.waves.push(Wave { at: s.middle() })
+    for _ in 0..30 { s.tick() }
+    assert(s.fish.count(|f| f.fear > 0.2) > 10 && s.specks.count(|p| p.glow > 0.3) > 100)
+    for _ in 0..600 { s.tick() }
+    assert(s.waves.is_empty() && s.fish.count(|f| f.fear > 0.2) == 0 && seen(s) > s.fish.len() * 3 / 4)
+    // They come to a lamp and go around it.
+    s.hand = space.V { x: 800.0, y: 400.0 }
+    s.there = true
+    s.down = true
+    for _ in 0..480 { s.tick() }
+    assert(s.fish.count(|f| f.at.minus(s.hand).length() < 330.0) > s.fish.len() * 3 / 5)
+    for n in s.sheet().skin { assert(n.abs() <= 32767) }
+    for n in s.sheet().lights { assert(n.abs() <= 32767) }
+}

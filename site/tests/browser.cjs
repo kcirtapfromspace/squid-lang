@@ -1,5 +1,5 @@
-// Tries what runs live on the front page in real browsers, with Playwright: the water, the editor and the race.
-//   NODE_PATH=... node site/tests/browser.cjs [desktop phone without webkit slow editor race]     AT=http://127.0.0.1:4173 for another address
+// Tries what runs live on the front page in real browsers, with Playwright: the water, the editor, the race and the shoal.
+//   NODE_PATH=... node site/tests/browser.cjs [desktop phone without webkit editor race shoal slow]     AT=http://127.0.0.1:4173 for another address
 const { chromium, webkit } = require('playwright-core')
 const at = process.env.AT || 'http://127.0.0.1:4173'
 const want = (what, ok, more = '') => { console.log(ok ? 'ok  ' : 'FAIL', what, more); if (!ok) process.exitCode = 1 }
@@ -84,15 +84,23 @@ const runs = {
       const f = await (await page.waitForSelector('iframe.try')).contentFrame(), area = f.locator('textarea'), told = async () => (await f.locator('.result').innerText()).replace(/\s+/g, ' ')
       await f.waitForSelector('body.alive', { timeout: 9000 })
       want(who + 'the fault stands there and is marked', /EFF_MISSING/.test(await told()) && await f.locator('.paper mark').innerText() === 'send')
-      await f.locator('button[value=fix]').click(); want(who + 'Fix repairs it', /Check passed/.test(await told()) && /!net/.test(await area.inputValue()))
+      await f.locator('button[value=fix]').click(); await page.waitForTimeout(400); want(who + 'Fix repairs it', /Check passed/.test(await told()) && /!net/.test(await area.inputValue()))
       await area.focus(); await page.keyboard.press((process.platform === 'darwin' ? 'Meta' : 'Control') + '+z'); await page.waitForTimeout(300); want(who + 'and that can be undone', /EFF_MISSING/.test(await told()))
       await area.fill('fn main() !io { print("<b>" + 1) }\n'); await page.waitForTimeout(400); want(who + 'what is written is checked, and is text', /TYP_/.test(await told()) && !await f.locator('.paper b, .result pre b b').count())
       // Half a program at every letter, and one that is nothing but brackets.
-      await area.fill(''); await area.pressSequentially('struct P { x: i64 }\nfn f(p: P) -> i64 { match p.x { 1 => "${"a"}".len(), _ => 0 } }\n', { delay: 12 }); await page.waitForTimeout(400)
+      await area.fill(''); await area.pressSequentially('struct P { x: i64 }\nfn f(p: P) !alloc -> i64 { match p.x { 1 => "${"a"}".len(), _ => 0 } }\n', { delay: 12 }); await page.waitForTimeout(400)
       want(who + 'every half of a program', /Check passed/.test(await told()), (await told()).slice(0, 80))
-      await area.fill('fn f() -> i64 { ' + '('.repeat(6000)); await page.waitForTimeout(900); want(who + 'six thousand brackets', await f.locator('textarea').count() === 1 && (await told()).length > 0, (await told()).slice(0, 60))
+      await area.fill('fn f() -> i64 { ' + '('.repeat(6000)); await page.waitForTimeout(1200); want(who + 'six thousand brackets', /PRS_TOO_DEEP|too much for the compiler/.test(await told()) && await f.locator('body.alive').count() === 1)
+      await area.fill('fn main() !io {}\n'); await page.waitForTimeout(500); want(who + 'a warning is no fault', /Check passed.*Warning EFF_UNUSED/.test(await told()))
+      // Typed and taken back before the compiler has looked: the marks come again.
+      await area.fill('fn f() -> i64 { "a" }\n'); await page.waitForTimeout(400); await area.press('End'); await page.keyboard.type('x'); await page.keyboard.press('Backspace'); await page.waitForTimeout(400); want(who + 'the marks come back', await f.locator('.paper mark').count() === 1)
+      await area.fill('a'.repeat(30000)); await page.waitForTimeout(400); want(who + 'too much text', /at most 20 kB/.test(await told())); await area.fill('fn main() {\0}\n'); await page.waitForTimeout(400); want(who + 'a zero in the text', /LEX_/.test(await told()))
       want(who + 'no errors', !bad.length, bad.join(' | ').slice(0, 300)); await browser.close()
     }
+    // Somebody writes while the compiler is still on its way: nothing is taken from under their hands.
+    const slow = await open([1440, 900]); await slow.page.route('**/editor.wasm', async r => { await new Promise(f => setTimeout(f, 1200)); await r.continue() }); await slow.page.goto(at + '/try/', { waitUntil: 'commit' })
+    const place = slow.page.locator('textarea'); await place.fill('fn main() {}\n'); await place.focus(); await slow.page.keyboard.press('ArrowRight'); await slow.page.evaluate(() => document.querySelector('textarea').setSelectionRange(3, 3)); await slow.page.waitForSelector('body.alive'); await slow.page.waitForTimeout(300)
+    want('it comes while somebody writes', await slow.page.evaluate(() => document.activeElement.tagName === 'TEXTAREA' && document.activeElement.selectionStart === 3) && /Check passed/.test(await slow.page.locator('.result').innerText())); await slow.browser.close()
     const lost = await open([1440, 900]); await lost.page.route('**/editor.wasm', r => r.abort()); await lost.page.goto(at + '/try/', { waitUntil: 'commit' }); await lost.page.waitForTimeout(900)
     await lost.page.locator('button[value=fix]').click(); await lost.page.waitForTimeout(1500)
     want('the compiler does not come: the server checks', /Check passed/.test(await lost.page.locator('.result').innerText()) && !/browser/.test(await lost.page.locator('.result').innerText())); await lost.browser.close()
@@ -104,13 +112,28 @@ const runs = {
       want(who + 'the recorded race until then', !await page.locator('.race.alive').count()); await page.locator('label[for=s3]').click()
       const end = async () => { await page.waitForFunction(() => document.querySelector('.outcome').textContent, null, { timeout: 9000 }); return (await page.locator('.lanes').innerText() + ' ' + await page.locator('.outcome').innerText()).replace(/\s+/g, ' ') }
       const pick = n => page.locator('#letters').evaluate((x, n) => { x.value = n; x.dispatchEvent(new Event('input')); x.dispatchEvent(new Event('change')) }, n)
-      const first = await end(); want(who + 'both came in', /Squid \d+ [nµ]s Your browser [\d.]+ (s|ms|µs)/.test(first), first)
+      const first = await end(); want(who + 'both came in', /Squid [\d.]+ [nµ]s Your browser ([\d.]+ (s|ms|µs)|stopped after 5 s)/.test(first), first)
       // Whoever changes their mind in the middle gets the new race only.
       await pick(34); await page.waitForTimeout(150); await pick(22); await page.waitForTimeout(100); const next = await end(); want(who + 'a new race ends the old one', !/stopped/.test(next) && await page.locator('h3 .letters').innerText() === '22', next)
       want(who + 'no errors', !bad.length, bad.join(' | ').slice(0, 300)); await browser.close()
     }
     const lost = await open([1440, 900]); await lost.page.route('**/racing.wasm', r => r.abort()); await visit(lost.page, 500); await lost.page.locator('label[for=s3]').click({ force: true }); await lost.page.waitForTimeout(700)
     want('the module does not come: the recorded race', await lost.page.locator('.recorded').isVisible()); await lost.browser.close()
+    const alone = await open([1440, 900]); await alone.page.route('**/runner.js', r => r.abort()); await visit(alone.page, 500); await alone.page.locator('label[for=s3]').click({ force: true }); await alone.page.waitForTimeout(700)
+    want('the runner does not come: the recorded race, for 28', await alone.page.locator('.recorded').isVisible() && await alone.page.locator('h3 .letters').innerText() === '28'); await alone.browser.close()
+  },
+  async shoal() {
+    for (const kind of [chromium, webkit]) {
+      const { browser, page, bad, got } = await open([1440, 900], {}, kind), who = kind === chromium ? '' : 'WebKit: '
+      await visit(page, 700); want(who + 'the shoal waits until somebody comes', !got.some(x => /shoal/.test(x)))
+      await page.evaluate(() => scrollTo({ top: document.querySelector('#install').offsetTop, behavior: 'instant' })); await page.waitForSelector('.deep.alive', { timeout: 6000 }); await page.waitForTimeout(700)
+      want(who + 'it swims', await moves(page, { x: 900, y: 200, width: 400, height: 400 }))
+      await page.mouse.move(900, 300); await page.mouse.down(); await page.waitForTimeout(700); await page.mouse.up(); await page.mouse.move(1200, 500, { steps: 9 })
+      await page.locator('.deep label').nth(1).click(); want(who + 'the text can still be used', await page.locator('.deep .p2').isVisible()); want(who + 'the drawn shoal is not fetched', !got.some(x => /shoal\.svg/.test(x)))
+      want(who + 'no errors', !bad.length, bad.join(' | ').slice(0, 300)); await browser.close()
+    }
+    const lost = await open([1440, 900]); await lost.page.route('**/shoal.wasm', r => r.abort()); await visit(lost.page, 400); await lost.page.evaluate(() => scrollTo({ top: document.querySelector('#install').offsetTop, behavior: 'instant' })); await lost.page.waitForTimeout(900)
+    want('the module does not come: the drawn shoal', await lost.page.locator('img.shoal').isVisible() && !await lost.page.locator('canvas.shoal').count()); await lost.browser.close()
   },
   async slow() {
     const { browser, page } = await open([1440, 900], {}, chromium, []); await visit(page); const t = Date.now(); let s, fast = 0

@@ -17,6 +17,7 @@
 <link rel="preload" href="/sea.webp?v={{part:sea.webp}}" as="image" fetchpriority="high">
 <link rel="modulepreload" href="/run/{{part:water}}/live.js">
 <link rel="modulepreload" href="/run/{{part:water}}/water.js">
+<link rel="modulepreload" href="/run/{{part:water}}/gl.js">
 <link rel="stylesheet" href="/style.css">
 <link rel="stylesheet" href="/home.css">
 <style>{{part:motion}}</style>
@@ -149,7 +150,9 @@ let b = a</pre>
 <details><summary>Compare all 256 bits</summary><pre>{{file:record/self.txt}}</pre><p>Each row starts with the complete SHA-256 digest. <a href="/tour/#self">How the compilers compare</a></p></details>
 </div></section>
 <section class="deep" id="install">
-<img class="shoal" src="/shoal.svg" alt="">
+<noscript><img class="shoal" src="/shoal.svg" alt=""></noscript>
+<p class="hint">Stir the dark. <span class="mouse">Click</span><span class="finger">Tap</span> to flash, hold to call them.</p>
+<script type="module" async src="/run/{{part:shoal}}/deep.js"></script>
 <div class="wide">
 <h2><span>Install</span></h2>
 <div class="tabs">

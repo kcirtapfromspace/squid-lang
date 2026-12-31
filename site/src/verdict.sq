@@ -2,12 +2,18 @@
 import "std/html"
 import "./highlight"
 
-pub struct Fault { code: str, message: str, line: i64, start: i64, end: i64, notes: Vec(str) = [], can_repair: bool = false }
+/// More bytes than this are not looked at.
+pub const MOST = 20000
+/// So many faults are shown, and so much of a line around one.
+const SHOWN = 20
+const AROUND = 100
+
+pub struct Fault { warning: bool = false, code: str, message: str, line: i64, start: i64, end: i64, notes: Vec(str) = [], can_repair: bool = false }
 
 const EFFECTS = ["alloc", "io", "fs", "net", "db", "time", "rand", "proc", "env", "thread", "panic", "ffi"]
 
 /// Every function with the cells of what it may do.
-pub fn passed(code: str) !alloc -> str {
+fn passed(code: str) !alloc -> str {
     let out = "<p>Check passed.</p>"
     for row in highlight.signatures(code) {
         out += "<div class=signature><code>${highlight.html(row.text)}</code><span>"
@@ -27,24 +33,43 @@ fn marked(code: str, f: Fault) !alloc -> str {
     if !inside(code, f) { return "" }
     let bytes = code.bytes()
     let a = f.start
-    let b = f.start
-    while a > 0 && bytes[a - 1] != 10 { a -= 1 }
-    while b < bytes.len() && bytes[b] != 10 { b += 1 }
-    let end = min(f.end, b)
+    while a > 0 && bytes[a - 1] != 10 && (f.start - a < AROUND || bytes[a] & 0xc0 == 0x80) { a -= 1 }
+    let end = f.start
+    while end < f.end && bytes[end] != 10 && (end - f.start < AROUND || bytes[end] & 0xc0 == 0x80) { end += 1 }
+    let b = end
+    while b < bytes.len() && bytes[b] != 10 && (b - end < AROUND || bytes[b] & 0xc0 == 0x80) { b += 1 }
     let part = |from: i64, to: i64| html.escape(str.from_utf8_lossy(bytes[from..to]))
+    let before = if a > 0 && bytes[a - 1] != 10 { "…" } else { "" }
+    let after = if b < bytes.len() && bytes[b] != 10 { "…" } else { "" }
     let focus = part(f.start, end)
     if focus == "" { focus = " " }
-    "${f.line} | ${part(a, f.start)}<mark>${focus}</mark>${part(end, b)}"
+    "${f.line} | ${before}${part(a, f.start)}<mark>${focus}</mark>${part(end, b)}${after}"
 }
 
-pub fn failed(code: str, faults: Vec(Fault)) !alloc -> str {
+fn listed(code: str, faults: Vec(Fault)) !alloc -> str {
     let out = ""
-    for f in faults {
-        out += "<pre><b>${html.escape(f.code)}</b> ${html.escape(f.message)}\n${marked(code, f)}"
+    for i, f in faults {
+        if i == SHOWN { return out + "<p class=small>And ${faults.len() - SHOWN} more.</p>" }
+        out += "<pre><b>${if f.warning { "Warning " } else { "" }}${html.escape(f.code)}</b> ${html.escape(f.message)}\n${marked(code, f)}"
         for n in f.notes { out += "\nNote: " + html.escape(n) }
         out += if f.can_repair { "\nFix can repair this.</pre>" } else { "\nNo automatic fix.</pre>" }
     }
     out
+}
+
+/// What the compiler has to say, as a page. A program that has nothing but warnings has passed.
+pub fn page(code: str, faults: Vec(Fault)) !alloc -> str {
+    if faults.any(|f| !f.warning) { listed(code, faults) } else { passed(code) + listed(code, faults) }
+}
+
+/// The same in one line, to be read aloud.
+pub fn line(faults: Vec(Fault)) !alloc -> str {
+    let wrong = faults.filter(|f| !f.warning)
+    match wrong.len() {
+        0 => if faults.is_empty() { "Check passed." } else { "Check passed, with a warning: ${faults[0].message}" }
+        1 => "One fault: ${wrong[0].message}"
+        n => "${n} faults. The first: ${wrong[0].message}"
+    }
 }
 
 /// The text again with a mark at every fault (they come in order), to lie under the one that somebody writes in.
@@ -64,9 +89,20 @@ pub fn under(code: str, faults: Vec(Fault)) !alloc -> str {
 test "a fault is marked in its line, and in the text" {
     let code = "let a = 1\nlet <b> = é\n"
     let f = Fault { code: "X", message: "a < b", line: 2, start: 14, end: 17, notes: ["see & look"], can_repair: true }
-    assert_eq(failed(code, [f]), "<pre><b>X</b> a &lt; b\n2 | let <mark>&lt;b&gt;</mark> = é\nNote: see &amp; look\nFix can repair this.</pre>")
+    assert_eq(page(code, [f]), "<pre><b>X</b> a &lt; b\n2 | let <mark>&lt;b&gt;</mark> = é\nNote: see &amp; look\nFix can repair this.</pre>")
     assert_eq(under(code, [f, f]), "let a = 1\nlet <mark>&lt;b&gt;</mark> = é\n")
     let far = Fault { code: "X", message: "m", line: 9, start: 4, end: 900 }
     assert_eq(under(code, [far]), html.escape(code))
-    assert(!failed(code, [far]).contains("<mark>"))
+    assert(!page(code, [far]).contains("<mark>"))
+    let mild = f
+    mild.warning = true
+    assert(page(code, [mild]).starts_with("<p>Check passed.</p>") && page(code, [mild]).contains("<b>Warning X</b>"))
+    assert_eq([line([]), line([mild]), line([mild, f]), line([f, f])], ["Check passed.", "Check passed, with a warning: a < b", "One fault: a < b", "2 faults. The first: a < b"])
+}
+
+test "a line without end is not shown whole, and no letter is cut" {
+    let code = "é".repeat(5000)
+    let all = Vec.filled(250, Fault { code: "X", message: "m", line: 1, start: 4000, end: 9000 })
+    let out = page(code, all)
+    assert(out.len() < 20000 && !out.contains("\u{fffd}") && out.contains("…é") && out.ends_with("And 230 more.</p>"))
 }

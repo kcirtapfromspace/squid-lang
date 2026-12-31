@@ -1,74 +1,118 @@
-// Carries the text of "Try Squid" to the compiler and its answer to the page. The compiler is a Squid program (site/src/editor.sq,
-// which uses self/), and `editor.js`, which loads it, is written by squidc. Whatever fails, the form still goes to the server.
-const form = document.querySelector('form'), area = form.elements.code, result = document.querySelector('.result')
+// Carries the text of "Try Squid" to the compiler and its answer to the page. The compiler is a Squid program (site/src/editor.sq, which
+// uses self/). It works in a thread of its own, so that nothing a visitor writes can stop the page. Until it is there, and if anything
+// fails, the form goes to the server.
+const form = document.querySelector('form'), area = form.elements.code, result = document.querySelector('.result'), said = form.querySelector('.aloud')
+const paper = area.parentNode, [under, over] = paper.querySelectorAll('pre')
+const PATIENCE = 5000
 
 const start = async () => {
-  const squid = await (await import('./editor.js')).default()
-  const paper = document.createElement('div'), under = document.createElement('pre'), over = document.createElement('pre'), said = document.createElement('p')
-  paper.className = 'paper'
-  said.className = 'aloud'
-  said.setAttribute('role', 'status')
-  under.ariaHidden = over.ariaHidden = 'true'
-  let last = 0, timer = 0, before = null
+  const squid = await (await import('./colours.js')).default()
+  let worker = null, limit = 0, timer = 0, composing = false, gone = false
+  // What the compiler is looking at, what it should do next, and the text that the page shows its answer for.
+  let busy = null, next = null, shown = null, hired = false
 
   const giveUp = e => {
+    gone = true
     clearTimeout(timer)
+    clearTimeout(limit)
+    worker?.terminate()
     document.body.classList.remove('alive')
-    paper.replaceWith(area)
-    for (const [name, f] of [['input', written], ['scroll', scrolled]]) area.removeEventListener(name, f)
-    form.removeEventListener('submit', sent)
     console.warn(e)
   }
-  const scrolled = () => { for (const p of [under, over]) p.scrollTo(area.scrollLeft, area.scrollTop) }
-  const look = () => {
+  const hire = () => {
+    worker = new Worker(new URL('./compiler.js', import.meta.url), { type: 'module' })
+    worker.onmessage = heard
+    worker.onerror = e => giveUp(e.message)
+    busy = ''
+    hired = false
+  }
+  const ask = kind => {
     clearTimeout(timer)
-    if (area.value === before) return
-    before = area.value
-    const from = performance.now(), [shown, marks, aloud] = squid.check(before).split('\0')
-    last = performance.now() - from
-    result.innerHTML = shown
+    if (busy !== null) { if (next !== 'fix') next = kind; return }
+    if (kind === 'check' && area.value === shown) return
+    busy = area.value
+    limit = setTimeout(stopped, PATIENCE, true)
+    worker.postMessage([kind, busy])
+  }
+  const goOn = () => {
+    const kind = next
+    busy = next = null
+    if (kind) ask(kind)
+  }
+  const show = ([page, marks, aloud], text) => {
+    shown = text
+    result.innerHTML = page
     // A last line without anything in it has no height of its own.
     under.innerHTML = marks + '\n'
     said.textContent = aloud
     scrolled()
   }
-  const guarded = f => () => { try { f() } catch (e) { giveUp(e) } }
-  const colour = () => { over.innerHTML = squid.colours(area.value) + '\n'; scrolled() }
-  const written = guarded(() => {
-    colour()
-    // The marks belong to the text before. A slow machine waits until the hand rests.
-    under.textContent = ''
-    clearTimeout(timer)
-    timer = setTimeout(guarded(look), Math.min(600, 40 + 4 * last))
-  })
-  const sent = e => {
-    e.preventDefault()
-    guarded(() => {
-      if (e.submitter?.value === 'fix') {
-        const better = squid.fix(area.value)
-        if (better !== area.value) {
-          area.focus()
-          area.select()
-          // This way the change can be undone with the keyboard. Not every browser knows it.
-          if (!document.execCommand('insertText', false, better)) area.value = better
-          area.setSelectionRange(0, 0)
-          area.scrollTo(0, 0)
-        }
-      }
+  // It took too long, or it broke: another one takes over, and this text is not tried again.
+  const stopped = late => {
+    clearTimeout(limit)
+    worker.terminate()
+    show(JSON.parse(squid.stopped(late)), busy)
+    if (busy !== area.value) next = 'check'
+    hire()
+  }
+  const heard = ({ data: [kind, answer] }) => {
+    if (gone) return
+    clearTimeout(limit)
+    if (kind === 'ready') return alive()
+    if (kind === 'failed') return hired ? stopped(false) : giveUp(answer)
+    if (busy === area.value) {
+      if (kind === 'check') show(JSON.parse(answer), busy)
+      else if (answer !== busy) replace(answer)
+    } else next ??= 'check'
+    goOn()
+  }
+  const alive = () => {
+    hired = true
+    // Not in the middle of a letter that is being put together.
+    if (composing) return area.addEventListener('compositionend', () => setTimeout(alive), { once: true })
+    if (!document.body.classList.contains('alive')) {
       colour()
-      look()
-    })()
+      document.body.classList.add('alive')
+      fit()
+    }
+    next ??= 'check'
+    goOn()
+  }
+  const replace = text => {
+    area.focus()
+    area.select()
+    // This way the change can be undone with the keyboard. Not every browser knows it.
+    if (!document.execCommand('insertText', false, text)) { area.value = text; written() }
+    area.setSelectionRange(0, 0)
+    area.scrollTo(0, 0)
   }
 
-  colour()
-  area.before(paper)
-  paper.append(under, over, area)
-  form.append(said)
-  look()
-  document.body.classList.add('alive')
-  area.addEventListener('input', written)
+  // Under and over the text lie layers that have to stand where the text stands, beside its scrollbars.
+  const scrolled = () => { for (const p of [under, over]) p.scrollTo(area.scrollLeft, area.scrollTop) }
+  const fit = () => { for (const p of [under, over]) { p.style.width = area.clientWidth + 'px'; p.style.height = area.clientHeight + 'px' } scrolled() }
+  const colour = () => { over.innerHTML = squid.colours(area.value) + '\n'; scrolled() }
+  const written = () => {
+    if (gone) return
+    try { colour() } catch (e) { return giveUp(e) }
+    // The marks belong to the text before.
+    under.textContent = ''
+    shown = null
+    fit()
+    clearTimeout(timer)
+    timer = setTimeout(() => ask('check'), 60)
+  }
+
+  area.addEventListener('compositionstart', () => { composing = true })
+  area.addEventListener('compositionend', () => { composing = false })
+  area.addEventListener('input', () => { if (document.body.classList.contains('alive')) written() })
   area.addEventListener('scroll', scrolled)
-  form.addEventListener('submit', sent)
+  new ResizeObserver(fit).observe(area)
+  form.addEventListener('submit', e => {
+    if (!document.body.classList.contains('alive')) return
+    e.preventDefault()
+    ask(e.submitter?.value === 'fix' ? 'fix' : 'check')
+  })
+  hire()
 }
 
 // The compiler is 800 kB on the way, so it only comes for those who have come this far.
