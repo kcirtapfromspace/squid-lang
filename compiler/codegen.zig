@@ -556,7 +556,7 @@ const Gen = struct {
         g.put(&b, "static bool eq_T{d}(const void *p, const void *q) {{\n    const {s} *a = p, *b = q;\n", .{ id, c });
         if (g.s.types.kind(t) == .array) {
             const x = g.s.types.kind(t).array;
-            if (x.elem.isInt() and x.len > 0) g.put(&b, "    return !memcmp(a, b, sizeof({s}));\n}}\n", .{c}) else {
+            if (x.elem.isInt() and x.len > 0) g.put(&b, "    return sq_same(a, b, sizeof({s}));\n}}\n", .{c}) else {
                 g.put(&b, "    (void)a; (void)b;\n", .{});
                 if (x.len > 0) g.put(&b, "    for (int64_t i = 0; i < {d}; i++) if (!{s}) return false;\n", .{ x.len, g.eqText(x.elem, "a->a[i]", "b->a[i]") });
                 g.put(&b, "    return true;\n}}\n", .{});

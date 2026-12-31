@@ -28,6 +28,7 @@ pub const PROTOS = """
     void sq_str_retain(SqStr s);
     void sq_str_drop(SqStr s);
     bool sq_bytes_eq(const char *a, const char *b, size_t n);
+    bool sq_same(const void *a, const void *b, size_t n);
     bool sq_str_eq(SqStr a, SqStr b);
     int sq_str_cmp(SqStr a, SqStr b);
     uint64_t sq_salt;

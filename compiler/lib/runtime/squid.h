@@ -338,6 +338,8 @@ static inline void sq_str_drop(SqStr s) {
 }
 /// Whether `n` bytes are the same. Most texts are short, and a call to `memcmp` costs more than they do.
 bool sq_bytes_eq(const char *a, const char *b, size_t n);
+/// Of arrays of whole numbers, whose size the compiler knows.
+static inline bool sq_same(const void *a, const void *b, size_t n) { return memcmp(a, b, n) == 0; }
 static inline bool sq_str_eq(SqStr a, SqStr b) { return a.len == b.len && (a.ptr == b.ptr || sq_bytes_eq(a.ptr, b.ptr, (size_t)a.len)); }
 int sq_str_cmp(SqStr a, SqStr b);
 extern uint64_t sq_salt;

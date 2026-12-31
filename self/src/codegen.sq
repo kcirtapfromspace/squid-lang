@@ -590,7 +590,7 @@ fn Gen.eq_fn(mut self, t: i64) !alloc !panic {
     self.protos += "static bool eq_T${t}(const void *, const void *);\n"
     let b = "static bool eq_T${t}(const void *p, const void *q) {\n    const ${c} *a = p, *b = q;\n"
     if let .array(e, n) = self.s.types.kind(t) {
-        if types.is_int(e) && n > 0 { b += "    return !memcmp(a, b, sizeof(${c}));\n}\n" } else {
+        if types.is_int(e) && n > 0 { b += "    return sq_same(a, b, sizeof(${c}));\n}\n" } else {
             b += "    (void)a; (void)b;\n"
             if n > 0 { b += "    for (int64_t i = 0; i < ${n}; i++) if (!${self.eq_text(e, "a->a[i]", "b->a[i]")}) return false;\n" }
             b += "    return true;\n}\n"
