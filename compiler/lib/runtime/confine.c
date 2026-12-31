@@ -461,6 +461,15 @@ static const char *sq_rule_files(SqProfile *p, uint32_t may, const char *limits,
     return wrong;
 }
 
+/// Refused whatever `main` says. The profile begins with "everything", so what is missing here is allowed: to type into the terminal,
+/// which is starting a program in the shell behind it (TIOCSTI); to mount, where the kernel opens the connection by itself; to press keys
+/// and reach other devices; to open something with another program; to go through the names on a whole disk. Older systems lack some.
+#define SQ_NEVER(x) "(if (defined? '" x ") (deny " x "))"
+static const char sq_never[] = "(if (defined? 'ioctl-command) (deny file-ioctl (ioctl-command #x80017472)) (deny file-ioctl))"
+    SQ_NEVER("file-mount") SQ_NEVER("file-mount-update") SQ_NEVER("file-unmount") SQ_NEVER("fs-snapshot*") SQ_NEVER("file-search")
+    SQ_NEVER("iokit-open*") SQ_NEVER("iokit-set-properties") SQ_NEVER("hid-control") SQ_NEVER("lsopen");
+#undef SQ_NEVER
+
 static void sq_confine_now(uint32_t may, char **env) {
     const bool limited = sq_limits_files(may), programs = may & SQ_MAY_PROGRAMS;
 #if !defined(SQ_CONFINED) && !defined(SQ_RUNNER)
@@ -470,7 +479,7 @@ static void sq_confine_now(uint32_t may, char **env) {
     static SqProfile p;
     const char *wrong = NULL;
     sq_rule(&p, "(version 1)(allow default)(deny appleevent-send)(deny job-creation)(deny mach-priv*)(deny process-info* (target others))"
-        "(deny file-issue-extension*)(deny generic-issue-extension)(deny mach-issue-extension)%s%s",
+        "(deny file-issue-extension*)(deny generic-issue-extension)(deny mach-issue-extension)%s%s%s", sq_never,
         programs ? "" : "(deny process-exec*)(deny process-fork)", may & SQ_MAY_SIGNAL ? "" : "(deny signal)(allow signal (target self))");
     // A service of the system can start a program or open a connection for whoever asks. These do neither.
     sq_rule(&p, "(deny mach-lookup)(allow mach-lookup (global-name \"com.apple.logd\") (global-name \"com.apple.system.logger\")"
