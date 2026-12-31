@@ -28,10 +28,19 @@ for p in $pages; do
     [ "$(get -o /tmp/page -w '%{http_code}' "$site$p")" = 200 ] || bad "$p"
     [ "$(wc -c < /tmp/page)" -gt 1000 ] || bad "$p is short"
     grep -qi '<script' /tmp/page && bad "$p has a script"
-    for a in $(grep -oE '(src=|href=|url\()["'"'"']?/[^"'"'"' >#)]*\.(css|ttf|woff2|svg|png|txt|webp|webm)' /tmp/page | sed 's|^[^/]*||' | sort -u); do
+    for a in $(grep -oE '(data=|src=|href=|url\()["'"'"']?/[^"'"'"' >#)]*\.(css|ttf|woff2|svg|png|txt|webp|webm)([?]v=[0-9a-f]+)?' /tmp/page | sed 's|^[^/]*||' | sort -u); do
         grep -qxF "$a" /tmp/seen 2>/dev/null && continue
-        [ "$(get -o /tmp/file -w '%{http_code}' "$site$a")" = 200 ] || bad "$p wants $a"
-        case $a in *.css)
+        [ "$(get -D /tmp/headers -o /tmp/file -w '%{http_code}' "$site$a")" = 200 ] || bad "$p wants $a"
+        case $a in
+        *.webm*|*.webp*)
+            grep -qi '^cache-control: .*max-age=2592000' /tmp/headers || bad "$a caching" ;;
+        *.svg)
+            for u in $(grep -oE 'href="/[^"]+\.(webp|webm)([?]v=[0-9a-f]+)?' /tmp/file | cut -c7- | sort -u); do
+                [ "$(get -D /tmp/headers -o /dev/null -w '%{http_code}' "$site$u")" = 200 ] || bad "$a wants $u"
+                grep -qi '^cache-control: .*max-age=2592000' /tmp/headers || bad "$u caching"
+                echo "$u" >> /tmp/seen
+            done ;;
+        *.css)
             for u in $(grep -oE 'url\(["'"'"']?/[^"'"'"')]*' /tmp/file | sed 's|^[^/]*||' | sort -u); do
                 [ "$(get -o /dev/null -w '%{http_code}' "$site$u")" = 200 ] || bad "$a wants $u"
             done ;;
@@ -42,8 +51,19 @@ for p in $pages; do
 done
 [ $n -gt 120 ] || bad "only $n pages"
 [ "$(get -o /dev/null -w '%{http_code}' $site/nowhere)" = 404 ] || bad 404
-grep -qx /sea.webm /tmp/seen || bad "the front page without its film"
-[ "$(get -H 'Range: bytes=4-9' -o /dev/null -w '%{http_code} %{size_download}' "$site/sea.webm?v=1")" = "206 6" ] || bad "a piece of the film"
+for file in sea.webm sea-small.webm sea.webp ring.webp splash.webp; do
+    grep -qF "/$file?v=" /tmp/seen || bad "missing versioned $file"
+done
+film=$(grep -F '/sea.webm?v=' /tmp/seen | head -1)
+get -f -D /tmp/full -o /tmp/movie "$site$film"
+size=$(wc -c < /tmp/movie | tr -d ' ')
+tag=$(grep -i '^etag:' /tmp/full | tr -d '\r' | cut -d' ' -f2)
+[ -n "$tag" ] || bad "film ETag"
+[ "$(get -H 'Range: bytes=4-9' -D /tmp/part -o /tmp/piece -w '%{http_code}' "$site$film")" = 206 ] || bad "a piece of the film"
+dd if=/tmp/movie bs=1 skip=4 count=6 2>/dev/null | cmp - /tmp/piece || bad "wrong bytes"
+tr -d '\r' < /tmp/part | grep -iqx "content-range: bytes 4-9/$size" || bad "Content-Range"
+grep -iFxq "$(grep -i '^etag:' /tmp/full)" /tmp/part || bad "partial ETag"
+grep -qi '^cache-control: .*max-age=2592000' /tmp/part || bad "partial caching"
 
 try() { get --data-urlencode "code=$1" --data-urlencode action=check $site/try/; }
 try 'fn main() !io { print("hello") }' | grep -q 'Check passed' || bad "a good program"

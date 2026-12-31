@@ -19,12 +19,13 @@ const SKIN: str = """
     .e0{stroke-width:158}.e1{stroke-width:137}.e2{stroke-width:120}.e3{stroke-width:79}.e1.look{stroke-width:22}
 """
 
-/// The splash is a strip of pictures, one below the other, that a click lets run past a window. `film/` makes it.
+/// The splash is a strip of 39 pictures and one empty resting frame, one below the other, that a click lets run past a window. `film/` makes it.
 const MOMENTS = 40
-const SPLASH: f64 = 1000.0
+// spray.Body.picture spans 96 cells and sits 9 above the impact.
+const SPLASH: f64 = 1000.0 * 96.0 / 84.0
 
-/// The squid swims, looks at the pointer, and leaves in a cloud of ink when somebody clicks. `made` tells one film from the next.
-pub fn hero(made: str) !alloc -> str {
+/// The squid swims, looks at the pointer, and leaves in a cloud of ink when somebody clicks.
+pub fn hero(ring_version: str, splash_version: str) !alloc -> str {
     let times = [0.0, 0.07, 0.15, 0.25, 0.4, 0.6, 0.9, 1.3, 2.51, 2.53, 2.8, 3.05, 3.3, 3.55, 3.8, 4.05, 4.3, 4.55, 4.8, 5.05, 5.3, 5.55, 5.8, AWAY]
     let calm = squid.swim(WATER, 16)
     let eye = picture.eye_at(calm[0])
@@ -32,7 +33,7 @@ pub fn hero(made: str) !alloc -> str {
     let top = ""
     let rules = ""
     let left: Vec(str) = []
-    let pressed: Vec(str) = []
+    let pressed = [".start .big"]
     // The pointer is over one of these fields; the eye turns that way and the body leans a little.
     for j in 0..6 {
         for i in 0..10 {
@@ -41,10 +42,14 @@ pub fn hero(made: str) !alloc -> str {
             zones += "<rect id=\"z${j}${i}\" x=\"${x}\" y=\"${y}\" width=\"320\" height=\"334\"/>"
             // A ring starts where the pointer leaves a field, and a splash with a larger one where it lets go of the button. All of that is
             // on the surface, and the squid is below.
-            let ring = |class: str, r: i64| "<image class=\"${class}\" href=\"/ring.webp?v=${made}\" x=\"${x + 160 - r}\" y=\"${y + 167 - r}\" width=\"${2 * r}\" height=\"${2 * r}\"/>"
-            let at = space.V { x: (x + 160).to_f64() - SPLASH * 0.5, y: (y + 167).to_f64() - SPLASH * 0.655 }
-            top += "<g id=\"s${j}${i}\">${ring("o", 420)}${ring("o big", 1250)}<svg x=\"${at.x.to_fixed(0)}\" y=\"${at.y.to_fixed(0)}\" width=\"${SPLASH.to_fixed(0)}\" height=\"${SPLASH.to_fixed(0)}\" viewBox=\"0 0 360 360\"><image class=\"drop\" href=\"/splash.webp?v=${made}\" width=\"360\" height=\"${360 * MOMENTS}\"/></svg></g>"
-            left.push("#z${j}${i}:hover~#s${j}${i} .o:first-child")
+            let ring = |class: str, r: i64| "<image class=\"${class}\" href=\"/ring.webp?v=${ring_version}\" x=\"${x + 160 - r}\" y=\"${y + 167 - r}\" width=\"${2 * r}\" height=\"${2 * r}\"/>"
+            let at = space.V { x: (x + 160).to_f64() - SPLASH * 0.5, y: (y + 167).to_f64() - SPLASH * (0.5 + 9.0 / 96.0) }
+            // Keyboard activation presses the field over the eye for a moment.
+            let key = if eye.x.to_i64() / 320 == i && eye.y.to_i64() / 334 == j {
+                "<set attributeName=\"class\" to=\"start\" begin=\"key.click\" dur=\"0.05s\"/>"
+            } else { "" }
+            top += "<g id=\"s${j}${i}\">${key}${ring("o", 420)}${ring("o big", 1250)}<svg x=\"${at.x.to_fixed(0)}\" y=\"${at.y.to_fixed(0)}\" width=\"${SPLASH.to_fixed(0)}\" height=\"${SPLASH.to_fixed(0)}\" viewBox=\"0 0 360 360\"><image class=\"drop\" href=\"/splash.webp?v=${splash_version}\" width=\"360\" height=\"${360 * MOMENTS}\"/></svg></g>"
+            left.push("#z${j}${i}:hover~#s${j}${i} .o:first-of-type")
             pressed.push("#z${j}${i}:active~#s${j}${i} .big")
             let to = space.V { x: (x + 160).to_f64() - eye.x, y: (y + 167).to_f64() - eye.y }
             let far = to.unit().times(22.0 * space.smooth(0.0, 500.0, to.length()))
@@ -74,7 +79,7 @@ pub fn hero(made: str) !alloc -> str {
     @keyframes fright{1%{stroke-width:20}4%,45%{stroke-width:4}}
     ${rules}</style>
     <radialGradient id="dark"><stop offset=".2" stop-color="#083c4a" stop-opacity=".5"/><stop offset=".62" stop-color="#0a4a55" stop-opacity=".22"/><stop offset="1" stop-color="#0a4a55" stop-opacity="0"/></radialGradient>
-    <g id="sea">${zones}${picture.moving(calm, squid.flee(WATER, times, AWAY), times, AWAY)}${top}<a href="#sea" aria-label="Startle the squid"><circle cx="${eye.x.to_fixed(0)}" cy="${eye.y.to_fixed(0)}" r="250" fill="none"/></a></g></svg>
+    <g id="sea">${zones}${picture.moving(calm, squid.flee(WATER, times, AWAY), times, AWAY)}${top}<a id="key" href="#sea" aria-label="Startle the squid"><circle cx="${eye.x.to_fixed(0)}" cy="${eye.y.to_fixed(0)}" r="250" fill="none"/></a></g></svg>
     """
 }
 

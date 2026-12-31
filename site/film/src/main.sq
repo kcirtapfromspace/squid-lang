@@ -70,7 +70,7 @@ fn particles(file: str) !fs !alloc -> Result(Vec(f64)) {
     .ok(out)
 }
 
-/// A picture with transparency. Where nothing is, the colour is that of the nearest rows above, so that no edge shines through.
+/// A picture with transparency. A little sea colour keeps the division well defined even where nothing is covered.
 fn clear(w: i64, h: i64, p: Vec(f64), quality: i64, steps: f64) !alloc -> Vec(u8) {
     let rgb: Vec(u8) = []
     let alpha: Vec(u8) = []
@@ -125,7 +125,14 @@ fn main() !io !fs !env !alloc !thread !time !panic -> Result(unit) {
             for p in task.map(upto(MOMENTS - 1), |i| {
                 let fade = 1.0 - water.smooth(0.66, 1.0, i.to_f64() / (MOMENTS - 1).to_f64())
                 spray.body(particles("${from}/${"${i}".pad_start(4, "0")}.bin").unwrap()).picture(WIDE, 2).map(|x| x * fade)
-            }) { all.extend(p) }
+            }) {
+                for i in 0..WIDE {
+                    for j in [i, WIDE * (WIDE - 1) + i, i * WIDE, (i + 1) * WIDE - 1] {
+                        assert_eq(p[j * 4 + 3], 0.0)
+                    }
+                }
+                all.extend(p)
+            }
             all.extend(Vec.filled(WIDE * WIDE * 4, 0.0))
             let strip = clear(WIDE, WIDE * MOMENTS, all, 48, 20.0)
             fs.write(to + "/splash.webp", strip)?

@@ -155,7 +155,7 @@ fn build(root: str) !alloc !io !fs !env !proc !panic -> Result(unit) {
     let parts = front.parts(root)?
     parts["modules"] = library.names(modules)
     parts["module-count"] = "${modules.len()}"
-    parts["made"] = made
+    for name in art.FILMS { parts[name] = made[name] }
     site.write("index.html", home.render(root, template, version, parts)?)?
     site.write("tour/index.html", home.render(root, fs.read_text(root + "/templates/tour.html")?, version, parts)?)?
     site.urls.push("/tour/")

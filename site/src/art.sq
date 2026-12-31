@@ -38,17 +38,21 @@ fn sans() !alloc !panic -> Vec(u8) {
 const GROUNDS = ["ink 24123a", "yellow eaa31c", "red c3174f", "deep 0c0a1f", "pearl f6f8f6", "ground dfe6e7", "teal 1fa59a"]
 
 /// What `film/` made may stay in a cache for a long time, so when it changes it gets a new address.
-pub fn made(root: str) !fs !alloc -> Result(str) {
-    let all: Vec(u8) = []
-    for name in ["sea.webm", "sea-small.webm", "sea.webp", "splash.webp", "ring.webp"] { all.extend(fs.read("${root}/static/${name}")?) }
-    .ok(hash.sha256_hex(all)[..10])
+pub const FILMS = ["sea.webm", "sea-small.webm", "sea.webp", "splash.webp", "ring.webp"]
+
+pub fn version(tag: str) -> str { tag[..10] }
+
+pub fn made(root: str) !fs !alloc -> Result(HashMap(str, str)) {
+    let versions: HashMap(str, str) = HashMap.new()
+    for name in FILMS { versions[name] = version(hash.sha256_hex(fs.read("${root}/static/${name}")?)) }
+    .ok(versions)
 }
 
-pub fn write(root: str, out: str, made: str) !fs !alloc !panic -> Result(unit) {
+pub fn write(root: str, out: str, made: HashMap(str, str)) !fs !alloc !panic -> Result(unit) {
     let mono = truetype.Face { family: "Loligo Mono", style: "Regular", weight: 400, cut: pen.Cut { weight: 80.0, mono: true } }
     fs.write(out + "/loligo.ttf", sans())?
     fs.write(out + "/loligo-mono.ttf", truetype.font(mono))?
-    fs.write_text(out + "/squid.svg", pictures.hero(made))?
+    fs.write_text(out + "/squid.svg", pictures.hero(made["ring.webp"], made["splash.webp"]))?
     fs.write_text(out + "/still.svg", pictures.still())?
     fs.write_text(out + "/eye.svg", pictures.eye())?
     fs.write(out + "/card.png", paint.card())?

@@ -6,6 +6,7 @@ import "std/http"
 import "std/path"
 import "std/task"
 import "std/url"
+import "./art"
 import "./check"
 import "./hot"
 import "./live"
@@ -96,42 +97,72 @@ fn reply(root: str, req: http.Incoming, cache: task.Mutex(Cache), board: Option(
         found = cache.with(|mut c| load(root, name, mut c))
     }
     let .some(asset) = found else { return http.empty(404) }
-    if let .some(b) = board && asset.kind.starts_with("text/html") && req.method == "GET" {
+    if status == 200 && let .some(b) = board && asset.kind.starts_with("text/html") && req.method == "GET" {
         return hot.page(b, str.from_utf8_lossy(asset.data)).with_header("Content-Type", asset.kind)
     }
-    let compressed = asset.zipped.len() < asset.data.len() && accepts(req.header("Accept-Encoding") ?? "")
+    let r = send(asset, status, req)
+    let versions = req.query.filter(|q| q.name == "v")
+    if (r.status == 200 || r.status == 206 || r.status == 304) && art.FILMS.contains(name) && versions.len() == 1 && versions[0].value == art.version(asset.tag) {
+        return r.with_header("Cache-Control", "public, max-age=2592000, no-transform")
+    }
+    r
+}
+
+fn send(asset: Asset, status: i64, req: http.Incoming) !alloc -> http.Reply {
+    let status = status
+    let film = asset.kind.starts_with("video/")
+    let compressed = !film && asset.zipped.len() < asset.data.len() && accepts(req.header("Accept-Encoding") ?? "")
     let tag = if compressed { "\"${asset.tag}-gz\"" } else { "\"${asset.tag}\"" }
     let body = if compressed { asset.zipped } else { asset.data }
-    if status == 200 && asset.kind.starts_with("video/") {
-        // Browsers fetch a film in pieces, and Safari plays none that it cannot have that way.
-        let whole = http.Reply { status: 200, body: asset.data }.with_header("Content-Type", asset.kind).with_header("ETag", "\"${asset.tag}\"").with_header("Accept-Ranges", "bytes")
-        let range = if req.header("If-Range").is_none() || req.header("If-Range") == .some("\"${asset.tag}\"") { req.header("Range") } else { .none }
-        let .some(asked) = range else { return whole }
-        let .some([from, to]) = piece(asked, asset.data.len()) else { return http.empty(416).with_header("Content-Range", "bytes */${asset.data.len()}") }
-        whole.status = 206
-        whole.body = asset.data[from..to]
-        return whole.with_header("Content-Range", "bytes ${from}-${to - 1}/${asset.data.len()}")
-    }
     let matches = (req.header("If-None-Match") ?? "").split(",").any(|x| x.trim() == tag || x.trim() == "*" || x.trim() == "W/" + tag)
     if status == 200 && matches {
         status = 304
         body = []
     }
-    let r = http.Reply { status, body }.with_header("Content-Type", asset.kind).with_header("ETag", tag).with_header("Vary", "Accept-Encoding")
-    if compressed { r = r.with_header("Content-Encoding", "gzip") }
-    r
+    let r = http.Reply { status, body }.with_header("Content-Type", asset.kind).with_header("ETag", tag)
+    if !film {
+        if compressed { r = r.with_header("Content-Encoding", "gzip") }
+        return r.with_header("Vary", "Accept-Encoding")
+    }
+    r = r.with_header("Accept-Ranges", "bytes")
+    if status != 200 || req.method != "GET" || (req.header("If-Range") ?? tag) != tag { return r }
+    let .some(range) = req.header("Range") else { return r }
+    let .some(parts) = range.split_once("=") else { return r }
+    if parts.before.lower() != "bytes" { return r }
+    let size = body.len()
+    let .some([from, to]) = piece(parts.after, size) else { return http.empty(416).with_header("Content-Range", "bytes */${size}") }
+    r.status = 206
+    r.body = body[from..to]
+    r.with_header("Content-Range", "bytes ${from}-${to - 1}/${size}")
 }
 
-/// The piece of `size` bytes that `Range: bytes=...` asks for, from the first to behind the last. Of several only one is given.
-fn piece(range: str, size: i64) !alloc -> Option(Vec(i64)) {
-    let [first, last] = range.strip_prefix("bytes=")?.split(",")[0].split("-") else { return .none }
-    let from = 0
-    let to = size
-    if first.trim() == "" { from = max(0, size - last.trim().to_i64()?) } else {
-        from = first.trim().to_i64()?
-        if last.trim() != "" { to = min(size, last.trim().to_i64()? + 1) }
+/// Values beyond the file all mean the same thing. Keep checking digits after saturation.
+fn offset(text: str, size: i64) !alloc -> Option(i64) {
+    if text == "" { return .none }
+    let n = 0
+    for b in text.bytes() {
+        if b < 48 || b > 57 { return .none }
+        let d = b.to_i64() - 48
+        if n > size / 10 || n == size / 10 && d >= size % 10 { n = size }
+        else { n = n * 10 + d }
     }
-    if from < 0 || from >= to { .none } else { .some([from, to]) }
+    .some(n)
+}
+
+/// First satisfiable byte range, with an exclusive end.
+fn piece(ranges: str, size: i64) !alloc -> Option(Vec(i64)) {
+    for part in ranges.split(",") {
+        let [first, last] = part.trim().split("-") else { continue }
+        if first == "" {
+            if let .some(n) = offset(last, size) && n > 0 { return .some([size - n, size]) }
+            continue
+        }
+        let .some(from) = offset(first, size) else { continue }
+        if from >= size { continue }
+        if last == "" { return .some([from, size]) }
+        if let .some(end) = offset(last, size) && end >= from { return .some([from, min(end, size - 1) + 1]) }
+    }
+    .none
 }
 
 const HEAD = "<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content=\"width=device-width, initial-scale=1\"><link rel=stylesheet href=/style.css><link rel=stylesheet href=/live.css>"
@@ -175,10 +206,13 @@ fn route(site: Site, req: http.Incoming) !alloc !thread !time !fs !net !proc !ra
     reply(site.root, req, site.cache, site.board)
 }
 
-fn secure(r: http.Reply, dynamic: bool, film: bool) !alloc -> http.Reply {
+fn secure(r: http.Reply, dynamic: bool) !alloc -> http.Reply {
+    let r = r
+    if !r.headers.any(|h| h.name == "Cache-Control") {
+        r = r.with_header("Cache-Control", if dynamic { "no-store, no-transform" } else { "no-cache, no-transform" })
+    }
     r.with_header("Content-Security-Policy", "default-src 'self'; script-src 'none'; style-src 'self' 'unsafe-inline'; frame-ancestors 'self'; form-action 'self'; base-uri 'none'")
         .with_header("X-Content-Type-Options", "nosniff").with_header("Referrer-Policy", "same-origin")
-        .with_header("Cache-Control", if dynamic { "no-store, no-transform" } else if film && r.status < 300 { "public, max-age=2592000, no-transform" } else { "no-cache, no-transform" })
 }
 
 /// With a board, open pages follow what is told there.
@@ -193,7 +227,7 @@ pub fn serve(root: str, board: Option(hot.Board)) !alloc !net !env !proc !fs !io
     let proxy = env.get("TRUST_PROXY") == .some("1")
     let site = Site { board, root: root + "/out", cache: task.Mutex.new(Cache {}), room: live.new(proxy), desk, proxy }
     print("http://${host}:${service.port()}/")
-    .ok(service.run(|req| secure(route(site, req), req.path.starts_with("/live/") || req.path.starts_with("/try/"), (req.path.ends_with(".webm") || req.path.ends_with(".webp")) && req.query.any(|q| q.name == "v")))?)
+    .ok(service.run(|req| secure(route(site, req), req.path.starts_with("/live/") || req.path.starts_with("/try/")))?)
 }
 
 test "paths and encodings" {
@@ -204,12 +238,12 @@ test "paths and encodings" {
 }
 
 test "a piece of a film" {
-    assert_eq(piece("bytes=0-", 100), .some([0, 100]))
-    assert_eq(piece("bytes=0-1", 100), .some([0, 2]))
-    assert_eq(piece("bytes=90-200", 100), .some([90, 100]))
-    assert_eq(piece("bytes=-10", 100), .some([90, 100]))
-    assert_eq(piece("bytes=5-9, 20-30", 100), .some([5, 10]))
-    for bad in ["bytes=100-", "bytes=9-5", "bytes=-0", "bytes=", "bytes=a-b", "lines=0-1", "bytes=1-2-3", "bytes=--5"] { assert(piece(bad, 100).is_none()) }
+    assert_eq(piece("0-", 100), .some([0, 100]))
+    assert_eq(piece("0-1", 100), .some([0, 2]))
+    assert_eq(piece("90-200", 100), .some([90, 100]))
+    assert_eq(piece("-10", 100), .some([90, 100]))
+    assert_eq(piece("5-9, 20-30", 100), .some([5, 10]))
+    for bad in ["100-", "9-5", "-0", "", "a-b", "1-2-3", "--5"] { assert(piece(bad, 100).is_none()) }
 }
 
 test "one address for every page" {
@@ -228,4 +262,85 @@ test "links cannot escape the document root" {
     assert(below(root, "site/static/sub/file.txt").is_some())
     assert(below(root, "docs/guide.md").is_none())
     assert(below(root, "site/templates/doc.html").is_none())
+}
+
+test "long decimals saturate without wrapping or accepting trailing junk" {
+    let huge = "922337203685477580799999"
+    assert_eq(piece("2-9223372036854775807", 5), .some([2, 5]))
+    assert_eq(piece("2-" + huge, 5), .some([2, 5]))
+    assert_eq(piece("-" + huge, 5), .some([0, 5]))
+    assert_eq(piece(huge + "-, 1-2", 5), .some([1, 3]))
+    assert(piece("1-" + huge + "x", 5).is_none())
+    assert(piece("-1,0-", 0).is_none())
+}
+
+test "conditional retrieval, ranges and freshness use the selected file" {
+    let root = fs.temp_dir()?
+    let dir = root + "/static"
+    fs.make_dir(dir)?
+    for name in art.FILMS { fs.write_text(dir + "/" + name, name)? }
+    fs.write_text(dir + "/404.html", "missing")?
+    let versions = art.made(root)?
+    let cache = task.Mutex.new(Cache {})
+    let board = hot.new()
+    let fetch = |req: http.Incoming| secure(reply(dir, req, cache, .some(board)), false)
+    let header = |r: http.Reply, name: str| r.headers.filter(|h| h.name == name)[0].value
+    let long = "public, max-age=2592000, no-transform"
+    let short = "no-cache, no-transform"
+    for name in ["sea.webm", "sea.webp"] {
+        let path = "/" + name
+        let req = http.Incoming { method: "GET", path, raw_path: path, body: [], headers: [], query: [] }
+        assert_eq(header(fetch(req), "Cache-Control"), short)
+        for v in ["", "old", versions["ring.webp"]] {
+            req.query = [http.Header { name: "v", value: v }]
+            assert_eq(header(fetch(req), "Cache-Control"), short)
+        }
+        req.query = [http.Header { name: "v", value: versions[name] }]
+        let whole = fetch(req)
+        assert_eq(whole.status, 200)
+        assert_eq(header(whole, "Cache-Control"), long)
+        let tag = header(whole, "ETag")
+        let range = http.Header { name: "range", value: "Bytes=100-, 1-3, 5-" }
+        req.headers = [range, http.Header { name: "if-none-match", value: "W/" + tag }]
+        let same = fetch(req)
+        assert_eq(same.status, 304)
+        assert(same.body.is_empty())
+        assert_eq(header(same, "Cache-Control"), long)
+        assert_eq(header(same, "ETag"), tag)
+        req.headers = [range]
+        req.method = "HEAD"
+        assert_eq(fetch(req).status, 200)
+        assert_eq(fetch(req).body, whole.body)
+        req.method = "GET"
+        if name == "sea.webp" {
+            assert_eq(fetch(req).status, 200)
+            assert_eq(header(same, "Vary"), "Accept-Encoding")
+            continue
+        }
+        for stale in ["W/" + tag, "old"] {
+            req.headers = [range, http.Header { name: "if-range", value: stale }]
+            assert_eq(fetch(req).status, 200)
+        }
+        req.headers = [range, http.Header { name: "if-range", value: tag }]
+        let part = fetch(req)
+        assert_eq(part.status, 206)
+        assert_eq(part.body, whole.body[1..4])
+        assert_eq(header(part, "Content-Range"), "bytes 1-3/8")
+        assert_eq(header(part, "Cache-Control"), long)
+        req.headers = [http.Header { name: "range", value: "lines=1-2" }]
+        assert_eq(fetch(req).status, 200)
+        req.headers = [http.Header { name: "range", value: "bytes=20-, -0" }]
+        let bad = fetch(req)
+        assert_eq(bad.status, 416)
+        assert_eq(header(bad, "Content-Range"), "bytes */8")
+        assert_eq(header(bad, "Cache-Control"), short)
+    }
+    let missing = fetch(http.Incoming { method: "GET", path: "/missing", raw_path: "/missing", query: [], headers: [], body: [] })
+    assert_eq(missing.status, 404)
+    assert_eq(header(missing, "Cache-Control"), short)
+    fs.write_text(dir + "/splash.webp", "different")?
+    let next = art.made(root)?
+    assert_eq(next["sea.webm"], versions["sea.webm"])
+    assert(next["splash.webp"] != versions["splash.webp"])
+    fs.remove_all(root)?
 }

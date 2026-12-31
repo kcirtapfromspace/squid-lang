@@ -144,8 +144,8 @@ pub fn Body.picture(self, size: i64, rays: i64) !alloc -> Vec(f64) {
     let right = water.V { x: 1.0, y: 0.0, z: 0.0 }
     let up = right.cross(d)
     let mid = fluid.WIDE.to_f64() * 0.5
-    let see = 84.0 / size.to_f64()
-    let from = water.V { x: mid, y: mid, z: fluid.LEVEL }.plus(up.times(13.0)).minus(d.times(90.0))
+    let see = 96.0 / size.to_f64()
+    let from = water.V { x: mid, y: mid, z: fluid.LEVEL }.plus(up.times(9.0)).minus(d.times(90.0))
     let out: Vec(f64) = []
     out.reserve(size * size * 4)
     let share = 1.0 / rays.to_f64()
@@ -163,7 +163,9 @@ pub fn Body.picture(self, size: i64, rays: i64) !alloc -> Vec(f64) {
                 c = c.plus(s.c)
                 a += s.a
             }
-            let w = share * share
+            // Fade colour and coverage together over the last six cells.
+            let edge = min(min(x, size - 1 - x), min(y, size - 1 - y))
+            let w = share * share * water.smooth(0.0, 6.0, edge.to_f64() * see)
             out.extend([c.x * w, c.y * w, c.z * w, a * w])
         }
     }

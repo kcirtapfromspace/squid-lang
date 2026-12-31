@@ -139,6 +139,23 @@ pub fn into(d: V, s: Lie) -> V {
     d.times(k).plus(n.times(k * c - (1.0 - k * k * (1.0 - c * c)).sqrt()))
 }
 
+/// Distance along the refracted ray. Two secant steps account for the slope
+/// of the bank without evaluating the depth on every small step along the ray.
+fn ground(x: f64, y: f64, h: f64, r: V) -> f64 {
+    let low = 0.0
+    let gap = h + depth(x, y)
+    let at = gap / -r.z
+    for _ in 0..2 {
+        let next = h + r.z * at + depth(x + r.x * at, y + r.y * at)
+        if next.abs() < 0.0001 || (gap - next).abs() < 1e-9 { break }
+        let step = next * (at - low) / (gap - next)
+        low = at
+        gap = next
+        at += step
+    }
+    at
+}
+
 /// Sends light down on a fine grid and counts where it arrives.
 fn Sea.shine(self, x0: f64, y0: f64, x1: f64, y1: f64, cell: f64, dense: i64) !alloc -> Light {
     let w = ((x1 - x0) / cell).to_i64()
@@ -153,7 +170,7 @@ fn Sea.shine(self, x0: f64, y0: f64, x1: f64, y1: f64, cell: f64, dense: i64) !a
             let x = x0 + (i.to_f64() + 0.5) * step
             let s = self.lie(x, y, 1.0)
             let r = into(down, s)
-            let far = (depth(x, y) + s.h) / -r.z
+            let far = ground(x, y, s.h, r)
             let px = (x + r.x * far - x0) / cell - 0.5
             let py = (y + r.y * far - y0) / cell - 0.5
             if px < 0.0 || py < 0.0 { continue }
@@ -216,8 +233,8 @@ fn Sea.look(self, d: V) -> V {
     // Real water gives back less. This is what a picture needs to look wet.
     let mirror = 0.05 + 0.95 * (1.0 - c).pow(4.0)
     let r = into(d, s)
-    let deep = depth(x, y)
-    let way = (deep + s.h) / -r.z
+    let way = ground(x, y, s.h, r)
+    let deep = -r.z * way - s.h
     let fx = x + r.x * way
     let fy = y + r.y * way
     // Sand: a few grains of colour, and the small ridges that waves leave.
@@ -232,7 +249,7 @@ fn Sea.look(self, d: V) -> V {
     seen.toward(haze, 1.0 - (-(far / 21.0) * (far / 21.0)).exp())
 }
 
-/// The sea at `t`, from 0 to 1, with the camera in place. `fine` is how closely the light is counted: 1 for the film.
+/// The sea at `t`, from 0 to 1, with the camera in place. `coarse` is how closely the light is counted: 1 for the film.
 pub fn sea(t: f64, coarse: f64) !alloc -> Sea {
     let sines: Vec(f64) = []
     for i in 0..TURN { sines.push((i.to_f64() / TURN.to_f64() * math.TAU).sin()) }
@@ -308,4 +325,12 @@ test "light bends towards the ground, and none gets lost on the way" {
         }
     }
     assert((sum / n.to_f64() - 1.0).abs() < 0.03)
+}
+
+test "light and sight meet the sloping sand" {
+    for d in [AHEAD, SUN.times(-1.0)] {
+        let r = into(d, Lie { h: 0.0, x: 0.0, y: 0.0 })
+        let t = ground(0.0, 5.0, 0.0, r)
+        assert((depth(r.x * t, 5.0 + r.y * t) + r.z * t).abs() < 0.001)
+    }
 }

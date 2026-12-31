@@ -243,5 +243,5 @@ test "the drop falls in, throws water up, and all of it stays in the basin" {
     })
     let h = high.get()
     // First the drop is on top, then hardly anything, then the crown.
-    assert(h[0] > LEVEL + DROP * 2.0 && h[4] > LEVEL + 4.0)
+    assert(h[0] > LEVEL + DROP * 2.0 && h[2] < LEVEL + 3.0 && h[4] > LEVEL + 4.0)
 }

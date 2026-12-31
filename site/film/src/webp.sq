@@ -84,32 +84,23 @@ fn symbol(n: i64) -> i64 {
     2 * k + ((n - 1) >> k)
 }
 
-fn compress(w: i64, alpha: Vec(u8)) !alloc -> Vec(u8) {
-    // Gradient filter. First row predicts from left, first column from above.
+// A VP8L image or transform subimage, with copies of the preceding pixel.
+fn image(mut bits: Bits, pixels: Vec(u8), main: bool) !alloc {
     let values: Vec(i64) = []
     let freq = Vec.filled(280, 0)
-    let run = 0
-    for i in 0..alpha.len() {
-        let left = if i == 0 { 0 } else { alpha[i - 1].to_i64() }
-        let up = if i < w { left } else { alpha[i - w].to_i64() }
-        let pred = if i < w || i % w == 0 { up } else { max(0, min(255, left + up - alpha[i - w - 1].to_i64())) }
-        let v = (alpha[i].to_i64() - pred + 256) % 256
-        if v == 0 && i > 0 && run < 4096 && i + 1 < alpha.len() {
-            run += 1
-            continue
-        }
-        if run > 0 {
-            // A zero literal followed by a distance-one copy.
-            values.push(0)
-            freq[0] += 1
-            if run > 1 {
-                values.push(255 + run)
-                freq[256 + symbol(run - 1)] += 1
-            }
-            run = 0
-        }
+    let i = 0
+    while i < pixels.len() {
+        let v = pixels[i].to_i64()
         values.push(v)
         freq[v] += 1
+        i += 1
+        let start = i
+        while i < pixels.len() && i - start < 4096 && pixels[i] == pixels[start - 1] { i += 1 }
+        let run = i - start
+        if run >= 2 {
+            values.push(256 + run)
+            freq[256 + symbol(run)] += 1
+        } else { i = start }
     }
     let lens = lengths(freq)
     let code = Vec.filled(280, 0)
@@ -123,8 +114,8 @@ fn compress(w: i64, alpha: Vec(u8)) !alloc -> Vec(u8) {
             }
         }
     }
-    let bits = Bits {}
-    bits.put(0, 4)
+    // No colour cache or spatial Huffman groups. Subimages omit the group flag.
+    bits.put(0, if main { 3 } else { 2 })
     bits.put(15, 4)
     for i in 0..19 { bits.put(if i == 0 || i == 1 || i == 8 { 0 } else { 4 }, 3) }
     bits.put(0, 1)
@@ -140,6 +131,49 @@ fn compress(w: i64, alpha: Vec(u8)) !alloc -> Vec(u8) {
             bits.put((n - 1) & ((1 << extra) - 1), extra)
         }
     }
+}
+
+// A small ordered palette makes equal steps in opacity have equal differences,
+// even when rounding to bytes alternates between steps of 12 and 13.
+fn compress(w: i64, alpha: Vec(u8)) !alloc -> Vec(u8) {
+    let index = Vec.filled(256, 0)
+    for a in alpha { index[a.to_i64()] = 1 }
+    let palette: Vec(u8) = []
+    let last = 0
+    for i in 0..256 {
+        if index[i] == 0 { continue }
+        index[i] = palette.len()
+        palette.push((i - last).to_u8())
+        last = i
+    }
+    let bits = Bits {}
+    let pixels = alpha
+    if palette.len() > 16 && palette.len() <= 64 {
+        // Above 16 entries VP8L uses one index per pixel. Predict these
+        // indices with mode 12 (clamped gradient) instead of filtering ALPH.
+        bits.out = [1]
+        bits.put(7, 3) // Colour indexing transform.
+        bits.put(palette.len() - 1, 8)
+        image(mut bits, palette, false)
+        bits.put(1, 3) // Predictor transform.
+        bits.put(7, 3) // 512 by 512 blocks.
+        // No cache. Every predictor block has green 12 and other channels zero.
+        bits.put(0, 1)
+        bits.put(5, 3)
+        bits.put(12, 8)
+        for _ in 0..4 { bits.put(1, 4) }
+        pixels = alpha.map(|a| index[a.to_i64()].to_u8())
+    }
+    bits.put(0, 1)
+    let residual: Vec(u8) = []
+    residual.reserve(alpha.len())
+    for i in 0..pixels.len() {
+        let left = if i == 0 { 0 } else { pixels[i - 1].to_i64() }
+        let up = if i < w { left } else { pixels[i - w].to_i64() }
+        let pred = if i < w || i % w == 0 { up } else { max(0, min(255, left + up - pixels[i - w - 1].to_i64())) }
+        residual.push(((pixels[i].to_i64() - pred + 256) % 256).to_u8())
+    }
+    image(mut bits, residual, true)
     bits.put(0, 7)
     bits.out
 }
@@ -178,4 +212,25 @@ test "alpha stream compresses a soft ramp" {
     assert_eq(out[38], 13)
     assert(out.len() < 512)
     assert_eq(out[4].to_i64() + 256 * out[5].to_i64(), out.len() - 8)
+}
+
+test "21 opacity levels use an ordered palette and long copies" {
+    let mask: Vec(u8) = []
+    for y in 0..128 {
+        for x in 0..128 {
+            let level = if y < 64 { min(x, 20) } else { 0 }
+            mask.push(((level * 255 + 10) / 20).to_u8())
+        }
+    }
+    let data = compress(128, mask)
+    assert_eq(data[0], 1)
+    assert_eq(data[1], 167) // Colour indexing, followed by 20 (palette size minus one).
+    assert(data.len() < 512)
+}
+
+test "a short alpha plane stays raw" {
+    let out = with_alpha([16, 0, 0, 157, 1, 42, 2, 0, 1, 0], [42, 255])
+    assert_eq(out[38], 0)
+    assert_eq(out[39], 42)
+    assert_eq(out[40], 255)
 }
