@@ -1,0 +1,875 @@
+//! Apple arm64. The comments beside opcode bases are assembler test vectors.
+import "./native_ir" as ir
+
+fn rr(base: i64, d: i64, n: i64) -> i64 { base | d | (n << 5) }
+
+fn tri(base: i64, d: i64, n: i64, m: i64) -> i64 { rr(base, d, n) | (m << 16) }
+
+fn wide(base: i64, d: i64, value: i64, half: i64) -> i64 { rr(base, d, value) | (half << 21) }
+
+fn imm(base: i64, d: i64, n: i64, count: i64) -> i64 { rr(base, d, n) | (count << 10) }
+
+fn jump(delta: i64) -> i64 { 0x14000000 | ((delta >> 2) & 0x3ffffff) }
+
+fn skip(cond: i64) -> i64 { 0x54000040 | cond }
+
+fn boolean(d: i64, cond: i64) -> i64 { 0x9a9f07e0 | ((cond ^ 1) << 12) | d }
+
+fn word(mut out: Vec(u8), v: i64) !alloc {
+    out.push(v.wrap_u8())
+    out.push((v >> 8).wrap_u8())
+    out.push((v >> 16).wrap_u8())
+    out.push((v >> 24).wrap_u8())
+}
+
+const ADD = 0x8b000000 // add x9,x13,x23
+const SUB = 0xcb000000 // sub x9,x13,x23
+const ADDS = 0xab000000 // adds x9,x13,x23
+const SUBS = 0xeb000000 // subs x9,x13,x23
+const MUL = 0x9b007c00 // mul x9,x13,x23
+const SMULH = 0x9b407c00 // smulh x9,x13,x23
+const UMULH = 0x9bc07c00 // umulh x9,x13,x23
+const SDIV = 0x9ac00c00 // sdiv x9,x13,x23
+const UDIV = 0x9ac00800 // udiv x9,x13,x23
+const AND = 0x8a000000 // and x9,x13,x23
+const ORR = 0xaa000000 // orr x9,x13,x23
+const EOR = 0xca000000 // eor x9,x13,x23
+const LSL = 0x9ac02000 // lsl x9,x13,x23
+const LSR = 0x9ac02400 // lsr x9,x13,x23
+const ASR = 0x9ac02800 // asr x9,x13,x23
+const FADD = 0x1e602800 // fadd d9,d13,d23
+const FSUB = 0x1e603800 // fsub d9,d13,d23
+const FMUL = 0x1e600800 // fmul d9,d13,d23
+const FDIV = 0x1e601800 // fdiv d9,d13,d23
+const FNEG = 0x1e614000 // fneg d9,d13
+const FMOV = 0x1e604000 // fmov d9,d13
+const FROM_X = 0x9e670000 // fmov d9,x13
+const FROM_D = 0x9e660000 // fmov x9,d13
+const SCVTF = 0x9e620000 // scvtf d9,x13
+const UCVTF = 0x9e630000 // ucvtf d9,x13
+const FCVTZS = 0x9e780000 // fcvtzs x9,d13
+const FCVTZU = 0x9e790000 // fcvtzu x9,d13
+const SX8 = 0x93401c00 // sxtb x9,w13
+const SX16 = 0x93403c00 // sxth x9,w13
+const SX32 = 0x93407c00 // sxtw x9,w13
+const UX8 = 0xd3401c00 // ubfx x9,x13,#0,#8
+const UX16 = 0xd3403c00 // ubfx x9,x13,#0,#16
+const UX32 = 0xd3407c00 // ubfx x9,x13,#0,#32
+const SIGN = 0x937ffc00 // asr x9,x13,#63
+const LB = 0x39400000 // ldrb w9,[x13,#7]
+const LH = 0x79400000 // ldrh w9,[x13,#14]
+const LW = 0xb9400000 // ldr w9,[x13,#28]
+const LX = 0xf9400000 // ldr x9,[x13,#56]
+const LD = 0xfd400000 // ldr d9,[x13,#56]
+const LSB = 0x39800000 // ldrsb x9,[x13,#7]
+const LSH = 0x79800000 // ldrsh x9,[x13,#14]
+const LSW = 0xb9800000 // ldrsw x9,[x13,#28]
+const SB = 0x39000000 // strb w9,[x13,#7]
+const SH = 0x79000000 // strh w9,[x13,#14]
+const SW = 0xb9000000 // str w9,[x13,#28]
+const SX = 0xf9000000 // str x9,[x13,#56]
+const ST = 0xfd000000 // str d9,[x13,#56]
+const PLUS = 0x91000000 // add x9,x13,#7
+const MINUS = 0xd1000000 // sub x9,x13,#7
+const PUSH = 0xa9bf7bfd // stp x29,x30,[sp,#-16]!
+const POP = 0xa8c17bfd // ldp x29,x30,[sp],#16
+const RET = 0xd65f03c0 // ret
+const TRAP = 0xd4200000 // brk #0
+const PAGE_DOWN = 0xd14007ff // sub sp,sp,#1,lsl #12
+const CALL = 0xd63f0200 // blr x16
+const MOVZ = 0xd2800000 // movz x9,#32769,lsl #48
+const MOVK = 0xf2800000 // movk x9,#32769,lsl #48
+const FCMP = 0x1e602000 // fcmp d13,d23
+const MSUB = 0x9b008000 // msub x9,x13,x23,x12
+const ADD_SP = 0x8b206000 // add x9,sp,x23
+const LITERAL = 0x58000040 // ldr x9, .+8
+
+fn size(t: ir.Mem) -> i64 {
+    match t { .i8 | .u8 => 1, .i16 | .u16 => 2, .i32 | .u32 => 4, _ => 8 }
+}
+
+fn align(n: i64, a: i64) -> i64 { (n + a - 1) / a * a }
+
+fn memop(t: ir.Mem, load: bool) -> i64 {
+    if load {
+        match t { .i8 => LSB, .i16 => LSH, .i32 => LSW, .u8 => LB, .u16 => LH, .u32 => LW, .f64 => LD, _ => LX }
+    } else {
+        match t { .i8 | .u8 => SB, .i16 | .u16 => SH, .i32 | .u32 => SW, .f64 => ST, _ => SX }
+    }
+}
+
+fn ext(t: ir.Mem) -> i64 {
+    match t { .i8 => SX8, .i16 => SX16, .i32 => SX32, .u8 => UX8, .u16 => UX16, .u32 => UX32, _ => 0 }
+}
+
+fn condition(c: ir.Cond, fp: bool) -> i64 {
+    match c { .eq => 0, .ne => 1, .lt => if fp { 4 } else { 11 }, .le => if fp { 9 } else { 13 }, .gt => 12, .ge => 10, .below => 3, .below_eq => 9, .above => 8, .above_eq => 2 }
+}
+
+fn arithmetic(o: ir.Op) -> i64 {
+    match o { .add => ADD, .sub => SUB, .mul => MUL, .sdiv | .srem => SDIV, .udiv | .urem => UDIV, .bit_and => AND, .bit_or => ORR, .bit_xor => EOR, .shl => LSL, .shr => LSR, .sar => ASR }
+}
+
+struct Code {
+    saved: Vec(Save) = []
+    edges: Vec(Edge) = []
+    relocs: Vec(Reloc) = []
+    sret: i64 = 0
+    bytes: Vec(u8) = []
+    slots: Vec(i64) = []
+    regs: Vec(ir.Ty) = []
+    // A nonnegative home is an offset from sp. A register is encoded as -1-reg.
+    homes: Vec(i64) = []
+    frame: i64 = 0
+    fault: str = ""
+}
+
+fn Code.put(mut self: Code, v: i64) !alloc { word(mut self.bytes, v) }
+
+fn Code.number(mut self: Code, d: i64, x: u64) !alloc {
+    for i in 0..4 {
+        let part = ((x >> (i * 16)) & 65535).to_i64()
+        if i == 0 || part != 0 { self.put(wide(if i == 0 { MOVZ } else { MOVK }, d, part, i)) }
+    }
+}
+
+// x17 is reserved for out-of-range displacements.
+fn Code.offset(mut self: Code, d: i64, n: i64, k: i64) !alloc {
+    if k >= 0 && k < 4096 { self.put(imm(PLUS, d, n, k)) }
+    else {
+        self.number(17, k.wrap_u64())
+        self.put(tri(if n == 31 { ADD_SP } else { ADD }, d, n, 17))
+    }
+}
+
+fn Code.mem(mut self: Code, load: bool, d: i64, n: i64, k: i64, t: ir.Mem) !alloc {
+    let unit_size = size(t)
+    if k >= 0 && k % unit_size == 0 && k / unit_size < 4096 { self.put(imm(memop(t, load), d, n, k / unit_size)) }
+    else {
+        self.offset(17, n, k)
+        self.put(rr(memop(t, load), d, 17))
+    }
+}
+
+fn Code.mov(mut self: Code, d: i64, n: i64, fp: bool) !alloc {
+    if d != n { self.put(if fp { rr(FMOV, d, n) } else { tri(ORR, d, 31, n) }) }
+}
+
+fn Code.get(mut self: Code, r: i64, tmp: i64) !alloc -> i64 {
+    let h = self.homes[r]
+    if h < 0 { return -1 - h }
+    self.mem(true, tmp, 31, h, if self.regs[r] == .real { .f64 } else { .u64 })
+    tmp
+}
+
+fn Code.set(mut self: Code, r: i64, n: i64) !alloc {
+    let h = self.homes[r]
+    let fp = self.regs[r] == .real
+    if h < 0 { self.mov(-1 - h, n, fp) }
+    else { self.mem(false, n, 31, h, if fp { .f64 } else { .u64 }) }
+}
+
+fn Code.read(mut self: Code, r: i64, d: i64) !alloc {
+    let n = self.get(r, d)
+    self.mov(d, n, self.regs[r] == .real)
+}
+
+fn Code.prologue(mut self: Code) !alloc {
+    self.put(PUSH)
+    self.put(imm(PLUS, 29, 31, 0))
+    for _ in 0..self.frame / 4096 {
+        self.put(PAGE_DOWN)
+        self.put(rr(SX, 31, 31))
+    }
+    if self.frame % 4096 != 0 {
+        self.put(imm(MINUS, 31, 31, self.frame % 4096))
+        self.put(rr(SX, 31, 31))
+    }
+}
+
+fn Code.end(mut self: Code) !alloc {
+    self.preserve(true)
+    self.put(imm(PLUS, 31, 29, 0))
+    self.put(POP)
+    self.put(RET)
+}
+
+fn Code.compare(mut self: Code, a: i64, b: i64, fp: bool) !alloc {
+    let n = self.get(a, if fp { 16 } else { 9 })
+    let m = self.get(b, if fp { 17 } else { 10 })
+    self.put(if fp { tri(FCMP, 0, n, m) } else { tri(SUBS, 31, n, m) })
+}
+
+// x9 destination, x10 source. Use a counted loop for large copies.
+fn Code.transfer(mut self: Code, count: i64, zero: bool) !alloc {
+    let bulk = count / 8
+    if bulk > 0 {
+        self.number(11, bulk.to_u64())
+        let start = self.bytes.len()
+        if !zero {
+            self.mem(true, 12, 10, 0, .u64)
+            self.offset(10, 10, 8)
+        }
+        self.mem(false, if zero { 31 } else { 12 }, 9, 0, .u64)
+        self.offset(9, 9, 8)
+        self.put(imm(MINUS, 11, 11, 1))
+        self.put(tri(SUBS, 31, 11, 31))
+        self.put(skip(0))
+        self.put(jump(start - self.bytes.len()))
+    }
+    for i in 0..count % 8 {
+        if !zero { self.mem(true, 12, 10, i, .u8) }
+        self.mem(false, if zero { 31 } else { 12 }, 9, i, .u8)
+    }
+}
+
+fn Code.inst(mut self: Code, v: ir.Inst) !alloc {
+    match v {
+        .int(d, x) => {
+            self.number(9, x)
+            self.set(d, 9)
+        }
+        .float(d, x) => {
+            self.number(9, x.to_bits())
+            self.put(rr(FROM_X, 16, 9))
+            self.set(d, 16)
+        }
+        .move(d, a) => {
+            let n = self.get(a, 16)
+            self.set(d, n)
+        }
+        .slot(d, i, k) => {
+            if i < 0 || i >= self.slots.len() {
+                self.fault = "invalid slot"
+                return
+            }
+            self.offset(9, 31, self.slots[i] + k)
+            self.set(d, 9)
+        }
+        .load(d, a, k, t) => {
+            let n = self.get(a, 9)
+            self.mem(true, 16, n, k, t)
+            self.set(d, 16)
+        }
+        .store(a, k, b, t) => {
+            let n = self.get(a, 9)
+            let m = self.get(b, 16)
+            self.mem(false, m, n, k, t)
+        }
+        .copy(a, b, k) => {
+            self.read(a, 9)
+            self.read(b, 10)
+            self.transfer(k, false)
+        }
+        .zero(a, k) => {
+            self.read(a, 9)
+            self.transfer(k, true)
+        }
+        .op(o, d, a, b) => {
+            let n = self.get(a, 9)
+            let m = self.get(b, 10)
+            self.put(tri(arithmetic(o), 11, n, m))
+            if o == .srem || o == .urem { self.put(tri(MSUB, 11, 11, m) | (n << 10)) }
+            self.set(d, 11)
+        }
+        .narrow(d, a, t) => {
+            let n = self.get(a, 9)
+            if ext(t) == 0 {
+                self.set(d, n)
+            } else {
+                self.put(rr(ext(t), 9, n))
+                self.set(d, 9)
+            }
+        }
+        .compare(c, d, a, b) => {
+            self.compare(a, b, false)
+            self.put(boolean(9, condition(c, false)))
+            self.set(d, 9)
+        }
+        .fcompare(c, d, a, b) => {
+            self.compare(a, b, true)
+            self.put(boolean(9, condition(c, true)))
+            self.set(d, 9)
+        }
+        .fop(o, d, a, b) => {
+            let n = self.get(a, 16)
+            let m = self.get(b, 17)
+            let op = match o { .add => FADD, .sub => FSUB, .mul => FMUL, .div => FDIV }
+            self.put(tri(op, 16, n, m))
+            self.set(d, 16)
+        }
+        .fneg(d, a) => {
+            let n = self.get(a, 16)
+            self.put(rr(FNEG, 16, n))
+            self.set(d, 16)
+        }
+        .bits(d, a) => {
+            let n = self.get(a, 16)
+            self.put(rr(if self.regs[d] == .real { FROM_X } else { FROM_D }, 16, n))
+            self.set(d, 16)
+        }
+        .to_real(d, a, s) => {
+            let n = self.get(a, 9)
+            self.put(rr(if s { SCVTF } else { UCVTF }, 16, n))
+            self.set(d, 16)
+        }
+        .to_word(d, a, s) => {
+            let n = self.get(a, 16)
+            self.put(rr(if s { FCVTZS } else { FCVTZU }, 9, n))
+            self.set(d, 9)
+        }
+        .address(d, t, k) => {
+            self.address(9, t, k)
+            self.set(d, 9)
+        }
+        .call(t, args, res) => self.call(.some(t), 0, args, res)
+        .call_at(r, args, res) => self.call(.none, r, args, res)
+    }
+}
+
+fn Code.function(mut self: Code, f: ir.Func) !alloc {
+    if f.blocks.is_empty() {
+        self.fault = "function without entry"
+        return
+    }
+    self.regs = f.regs
+    self.frame = 0
+    for b in f.blocks {
+        for v in b.insts {
+            let n = match v { .call(_, args, _) => outgoing(args), .call_at(_, args, _) => outgoing(args), _ => 0 }
+            if n > self.frame { self.frame = n }
+        }
+    }
+    self.sret = self.frame
+    if let .memory(_) = f.result { self.frame += 8 }
+    self.allocate(f)
+    if self.fault != "" { return }
+    self.slots = []
+    for slot in f.slots {
+        if slot.size < 0 || ![1, 2, 4, 8, 16].contains(slot.align) {
+            self.fault = "slot alignment"
+            return
+        }
+        self.frame = align(self.frame, slot.align)
+        self.slots.push(self.frame)
+        self.frame += slot.size
+    }
+    self.frame = align(self.frame, 16)
+    self.prologue()
+    self.preserve(false)
+    self.incoming(f)
+    self.blocks(f)
+}
+
+/// Emit a relocatable image for the development runner.
+pub fn emit(m: ir.Module) !alloc -> Result(ir.Blob, ir.Unsupported) {
+    if m.init < 0 || m.main < 0 || m.init >= m.funcs.len() || m.main >= m.funcs.len() {
+        return .err(ir.Unsupported { what: "missing init or main" })
+    }
+    let c = Code {}
+    let names: Vec(ir.Named) = []
+    for f in m.funcs {
+        let start = c.bytes.len()
+        c.function(f)
+        if c.fault != "" { return .err(ir.Unsupported { what: c.fault }) }
+        names.push(ir.Named { from: start, to: c.bytes.len(), name: f.name })
+    }
+    let constants: Vec(u8) = []
+    let data: Vec(u8) = []
+    let offsets: Vec(i64) = []
+    let ro = align(c.bytes.len(), 16384)
+    for item in m.data {
+        let a = item.align
+        if a <= 0 || a > 16384 || (a & (a - 1)) != 0 { return .err(ir.Unsupported { what: "data alignment" }) }
+        if item.writable {
+            while data.len() % a != 0 { data.push(0) }
+            offsets.push(data.len())
+            data.extend(item.bytes)
+        } else {
+            while constants.len() % a != 0 { constants.push(0) }
+            offsets.push(ro + constants.len())
+            constants.extend(item.bytes)
+        }
+    }
+    let rw = ro + align(constants.len(), 16384)
+    for i, item in m.data {
+        if item.writable { offsets[i] += rw }
+        for fix in item.fixes {
+            if fix.at < 0 || fix.at > item.bytes.len() - 8 { return .err(ir.Unsupported { what: "data fix bounds" }) }
+            c.relocs.push(Reloc { at: offsets[i] + fix.at, target: fix.to, plus: fix.plus })
+        }
+    }
+    let fixes: Vec(ir.BlobFix) = []
+    for r in c.relocs {
+        let valid = match r.target {
+            .func(i) => i >= 0 && i < names.len()
+            .data(i) => i >= 0 && i < offsets.len()
+            .runtime(i) => i >= 0 && i < m.imports.len()
+        }
+        if !valid { return .err(ir.Unsupported { what: "unknown relocation target" }) }
+        let outside: Option(i64) = .none
+        let base = match r.target {
+            .func(i) => names[i].from
+            .data(i) => offsets[i]
+            .runtime(i) => {
+                outside = .some(i)
+                0
+            }
+        }
+        fixes.push(ir.BlobFix { at: r.at, outside, plus: base + r.plus })
+    }
+    .ok(ir.Blob { code: c.bytes, constants, data, fixes, imports: m.imports, names, init: names[m.init].from, main: names[m.main].from })
+}
+// Registers used for argument passing are disjoint from allocation and scratch.
+// Stack space for by-value copies follows the complete argument area.
+const APPLE = true
+struct Arg { r: i64, ty: ir.Mem, reg: i64, at: i64, copy: i64 = 0 }
+
+fn arguments(args: Vec(ir.Pass)) !alloc -> Vec(Arg) {
+    let out: Vec(Arg) = []
+    let gp = 0
+    let fp = 0
+    let stack = 0
+    for p in args {
+        let first = match p { .word(r) => r, .real(r) => r, .small(r, _) => r, .pair(r, _) => r, .memory(r, _, _) => r }
+        let ty: ir.Mem = match p { .small(_, t) => t, .real(_) => .f64, _ => .u64 }
+        let second = match p { .pair(_, b) => b, _ => -1 }
+        if second >= 0 && gp == 7 { gp = 8 }
+        for i in 0..(if second >= 0 { 2 } else { 1 }) {
+            let reg = if ty == .f64 { fp } else { gp }
+            if ty == .f64 { fp += 1 } else { gp += 1 }
+            let width = if APPLE { size(ty) } else { 8 }
+            if reg >= 8 { stack = align(stack, width) }
+            let copy = match p { .memory(_, n, false) => n, _ => 0 }
+            out.push(Arg { r: if i == 0 { first } else { second }, ty, reg, at: stack, copy })
+            if reg >= 8 { stack += width }
+        }
+    }
+    out
+}
+
+fn space(args: Vec(Arg)) -> i64 {
+    let n = 0
+    for a in args {
+        if a.reg >= 8 { n = a.at + size(a.ty) }
+    }
+    align(n, 16)
+}
+
+struct Reloc { at: i64, target: ir.Target, plus: i64 }
+
+fn Code.address(mut self: Code, d: i64, t: ir.Target, k: i64) !alloc {
+    // The literal is adjacent, so even a runtime symbol outside ADRP range works.
+    self.put(LITERAL | d)
+    self.put(jump(12))
+    self.relocs.push(Reloc { at: self.bytes.len(), target: t, plus: k })
+    self.put(0)
+    self.put(0)
+}
+
+fn Code.incoming(mut self: Code, f: ir.Func) !alloc {
+    if let .memory(r) = f.result {
+        self.mem(false, 8, 31, self.sret, .u64)
+        self.set(r, 8)
+    }
+    for a in arguments(f.params) {
+        if a.reg >= 8 {
+            self.mem(true, 16, 29, 16 + a.at, a.ty)
+            self.set(a.r, 16)
+        } else if size(a.ty) < 8 {
+            self.put(rr(ext(a.ty), 9, a.reg))
+            self.set(a.r, 9)
+        } else { self.set(a.r, a.reg) }
+    }
+}
+
+fn Code.call(mut self: Code, target: Option(ir.Target), ptr: i64, args: Vec(ir.Pass), result: ir.Take) !alloc {
+    let list = arguments(args)
+    let cursor = space(list)
+    for a in list {
+        let d = if a.reg < 8 { a.reg } else { 16 }
+        if a.copy > 0 {
+            self.offset(9, 31, cursor)
+            self.read(a.r, 10)
+            self.transfer(a.copy, false)
+            self.offset(d, 31, cursor)
+            cursor += align(a.copy, 16)
+        } else { self.read(a.r, d) }
+        if a.reg >= 8 { self.mem(false, d, 31, a.at, a.ty) }
+    }
+    if let .memory(r) = result { self.read(r, 8) }
+    if let .some(t) = target { self.address(16, t, 0) } else { self.read(ptr, 16) }
+    self.put(CALL)
+    match result {
+        .nothing | .memory(_) => {}
+        .word(r) => self.set(r, 0)
+        .real(r) => self.set(r, 0)
+        .small(r, t) => {
+            self.put(rr(ext(t), 9, 0))
+            self.set(r, 9)
+        }
+        .pair(a, b) => {
+            self.set(a, 0)
+            self.set(b, 1)
+        }
+    }
+}
+
+fn Code.give(mut self: Code, p: ir.Pass) !alloc {
+    match p {
+        .word(r) => self.read(r, 0)
+        .small(r, _) => self.read(r, 0)
+        .real(r) => self.read(r, 0)
+        .pair(a, b) => {
+            self.read(a, 0)
+            self.read(b, 1)
+        }
+        .memory(r, n, _) => {
+            self.mem(true, 9, 31, self.sret, .u64)
+            self.read(r, 10)
+            self.transfer(n, false)
+        }
+    }
+    self.end()
+}
+
+fn outgoing(args: Vec(ir.Pass)) !alloc -> i64 {
+    let list = arguments(args)
+    let n = space(list)
+    for a in list { n += align(a.copy, 16) }
+    n
+}
+
+struct Edge { at: i64, block: i64 }
+
+fn Code.branch(mut self: Code, b: i64) !alloc {
+    self.edges.push(Edge { at: self.bytes.len(), block: b })
+    self.put(0)
+}
+
+fn Code.when(mut self: Code, cond: i64, b: i64) !alloc {
+    self.put(skip(cond ^ 1))
+    self.branch(b)
+}
+
+fn Code.checked(mut self: Code, o: ir.Op, d: i64, a: i64, b: i64, t: ir.Mem, ok: i64, bad: i64) !alloc {
+    let n = self.get(a, 9)
+    let m = self.get(b, 10)
+    if t == .f64 || (o != .add && o != .sub && o != .mul) {
+        self.fault = "invalid checked operation"
+        return
+    }
+    let signed = t == .i64
+    let fail = 1
+    if o == .mul {
+        self.put(tri(MUL, 11, n, m))
+        if size(t) == 8 {
+            self.put(tri(if signed { SMULH } else { UMULH }, 12, n, m))
+            if signed { self.put(rr(SIGN, 9, 11)) }
+            self.put(tri(SUBS, 31, 12, if signed { 9 } else { 31 }))
+        }
+    } else {
+        self.put(tri(if o == .add { ADDS } else { SUBS }, 11, n, m))
+        fail = if signed { 6 } else if o == .add { 2 } else { 3 }
+    }
+    if size(t) < 8 {
+        // Extended inputs give an exact 64-bit result (including u32 * u32).
+        self.put(rr(ext(t), 12, 11))
+        self.put(tri(SUBS, 31, 12, 11))
+        fail = 1
+    }
+    self.when(fail, bad)
+    self.set(d, 11)
+    self.branch(ok)
+}
+
+fn Code.last(mut self: Code, v: ir.Last) !alloc {
+    match v {
+        .jump(b) => self.branch(b)
+        .branch(r, y, n) => {
+            let x = self.get(r, 9)
+            self.put(tri(SUBS, 31, x, 31))
+            self.when(1, y)
+            self.branch(n)
+        }
+        .branch_if(c, a, b, y, n) => {
+            self.compare(a, b, false)
+            self.when(condition(c, false), y)
+            self.branch(n)
+        }
+        .checked(o, d, a, b, t, y, n) => self.checked(o, d, a, b, t, y, n)
+        .switch(r, cases, other) => {
+            let x = self.get(r, 9)
+            for item in cases {
+                self.number(10, item.value.wrap_u64())
+                self.put(tri(SUBS, 31, x, 10))
+                self.when(0, item.block)
+            }
+            self.branch(other)
+        }
+        .give(p) => self.give(p)
+        .give_nothing => {
+            // A unit main also has a defined process status.
+            self.number(0, 0)
+            self.end()
+        }
+        .never => self.put(TRAP)
+    }
+}
+
+fn Code.blocks(mut self: Code, f: ir.Func) !alloc {
+    self.edges = []
+    let starts = Vec.filled(f.blocks.len(), 0)
+    for cold in [false, true] {
+        for i, b in f.blocks {
+            if i != 0 && b.cold != cold || i == 0 && cold { continue }
+            starts[i] = self.bytes.len()
+            for v in b.insts { self.inst(v) }
+            self.last(b.last)
+        }
+    }
+    for e in self.edges {
+        let delta = starts[e.block] - e.at
+        if delta < -134217728 || delta >= 134217728 {
+            self.fault = "arm64 branch range"
+            return
+        }
+        let v = jump(delta)
+        for i in 0..4 { self.bytes[e.at + i] = (v >> (i * 8)).wrap_u8() }
+    }
+}
+
+// Intervals include both endpoints. A call separates the input and result
+// positions. Only an interval spanning that boundary needs preserved storage.
+struct Span { r: i64, start: i64 = 9223372036854775807, end: i64 = -1 }
+
+struct Point { b: i64, r: i64 }
+
+struct Scan {
+    fault: str = ""
+    spans: Vec(Span) = []
+    pos: i64 = 0
+    b: i64 = 0
+    epoch: Vec(i64) = [0]
+    calls: i64 = 0
+    pred: Vec(Vec(i64))
+    defs: Vec(HashSet(i64))
+    live: Vec(HashSet(i64))
+    pending: Vec(Point) = []
+    starts: Vec(i64) = []
+    ends: Vec(i64) = []
+}
+
+fn Scan.next(mut self: Scan) !alloc {
+    self.pos += 1
+    self.epoch.push(self.calls)
+}
+
+fn Scan.touch(mut self: Scan, r: i64, p: i64) !alloc {
+    if self.spans[r].start > p { self.spans[r].start = p }
+    if self.spans[r].end < p { self.spans[r].end = p }
+}
+
+fn Scan.input(mut self: Scan, b: i64, r: i64) !alloc {
+    if !self.defs[b].contains(r) && !self.live[b].contains(r) {
+        self.live[b].insert(r)
+        self.pending.push(Point { b, r })
+        self.touch(r, self.starts[b])
+    }
+}
+
+fn Scan.use_reg(mut self: Scan, r: i64) !alloc {
+    if r < 0 || r >= self.spans.len() {
+        self.fault = "invalid register"
+        return
+    }
+    self.touch(r, self.pos)
+    self.input(self.b, r)
+}
+
+fn Scan.def(mut self: Scan, r: i64) !alloc {
+    if r < 0 || r >= self.spans.len() {
+        self.fault = "invalid register"
+        return
+    }
+    self.touch(r, self.pos)
+    self.defs[self.b].insert(r)
+}
+
+fn Scan.arg(mut self: Scan, p: ir.Pass, param: bool) !alloc {
+    let r = match p { .word(a) => a, .small(a, _) => a, .real(a) => a, .pair(a, _) => a, .memory(a, _, _) => a }
+    if param { self.def(r) } else { self.use_reg(r) }
+    if let .pair(_, b) = p {
+        if param { self.def(b) } else { self.use_reg(b) }
+    }
+}
+
+fn Scan.call(mut self: Scan, args: Vec(ir.Pass), res: ir.Take) !alloc {
+    for p in args { self.arg(p, false) }
+    if let .memory(r) = res { self.use_reg(r) }
+    self.calls += 1
+    self.next()
+    match res {
+        .nothing | .memory(_) => {}
+        .word(r) => self.def(r)
+        .small(r, _) => self.def(r)
+        .real(r) => self.def(r)
+        .pair(a, b) => {
+            self.def(a)
+            self.def(b)
+        }
+    }
+}
+
+fn Scan.one(mut self: Scan, d: i64, a: i64) !alloc {
+    self.use_reg(a)
+    self.def(d)
+}
+
+fn Scan.two(mut self: Scan, d: i64, a: i64, b: i64) !alloc {
+    self.use_reg(b)
+    self.one(d, a)
+}
+
+fn Scan.inst(mut self: Scan, v: ir.Inst) !alloc {
+    match v {
+        .int(d, _) => self.def(d)
+        .float(d, _) => self.def(d)
+        .slot(d, _, _) => self.def(d)
+        .address(d, _, _) => self.def(d)
+        .move(d, a) => self.one(d, a)
+        .load(d, a, _, _) => self.one(d, a)
+        .store(a, _, b, _) => {
+            self.use_reg(a)
+            self.use_reg(b)
+        }
+        .copy(a, b, _) => {
+            self.use_reg(a)
+            self.use_reg(b)
+        }
+        .zero(a, _) => self.use_reg(a)
+        .op(_, d, a, b) => self.two(d, a, b)
+        .compare(_, d, a, b) => self.two(d, a, b)
+        .narrow(d, a, _) => self.one(d, a)
+        .fop(_, d, a, b) => self.two(d, a, b)
+        .fneg(d, a) => self.one(d, a)
+        .fcompare(_, d, a, b) => self.two(d, a, b)
+        .to_real(d, a, _) => self.one(d, a)
+        .to_word(d, a, _) => self.one(d, a)
+        .bits(d, a) => self.one(d, a)
+        .call(_, args, res) => self.call(args, res)
+        .call_at(r, args, res) => {
+            self.use_reg(r)
+            self.call(args, res)
+        }
+    }
+}
+
+fn Scan.edge(mut self: Scan, b: i64) !alloc {
+    if b < 0 || b >= self.pred.len() {
+        self.fault = "invalid branch target"
+        return
+    }
+    self.pred[b].push(self.b)
+}
+
+fn Scan.last(mut self: Scan, v: ir.Last) !alloc {
+    match v {
+        .jump(b) => self.edge(b)
+        .branch(r, y, n) => {
+            self.use_reg(r)
+            self.edge(y)
+            self.edge(n)
+        }
+        .branch_if(_, a, b, y, n) => {
+            self.use_reg(a)
+            self.use_reg(b)
+            self.edge(y)
+            self.edge(n)
+        }
+        .checked(_, d, a, b, _, y, n) => {
+            self.two(d, a, b)
+            self.edge(y)
+            self.edge(n)
+        }
+        .switch(r, cases, other) => {
+            self.use_reg(r)
+            for item in cases { self.edge(item.block) }
+            self.edge(other)
+        }
+        .give(p) => self.arg(p, false)
+        .give_nothing | .never => {}
+    }
+}
+
+struct Save { reg: i64, fp: bool, at: i64 }
+
+fn Code.allocate(mut self: Code, f: ir.Func) !alloc {
+    let count = f.blocks.len()
+    let empty: HashSet(i64) = HashSet.new()
+    let preds: Vec(i64) = []
+    let s = Scan { pred: Vec.filled(count, preds), defs: Vec.filled(count, empty), live: Vec.filled(count, empty) }
+    for i, _ in f.regs { s.spans.push(Span { r: i }) }
+    for p in f.params { s.arg(p, true) }
+    if let .memory(r) = f.result { s.def(r) }
+    for i, b in f.blocks {
+        s.b = i
+        s.starts.push(s.pos)
+        for v in b.insts {
+            s.next()
+            s.inst(v)
+        }
+        s.next()
+        s.last(b.last)
+        s.ends.push(s.pos)
+        s.next()
+    }
+    if s.fault != "" {
+        self.fault = s.fault
+        return
+    }
+    // A use before the first definition is live on entry. Carry it to
+    // every predecessor exit, stopping at definitions or a visited block.
+    while let .some(point) = s.pending.pop() {
+        for prev in s.pred[point.b] {
+            s.touch(point.r, s.ends[prev])
+            s.input(prev, point.r)
+        }
+    }
+    s.spans.sort_by_key(|span| span.start)
+    self.homes = Vec.filled(f.regs.len(), 0)
+    self.saved = []
+    let ends = Vec.filled(64, -1)
+    for span in s.spans {
+        if span.end < 0 { continue }
+        let fp = f.regs[span.r] == .real
+        let across = s.epoch[span.start] != s.epoch[span.end]
+        let lo = if fp { if across { 8 } else { 18 } } else if across { 19 } else { 13 }
+        // x16/x17 are scratch, x18 is Apple's platform register.
+        let hi = if fp { if across { 16 } else { 32 } } else if across { 29 } else if APPLE { 16 } else { 19 }
+        let allocated = false
+        for reg in lo..hi {
+            if !fp && (reg == 16 || reg == 17) { continue }
+            let key = reg + if fp { 32 } else { 0 }
+            if ends[key] >= span.start { continue }
+            if across && ends[key] < 0 {
+                self.saved.push(Save { reg, fp, at: self.frame })
+                self.frame += 8
+            }
+            ends[key] = span.end
+            self.homes[span.r] = -1 - reg
+            allocated = true
+            break
+        }
+        if !allocated {
+            self.homes[span.r] = self.frame
+            self.frame += 8
+        }
+    }
+}
+
+fn Code.preserve(mut self: Code, restore: bool) !alloc {
+    for save in self.saved {
+        self.mem(restore, save.reg, 31, save.at, if save.fp { .f64 } else { .u64 })
+    }
+}

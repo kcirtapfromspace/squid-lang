@@ -6,3 +6,4 @@ zig-out/
 __pycache__/
 /self/src/library.sq
 /tmp/
+/.cache/

@@ -1,0 +1,248 @@
+import "std/fs"
+import "../src/native_arm64" as arm
+import "../src/native_blob" as blob
+import "../src/native_ir" as ir
+
+fn save(name: str, funcs: Vec(ir.Func), data: Vec(ir.Data), imports: Vec(str)) !io !fs !alloc !panic {
+    let b = arm.emit(ir.Module { funcs, data, imports, init: 0, main: 1 }).unwrap()
+    if name == "far" { assert(b.code.len() >= 5242880) }
+    print("${name} ${b.code.len()} bytes")
+    fs.write(".cache/native/${name}.bin", blob.write(b)).unwrap()
+}
+
+fn init() !alloc -> ir.Func {
+    ir.Func { name: "init", params: [], result: .nothing, regs: [], slots: [], blocks: [ir.Block { last: .give_nothing }] }
+}
+
+fn main_fn(regs: Vec(ir.Ty), blocks: Vec(ir.Block)) -> ir.Func {
+    ir.Func { name: "main", params: [], result: .word(0), regs, slots: [], blocks }
+}
+
+fn check(mut xs: Vec(ir.Inst), r: i64, value: u64) !alloc {
+    xs.push(.int(4, value))
+    xs.push(.call(.runtime(0), [.word(r), .word(4)], .nothing))
+}
+
+fn numbers() !io !fs !alloc !panic {
+    let xs: Vec(ir.Inst) = []
+    let ops: Vec(ir.Op) = [.add, .sub, .mul, .sdiv, .udiv, .srem, .urem, .bit_and, .bit_or, .bit_xor, .shl, .shr, .sar]
+    let conds: Vec(ir.Cond) = [.eq, .ne, .lt, .le, .gt, .ge, .below, .below_eq, .above, .above_eq]
+    let types: Vec(ir.Mem) = [.i8, .u8, .i16, .u16, .i32, .u32, .i64, .u64]
+    let blocks: Vec(ir.Block) = []
+    for i, t in types {
+        let width = 8 << (i / 2)
+        let signed = i % 2 == 0
+        let high: u64 = 0xffffffffffffffff >> (64 - width + if signed { 1 } else { 0 })
+        let low: u64 = if signed { high ^ 0xffffffffffffffff } else { 0 }
+        for x in [low, high] {
+            xs.push(.int(0, x))
+            xs.push(.slot(3, 0, 70001))
+            xs.push(.store(3, -1, 0, t))
+            xs.push(.load(2, 3, -1, t))
+            check(mut xs, 2, x)
+            xs.push(.narrow(2, 0, t))
+            check(mut xs, 2, x)
+            for y in [1, 3, 63] {
+                xs.push(.int(1, y.to_u64()))
+                for j, o in ops {
+                    xs.push(.op(o, 2, 0, 1))
+                    xs.push(.int(3, j.to_u64()))
+                    xs.push(.call(.runtime(1), [.word(3), .word(0), .word(1), .word(2)], .nothing))
+                }
+                for j, c in conds {
+                    xs.push(.compare(c, 2, 0, 1))
+                    xs.push(.int(3, (j + ops.len()).to_u64()))
+                    xs.push(.call(.runtime(1), [.word(3), .word(0), .word(1), .word(2)], .nothing))
+                }
+            }
+        }
+        let checked: Vec(ir.Op) = [.add, .sub, .mul]
+        for o in checked {
+            for overflow in [false, true] {
+                let a = if o == .sub { low } else { high }
+                let b: u64 = if overflow { if o == .mul { 2 } else { 1 } } else if o == .mul { 1 } else { 0 }
+                let next = blocks.len() + 1
+                xs.push(.int(0, a))
+                xs.push(.int(1, b))
+                blocks.push(ir.Block { insts: xs, last: .checked(o, 2, 0, 1, t, if overflow { 50 } else { next }, if overflow { next } else { 50 }) })
+                xs = []
+                if !overflow { check(mut xs, 2, a) }
+            }
+        }
+    }
+    // Signed high-half comparison must detect MIN * -1.
+    xs.push(.int(0, 0x8000000000000000))
+    xs.push(.int(1, 0xffffffffffffffff))
+    xs.push(.op(.srem, 2, 0, 1))
+    check(mut xs, 2, 0)
+    blocks.push(ir.Block { insts: xs, last: .checked(.mul, 2, 0, 1, .i64, 50, 49) })
+    xs = []
+    let floats: Vec(ir.FOp) = [.add, .sub, .mul, .div]
+    xs.push(.float(5, 3.0))
+    xs.push(.move(7, 5))
+    xs.push(.bits(0, 7))
+    xs.push(.move(1, 0))
+    check(mut xs, 1, 3.0.to_bits())
+    xs.push(.float(6, 2.0))
+    for i, o in floats {
+        xs.push(.fop(o, 7, 5, 6))
+        xs.push(.bits(0, 7))
+        let expected = [5.0, 1.0, 6.0, 1.5]
+        check(mut xs, 0, expected[i].to_bits())
+    }
+    xs.push(.fneg(7, 5))
+    xs.push(.bits(0, 7))
+    check(mut xs, 0, (-3.0).to_bits())
+    xs.push(.int(0, 0x7ff8000000000001))
+    xs.push(.bits(7, 0))
+    for i, c in conds[0..6] {
+        xs.push(.fcompare(c, 0, 7, 5))
+        check(mut xs, 0, if i == 1 { 1 } else { 0 })
+    }
+    for sign in [true, false] {
+        let v: u64 = if sign { 0xfffffffffffffffe } else { 0x8000000000000000 }
+        xs.push(.int(0, v))
+        xs.push(.to_real(7, 0, sign))
+        xs.push(.to_word(1, 7, sign))
+        check(mut xs, 1, v)
+    }
+    xs.push(.int(0, 0))
+    blocks.push(ir.Block { insts: xs, last: .give(.word(0)) })
+    blocks.push(ir.Block { cold: true, insts: [.int(0, 92)], last: .give(.word(0)) })
+    let f = main_fn([.word, .word, .word, .word, .word, .real, .real, .real], blocks)
+    f.slots = [ir.Slot { size: 70016, align: 16 }]
+    save("numbers", [init(), f], [], ["expect", "oracle"])
+}
+
+fn abi() !io !fs !alloc !panic {
+    let imports = ["expect", "oracle", "plus_one", "negate", "twice", "swap_words", "change", "check_value", "stack_mix", "callbacks"]
+    let xs: Vec(ir.Inst) = []
+    let regs: Vec(ir.Ty) = Vec.filled(13, ir.Ty.word)
+    for _ in 0..9 { regs.push(.real) }
+    let args: Vec(ir.Pass) = []
+    for i in 0..8 { args.push(.word(i)) }
+    args.push(.small(8, .i8))
+    args.push(.small(9, .u16))
+    args.push(.small(10, .i32))
+    args.push(.pair(11, 12))
+    for i in 13..22 { args.push(.real(i)) }
+    let params: Vec(Vec(ir.Pass)) = [[.word(0)], [.small(0, .i8)], [.real(13)], [.pair(0, 1)], [.memory(0, 24, false)], [.word(0)], args]
+    let results: Vec(ir.Take) = [.word(0), .small(0, .i8), .real(13), .pair(0, 1), .memory(1), .nothing, .word(0)]
+    let funcs = [init(), init()]
+    let pointers: Vec(ir.Pass) = []
+    for i, p in params {
+        let body: Vec(ir.Inst) = [.call(.runtime(i + 2), p, results[i])]
+        let last: ir.Last = if i == 5 { .give_nothing } else if i == 6 { .give(.word(0)) } else { .give(p[0]) }
+        if i == 4 {
+            body.push(.load(2, 0, 0, .u64))
+            check(mut body, 2, 5)
+            last = .give(.memory(1, 24, true))
+        }
+        funcs.push(ir.Func { name: imports[i + 2], params: p, result: results[i], regs, slots: [], blocks: [ir.Block { insts: body, last }] })
+        xs.push(.address(i, .func(i + 2), 0))
+        pointers.push(.word(i))
+    }
+    xs.push(.address(7, .runtime(9), 0))
+    xs.push(.call_at(7, pointers, .nothing))
+    // The callee overwrites its argument. A C optimizer could hide this
+    // write, so issue the store directly in another native function.
+    let mutate = funcs.len()
+    funcs.push(ir.Func { name: "mutate", params: [.memory(0, 24, false)], result: .nothing,
+        regs, slots: [], blocks: [ir.Block { insts: [.int(1, 9), .store(0, 16, 1, .u64)], last: .give_nothing }] })
+    xs.push(.slot(0, 0, 0))
+    xs.push(.zero(0, 24))
+    xs.push(.call(.func(mutate), [.memory(0, 24, false)], .nothing))
+    xs.push(.load(1, 0, 16, .u64))
+    check(mut xs, 1, 0)
+    xs.push(.call(.func(mutate), [.memory(0, 24, true)], .nothing))
+    xs.push(.int(0, 0))
+    funcs[1] = main_fn(regs, [ir.Block { insts: xs, last: .give(.word(0)) }])
+    funcs[1].slots = [ir.Slot { size: 24, align: 8 }]
+    save("abi", funcs, [], imports)
+}
+
+fn main() !io !fs !alloc !panic {
+    plain()
+    refusals()
+    numbers()
+    abi()
+    pressure()
+    far()
+    trace()
+}
+
+fn pressure() !io !fs !alloc !panic {
+    let regs = Vec.filled(305, ir.Ty.word)
+    let xs: Vec(ir.Inst) = [.int(0, 0), .int(1, 3), .int(2, 1)]
+    for i in 5..305 {
+        xs.push(.int(i, i.to_u64()))
+        regs.push(.real)
+        xs.push(.float(i + 300, i.to_f64()))
+    }
+    let loop: Vec(ir.Inst) = [.call(.runtime(1), [.word(0)], .word(0))]
+    for i in 5..305 {
+        check(mut loop, i, i.to_u64())
+        loop.push(.bits(3, i + 300))
+        check(mut loop, 3, i.to_f64().to_bits())
+    }
+    let f = main_fn(regs, [
+        ir.Block { insts: xs, last: .jump(1) },
+        ir.Block { insts: loop, last: .branch_if(.lt, 0, 1, 1, 2) },
+        ir.Block { last: .switch(0, [ir.Case { value: -1, block: 3 }, ir.Case { value: 3, block: 4 }], 3) },
+        ir.Block { cold: true, insts: [.int(0, 93)], last: .give(.word(0)) },
+        ir.Block { insts: [.int(0, 0)], last: .give(.word(0)) }])
+    save("pressure", [init(), f], [], ["expect", "plus_one"])
+}
+
+fn far() !io !fs !alloc !panic {
+    let setup = init()
+    setup.regs = [.word, .word]
+    setup.blocks[0].insts = [.address(0, .data(0), 0), .load(0, 0, 0, .u64), .int(1, 99), .store(0, 0, 1, .u64)]
+    let pad: ir.Inst = .int(0, 0xffffffffffffffff)
+    let f = main_fn([.word, .word, .word, .word, .word, .real], [
+        ir.Block { insts: [.int(0, 1)], last: .branch(0, 3, 1) },
+        ir.Block { insts: [.int(0, 0)], last: .give(.word(0)) },
+        ir.Block { insts: Vec.filled(265000, pad), last: .jump(3) },
+        ir.Block { cold: true, insts: [
+            .address(0, .func(0), 0), .address(1, .data(0), 0), .address(2, .data(1), 0),
+            .call(.runtime(1), [.word(0), .word(1), .word(2)], .nothing),
+            .address(0, .data(1), 8), .load(1, 0, 0, .u64), .int(2, 99), .call(.runtime(0), [.word(1), .word(2)], .nothing),
+            .slot(0, 1, 0), .slot(1, 0, 0), .zero(1, 70016), .float(5, 3.5), .store(1, 70001, 5, .f64),
+            .copy(0, 1, 70011), .load(5, 0, 70001, .f64), .bits(3, 5), .int(4, 3.5.to_bits()), .call(.runtime(0), [.word(3), .word(4)], .nothing)
+        ], last: .jump(1) }])
+    f.slots = [ir.Slot { size: 70016, align: 16 }, ir.Slot { size: 70016, align: 16 }]
+    let data = [ir.Data { name: "pointer", bytes: Vec.filled(8, 0), align: 8, writable: false, fixes: [ir.Fix { at: 0, to: .data(1), plus: 8 }] },
+        ir.Data { name: "counter", bytes: Vec.filled(16, 0), align: 16, writable: true }]
+    save("far", [setup, f], data, ["expect", "mappings"])
+}
+
+fn trace() !io !fs !alloc !panic {
+    let f = main_fn([.word], [ir.Block { insts: [.call(.func(2), [], .nothing)] }])
+    let g = main_fn([.word, .word], [ir.Block { insts: [.int(0, 0), .address(1, .data(0), 0), .call(.runtime(0), [.word(0), .word(1)], .nothing)] }])
+    g.name = "inner"
+    save("trace", [init(), f, g], [ir.Data { name: "reason", bytes: "deliberate\0".bytes(), align: 1, writable: false }], ["sq_trap"])
+}
+
+// Resolve both a core function and a runtime variable without the test table.
+fn plain() !io !fs !alloc !panic {
+    let f = main_fn([.word, .word, .word], [
+        ir.Block { insts: [
+            .slot(0, 0, 0), .int(1, 42), .store(0, 0, 1, .i64),
+            .address(2, .runtime(1), 0), .call(.runtime(0), [.word(0), .word(2)], .nothing),
+            .int(0, 0)
+        ], last: .give(.word(0)) }
+    ])
+    f.slots = [ir.Slot { size: 8, align: 8 }]
+    save("plain", [init(), f], [], ["sqx_print", "sq_t_i64"])
+}
+
+fn refusals() !alloc !panic {
+    let f = main_fn([.word], [ir.Block { last: .jump(2) }])
+    let m = ir.Module { funcs: [init(), f], data: [], imports: [], init: 0, main: 1 }
+    assert(arm.emit(m) == .err(ir.Unsupported { what: "invalid branch target" }))
+    m.funcs[1].blocks[0].last = .give(.word(1))
+    assert(arm.emit(m) == .err(ir.Unsupported { what: "invalid register" }))
+    m.funcs[1].blocks[0].last = .give(.word(0))
+    m.funcs[1].blocks[0].insts = [.address(0, .runtime(0), 0)]
+    assert(arm.emit(m) == .err(ir.Unsupported { what: "unknown relocation target" }))
+}
