@@ -1965,7 +1965,13 @@ void sq_test_fail(SqStr msg) {
 
 // ---- tests: each in a process of its own, several at a time
 
+#ifdef SQ_RUNNER
+static bool sq_ran_tests;
+#endif
 int sq_run_tests(const SqTest *tests, int n) {
+#ifdef SQ_RUNNER
+    sq_ran_tests = true;
+#endif
     for (int i = 0; i < n; i++) if (tests[i].source) return sq_samples(tests,n);
     if (sq_argc > 1) return sq_samples(tests,n);
     typedef struct { pid_t pid; int out; double start, end; int status; bool timed_out; } Run;

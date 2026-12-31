@@ -18,6 +18,9 @@
 #include <stdarg.h>
 #include <fcntl.h>
 #include <limits.h>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 
 typedef struct NbMem {
     struct NbMem *next;
@@ -569,14 +572,42 @@ static SqStr sqx_native_machine(void) {
     return sq_str_lossy(name, strlen(name));
 }
 
+/// The runner takes no descriptor below 3, and gets one where standard input or output is closed.
+static int nb_above(int fd) {
+    if (fd < 0 || fd > 2) return fd;
+    int up = fcntl(fd, F_DUPFD, 3);
+    close(fd);
+    return up;
+}
+
+/// A file without a name. A cache that nobody can write, or a full disk, is no reason not to run.
+static int nb_nameless(NbBuild *b, SqStr dir) {
+#ifdef __linux__
+    int fd = memfd_create("squid", 0);
+    if (fd >= 0) return nb_above(fd);
+#endif
+    const char *tmp = getenv("TMPDIR");
+    const char *dirs[] = {nb_fmt(b, "%.*s", (int)dir.len, dir.ptr), tmp && *tmp ? tmp : "/tmp"};
+    for (int i = 0; i < 2; i++) {
+        char *name = nb_fmt(b, "%s/image.XXXXXX", dirs[i]);
+        int fd = mkstemp(name);
+        // It loses its name before it has anything in it.
+        if (fd >= 0) return unlink(name) ? (close(fd), -1) : nb_above(fd);
+    }
+    return -1;
+}
+
 static SqStr sqx_native_start(SqStr runner, SqStr dir, SqVec *image, int64_t may, SqVec *args) {
     NbBuild b = {0};
     uint64_t words[2] = {0x31594c4f505153ULL, (uint64_t)may}; // "SQPOLY1"
     int policy[2] = {-1, -1};
-    char *name = nb_fmt(&b, "%.*s/image.XXXXXX", (int)dir.len, dir.ptr);
-    int fd = mkstemp(name);
-    // It loses its name before it has anything in it.
-    bool ok = fd >= 0 && !unlink(name) && !pipe(policy) && write(policy[1], words, sizeof words) == sizeof words;
+    int fd = nb_nameless(&b, dir);
+    bool ok = fd >= 0 && !pipe(policy);
+    if (ok) {
+        policy[0] = nb_above(policy[0]);
+        policy[1] = nb_above(policy[1]);
+        ok = policy[0] >= 0 && policy[1] >= 0 && write(policy[1], words, sizeof words) == sizeof words;
+    }
     const char *p = (const char *)image->data;
     for (int64_t left = sq_vec_len(image); ok && left > 0;) {
         ssize_t n = write(fd, p, (size_t)left);

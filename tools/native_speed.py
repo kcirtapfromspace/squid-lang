@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""How fast our own machine code is, next to today's test build and the finished program, on the held-out programs. After tools/native_tools.py."""
+"""How fast our own machine code is, next to today's test build and the finished program, on the held-out programs. With zig-out/bin/squidc-self."""
 import json, os, statistics as st, subprocess, sys, time
 from pathlib import Path
 root=Path(__file__).resolve().parent.parent; os.chdir(root); N=root/'.cache/native'
 only=sys.argv[1:]
-base={k:v for k,v in os.environ.items() if k not in('SQUID_NATIVE_TOOLS','SQUID_CC')}
-nat=dict(base,SQUID_NATIVE_TOOLS=str(N),SQUID_CC='',SQUID_CACHE=str(N/'cache')); c=dict(base,SQUID_CACHE=str(N/'ccache'))
-d=str(N/'driver'); (N/'rel').mkdir(exist_ok=True)
+base={k:v for k,v in os.environ.items() if k!='SQUID_NATIVE'}
+nat=dict(base,SQUID_NATIVE='only',SQUID_CACHE=str(N/'cache')); c=dict(base,SQUID_NATIVE='no',SQUID_CACHE=str(N/'ccache'))
+d=str(root/'zig-out/bin/squidc-self'); (N/'rel').mkdir(parents=True,exist_ok=True); subprocess.run([d,'run','tests/run/basics.sq'],env=nat,capture_output=True)
 def t(cmd,env,n=2):
     o=[]
     for _ in range(n):

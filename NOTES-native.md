@@ -8,12 +8,7 @@ the one built beside this worktree.
 Without that sibling worktree the script uses SQUIDC_SELF or
 `self/zig-out/bin/squidc-self` in the checkout. Outputs live in `.cache/native`.
 
-Use `--combined` to build the optional compiler tools and exercise actual
-Squid source. It copies the reader and lowering into the cache from this
-tree or the sibling native worktree. The resulting driver is
-`.cache/native/driver`. Set `SQUID_NATIVE_TOOLS=.cache/native` and
-`SQUID_CACHE=.cache/native` for its development run and test commands.
-The compiler in the sibling self worktree built the fixtures and the driver.
+`python3 tests/native.py` runs programs, with the C compiler forbidden; `python3 tools/native_speed.py` measures them.
 Set `SQUID_JOBS` to limit compilation. The suite caps it at four.
 
 ## Loop performance on Apple arm64
@@ -118,7 +113,7 @@ Neither reproduced the supplied 250 ms baseline under this load.
   source changed in the checkout. Confined performance still needs a run
   outside this sandbox.
 * All 54 program tests passed. The SQUIDC wrapper removed --sanitize,
-  set SQUID_NATIVE_TOOLS and set SQUID_CC to the empty string. Of fuzz
+  forbade the C compiler. Of fuzz
   seeds 1–601, one exceeded the generator limit and the other 600 agreed
   with the model, including 203 expected traps. All 600 flow seeds agreed,
   including 251 expected traps.
@@ -133,7 +128,7 @@ Neither reproduced the supplied 250 ms baseline under this load.
 
 ## Previous runner measurements
 
-- `python3 tests/native_machine.py --unconfined --combined` passed on
+- `python3 tests/native_machine.py --unconfined` passed on
   Apple arm64. All 14 machine fixtures ran, including the expected faults.
   The 72 arm64 and 120 x86-64 assembler comparisons passed. New arm64 code
   sizes in bytes were 120 for the permission probe, 228 for the test

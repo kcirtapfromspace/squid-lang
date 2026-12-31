@@ -185,5 +185,6 @@ int main(int argc, char **argv) {
     ((void (*)(void))(base+init))();
     sq_leaks_from_here();
     int64_t result = ((int64_t (*)(void))(base+entry))();
+    if (sq_ran_tests) return (int)result; // As in C, `main` gives just what they say.
     return sq_finish(result >= 0 && result <= 255 ? (int)result : 255);
 }

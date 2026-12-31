@@ -19453,3 +19453,53 @@ Two mistakes were in the tests and not in the compiler. `cli` took the object fi
 - *"No C compiler to install" is too much.* `--sanitize`, `squidc profile` and programs with libraries of the system still need `cc`. The documents say so.
 
 Tried again on the three systems: an LLVM that does not work, a step that fails, three installers at once, three interruptions, a deleted compiler. After each of them a program could be built.
+
+## v1, Round 23: machine code of our own (2026-12-30)
+
+The second half of Round 22's decision: `squidc run` and `squidc test` without a C compiler for each program.
+
+### Who made what
+
+- Claude (one agent): reads the C that `codegen.sq` writes into a typed tree, and lowers that to blocks and registers, with rules that every module is checked against. A printer turns both back into C, so each step can be compared with the
+  C compiler's result by itself.
+- Codex: the machine code for ARM and Intel with one register allocator for both, the runner, its permissions, Linux on ARM, and the speed of loops.
+- Claude: the join, the place in `squidc`, the runner for programs with libraries of the system, the tests on each machine.
+- Gemini: nothing. Its quota is used up until 4 January.
+
+The interface between the halves was one file, `native_ir.sq`, fixed before either began. Both were tried against C before they met. When they met, 54 of 54 programs ran at the first attempt.
+
+### How it goes
+
+`codegen.sq` writes the C of the program, and not that of the runtime. `native_read`, `native_lower` and `native_arm64` or `native_x64` make an image of it in memory. A runner starts it: a small program with the whole runtime in it, which the
+C compiler builds once and the cache keeps. The image and what the program may do travel by two files that have no name. The kernel holds the program before its first instruction runs, on a Mac too, where C leaves pure Squid alone.
+
+What cannot go this way goes by C as before, and nobody has to know: a program that asks for its own file (`env.program`), C in a package, `--sanitize`, `--confined`, `SQUID_CFLAGS`. `SQUID_NATIVE=only` makes an error of it. All tests of this
+round ran with that, since a silent way back would have hidden every fault.
+
+### Measured (M5 Mac with other work on it)
+
+| | by C | our own |
+|---|---|---|
+| One line, after an edit | 0.16 s | 0.01 s |
+| The whole compiler, from nothing | 3.0 s | 0.23 s |
+| How long programs take, median of 24, against C at -O1 | 1 | 1.7 |
+| The slowest of them | 1 | 2.2 |
+
+The two goals for building, 0.02 s and 0.25 s, are met. The one for running was at most 2 in the median and 3 at worst. Before Codex weighed registers by loop depth, it was 1.9 and 4.7.
+
+### What the tests found
+
+- A loop in a branch that never runs, `if (true) {} else { for … }`: the branch went, and a jump of it stayed. Refused, never wrong. Random programs found it, 6 in 1,500; none of the 54.
+- A program that starts itself again found no file of its own. The guide has two such programs.
+- The list of runtime functions that the reader knows was kept by hand, and the first three new ones were missing in it. It is made from the sources now.
+
+### Codex (review of the whole): no wrong code, eight weak places, all taken
+
+- *Inside of a sandbox nothing ran at all.* The runner stopped where it could not be held; C goes on. It goes on now too, and says so to whoever asks with `SQUID_CONFINED`.
+- *A closed standard input ended every run.* The file with the image got number 0, which the runner refuses.
+- *A cache that nobody can write, or a full disk, stopped a program that had been built already.* The image lies in memory on Linux and in another folder on a Mac, and if nothing helps, C takes over.
+- *`SQUID_NATIVE=only` let `--release` go by C*, and *a test program with a closed output gave another exit code*. Both the same now.
+- *The reader takes `010` for ten.* `codegen.sq` writes no such number. Refused.
+- *A crash that says nothing counted as passed, and a missing line of a trace did too.* Two holes in `tests/native.py`, the kind that costs most.
+
+The surroundings of these findings became a test that compares both ways in fourteen odd situations. Its first version compared two equal error messages, since its program did not compile. Now it begins by making sure that the program runs.

@@ -3,8 +3,7 @@
 
     tests/native.py [COUNT] [FIRST_SEED]
 """
-from trap_output import matches
-import concurrent.futures as cf, os, subprocess, sys, tempfile, time
+import concurrent.futures as cf, os, re, subprocess, sys, tempfile, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -22,7 +21,8 @@ def program(path):
     except subprocess.TimeoutExpired: return "it does not end"
     err = p.stderr.decode(errors="replace")
     got = p.stdout.decode(errors="replace") + err + (f"exit {p.returncode}\n" if p.returncode else "")
-    if got == want or p.returncode == 134 and matches(got, want): return ""
+    # C may put a function into its caller, and then the trap does not name it. Ours names all.
+    if got == want: return ""
     if "no machine code of ours" in err: return err.strip()[:300]
     a, b = want.splitlines() + ["(end)"], got.splitlines() + ["(end)"]
     at = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), 0)
@@ -32,7 +32,7 @@ def program(path):
 def module(path):
     p = subprocess.run([SQUIDC, "test", path], env=env, capture_output=True, text=True, errors="replace", timeout=300)
     if path.stem in BY_C: return "" if "asks for its own file" in p.stderr else "it was to be refused"
-    return "" if p.returncode == 0 else (p.stdout + p.stderr).strip()[-600:]
+    return "" if p.returncode == 0 else f"exit {p.returncode}: {(p.stdout + p.stderr).strip()[-600:]}"
 
 
 def itself():
@@ -40,8 +40,53 @@ def itself():
         for name, how in [("ours", dict(env)), ("theirs", None)]:
             cmd = [SQUIDC, "run", "self", "--"] if how else [SQUIDC]
             p = subprocess.run([*cmd, "build", "self", "--emit-c", "-o", f"{tmp}/{name}.c"], env=how, capture_output=True, text=True, timeout=300)
-            if p.returncode: return p.stderr[-600:]
+            if p.returncode: return f"{name}: exit {p.returncode}: {p.stderr[-600:]}"
         return "" if Path(tmp, "ours.c").read_bytes() == Path(tmp, "theirs.c").read_bytes() else "it writes other C"
+
+
+EDGE = """import "std/env"
+import "std/io"
+import "std/proc"
+
+fn main() !io !env !alloc !panic !proc {
+    print(env.args().join("|"))
+    eprint("aside")
+    print(io.read_line() ?? "no input")
+    if env.args().contains("trap") { print([1, 2].get(env.args().len()).unwrap()) }
+    if env.args().contains("seven") { proc.exit(7) }
+}
+
+test "good" { assert(true) }
+test "bad" { assert_eq(1, 2) }
+"""
+
+
+def edges():
+    """Both ways in odd surroundings: the same exit code and the same text."""
+    with tempfile.TemporaryDirectory() as tmp:
+        for name, text in [("edge", EDGE), ("one", 'test "one" { assert(true) }\n')]: Path(tmp, name + ".sq").write_text(text)
+        cache = Path(tmp, "cache")
+        ways = [dict(env, SQUID_CACHE=str(cache), SQUID_NATIVE=way) for way in ("only", "no")]
+        q, edge, one = f"'{SQUIDC}'", f"'{tmp}/edge.sq'", f"'{tmp}/one.sq'"
+        p = subprocess.run([SQUIDC, "run", f"{tmp}/edge.sq", "--", "seven"], env=ways[0], input="line\n", capture_output=True, text=True)
+        if (p.returncode, p.stdout, p.stderr) != (7, "seven\nline\n", "aside\n"): return f"the program does not even run: {p}"
+        cases = [f"{q} run {edge} -- a 'b c' ''", f"echo line | {q} run {edge}", f"{q} run {edge} -- trap", f"{q} run {edge} -- seven",
+                 f"{q} run {edge} <&-", f"{q} run {edge} >&-", f"{q} run {edge} 2>&-", f"{q} run {edge} <&- >&- 2>&-", f"{q} test {one} <&-",
+                 f"{q} test {one} | true; echo ${{PIPESTATUS[0]}}", f"{q} test {edge} --filter good", f"{q} test {edge}", f"ulimit -n 20; {q} run {edge}"]
+        if sys.platform == "darwin": cases.append(f"sandbox-exec -p '(version 1)(allow default)' {q} run {edge}")
+        for turn in ("", "nobody can write the cache"):
+            if turn: subprocess.run(["chmod", "-R", "a-w", cache])
+            for case in cases:
+                said = []
+                for way in ways:
+                    p = subprocess.run(["bash", "-c", case], env=way, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+                    said.append((p.returncode, *(re.sub(r"\([0-9.]+ m?s\)", "", x) for x in (p.stdout, p.stderr))))
+                if said[0] != said[1]:
+                    subprocess.run(["chmod", "-R", "u+w", cache])
+                    return f"{case.replace(SQUIDC, 'squidc').replace(tmp, '')} {turn}\n  ours: {said[0]}\n  by C: {said[1]}"
+        subprocess.run(["chmod", "-R", "u+w", cache])
+        p = subprocess.run([SQUIDC, "run", "--release", f"{tmp}/edge.sq"], env=ways[0], capture_output=True, text=True)
+        return "" if p.returncode == 2 and "no machine code of ours" in p.stderr else "SQUID_NATIVE=only let --release go by C"
 
 
 def many(what, jobs, one):
@@ -55,6 +100,7 @@ def many(what, jobs, one):
 good = many("programs", sorted(Path("tests/run").glob("*.sq")), program)
 good &= many("modules of the library", sorted(p for p in Path("compiler/lib/std").resolve().glob("*.sq") if p.stem != "core"), module)
 good &= many("squidc writes the same C", ["self"], lambda _: itself())
+good &= many("the same as by C at the edges", ["edges"], lambda _: edges())
 for name in ("fuzz", "flow"):
     p = subprocess.run([sys.executable, f"tests/{name}.py", *(sys.argv[1:] or ["200", "1"])], env=env, capture_output=True, text=True)
     print(f"{name}: {(p.stdout.strip().splitlines() or ['nothing'])[-1]}" if p.returncode == 0 else f"FAIL {name}\n{p.stdout[-1500:]}{p.stderr[-500:]}", flush=True)

@@ -58,6 +58,7 @@ jobs:
       - if: runner.os == 'macOS'
         run: brew install libpq
       - run: zig build && zig-out/bin/squidc run self/pack.sq && zig-out/bin/squidc build self -o zig-out/bin/squidc-self
+      - run: python3 tools/native_symbols.py --check && python3 tools/native_protos.py --check
       - run: python3 tests/native_machine.py
         env:
           SQUIDC_SELF: zig-out/bin/squidc-self

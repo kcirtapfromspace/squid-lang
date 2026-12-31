@@ -59,6 +59,8 @@ struct App {
     emit_c: bool = false
     target: types.Target = .native
     release: bool = false
+    /// `run` or `test`: what is made starts at once.
+    starts: bool = false
     out: Option(str) = .none
     filter: Option(str) = .none
     all: bool = false
@@ -239,16 +241,15 @@ fn App.machine(self, s: sema.Sema, out: codegen.Output, cache: str) !alloc !env 
             if let .some(bin) = runner.strip_prefix("=") {
                 let args = [s.modules[s.root].name]
                 args.extend(self.rest)
-                fatal("cannot start the program: ${native.start(bin, objects, image, out.may, args)}")
-            }
-            "the runner cannot be built: ${runner[1..]}"
+                "the runner cannot be started: ${native.start(bin, objects, image, out.may, args)}"
+            } else { "the runner cannot be built: ${runner[1..]}" }
         }
     }
     if wish == "only" { fatal("this has no machine code of ours: ${why}") }
 }
 
 fn App.image(self, out: codegen.Output, bringing: Vec(str)) !alloc !env !panic -> Result(Vec(u8), str) {
-    let special = self.target != .native || self.sanitize || self.thread_sanitize || self.confined || self.unconfined
+    let special = self.target != .native || self.release || self.sanitize || self.thread_sanitize || self.confined || self.unconfined
     if special || env.get("SQUID_CFLAGS").is_some() { return .err("it was asked for something else") }
     let on = native.machine()
     if on == "" { return .err("there is none for this machine") }
@@ -340,7 +341,7 @@ fn App.compile(mut self, mut f: Program, options: codegen.Options) !alloc !env !
     let opts = options
     opts.target = self.target
     let out = codegen.generate(mut f.s, opts)
-    if !opts.lines && !self.release { self.machine(f.s, out, f.p.cache) }
+    if self.starts { self.machine(f.s, out, f.p.cache) }
     let c = with_runtime(f.s, out, opts)
     self.names = c.names
     let cc = ""
@@ -509,6 +510,7 @@ fn App.cmd_run(mut self) !alloc !env !fs !io !panic !proc !thread {
     if self.target == .web { fatal("--target web builds a module for browsers; use `squidc build --target web` or `--target wasm` to run") }
     let f = self.front(false)
     if f.s.main.is_none() { fatal("there is no `main` in ${f.s.modules[f.s.root].name}") }
+    self.starts = true
     self.exec(self.compile(mut f, codegen.Options {}))
 }
 
@@ -534,6 +536,7 @@ fn App.cmd_test(mut self) !alloc !env !fs !io !panic !proc !thread {
     if self.json { self.sampling.push("--json") }
     self.sampling.extend(self.rest)
     self.rest = self.sampling
+    self.starts = true
     self.exec(self.compile(mut f, codegen.Options { tests: true, filter: self.filter }))
 }
 

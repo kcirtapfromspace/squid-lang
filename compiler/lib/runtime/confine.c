@@ -196,6 +196,7 @@ __attribute__((used, section(".preinit_array"))) static void (*const sq_confine_
 
 #elif defined(__APPLE__)
 extern int sandbox_init(const char *profile, uint64_t flags, char **error);
+extern int sandbox_check(pid_t pid, const char *operation, int type, ...);
 
 static void sq_confine_now(char **env) {
 #if !defined(SQ_CONFINED) && !defined(SQ_RUNNER)
@@ -225,7 +226,8 @@ static void sq_confine_now(char **env) {
     }
     if (n < 0 || (size_t)n >= sizeof p) { sq_confine_why = "the profile is too long"; return; }
     char *error = NULL;
-    if (sandbox_init(p, 0, &error)) { sq_confine_why = "it already runs inside a sandbox"; return; }
+    // Asked first, since `sandbox_init` writes to stderr when it fails.
+    if (sandbox_check(getpid(), NULL, 0) || sandbox_init(p, 0, &error)) { sq_confine_why = "it already runs inside a sandbox"; return; }
     sq_confined = 2;
 }
 #else
@@ -241,12 +243,6 @@ __attribute__((noinline)) void sq_confine(void) {
     else sq_confine_now(environ);
 #ifdef SQ_CONFINED
     if (sq_confined < 2) { fprintf(stderr, "error: this program was built to run confined only, and it cannot be: %s\n", sq_confine_why); _exit(1); }
-#endif
-#ifdef SQ_RUNNER
-    if (!sq_confined && !programs) {
-        fprintf(stderr, "native runner: confinement failed: %s\n", sq_confine_why);
-        _exit(126);
-    }
 #endif
     const char *ask = getenv("SQUID_CONFINED");
     if (!ask || !*ask) return;

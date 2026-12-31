@@ -1483,7 +1483,7 @@ fn Reader.number(mut self) !alloc -> i64 {
     self.i += 1
     let v: u64 = 0
     let j = 0
-    if t.starts_with("0x") { return self.refuse("a whole number in base 16") }
+    if t.starts_with("0") && t.len() > 1 && t.byte(1) != 'U' && t.byte(1) != 'L' { return self.refuse("a whole number in base 16 or 8") }
     while j < t.len() && digit(t.byte(j)) {
         let d = t.byte(j).to_u64() - 48
         if v > (0xffffffffffffffff - d) / 10 { return self.refuse("a number with more than 64 bits") }
@@ -1505,8 +1505,9 @@ fn Reader.real(mut self) !alloc -> i64 {
     let one = t.starts_with("0x1")
     let frac: u64 = 0
     let digits = 0
-    if p > 4 && t.byte(3) == '.' {
-        frac = t[4..p].hex_to_u64() ?? 0
+    if p != 3 {
+        let .some(x) = if p > 4 && t.byte(3) == '.' { t[4..p].hex_to_u64() } else { .none } else { return self.refuse("a float of an unknown kind") }
+        frac = x
         digits = p - 4
     }
     if !one && !t.starts_with("0x0") || digits > 13 || exp < -1022 || exp > 1023 { return self.refuse("a float of an unknown kind") }
