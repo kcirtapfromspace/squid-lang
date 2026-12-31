@@ -38,3 +38,9 @@ fn main() !io !thread !alloc {
     handle_of(task.Mutex.new(1))
     print(Q { x: 1, f: |x| x }.show(1))
 }
+
+// What the library keeps to itself. `Vec._reorder` believes its indexes.
+fn inner(mut xs: Vec(str)) !alloc {
+    xs._reorder([5, 5, 5]) //~ NAM_PRIVATE
+    Vec._reorder(mut xs, [5, 5, 5]) //~ NAM_PRIVATE
+}

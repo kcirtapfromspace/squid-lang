@@ -1252,6 +1252,7 @@ fn root(n: tir.Node) -> Option(i64) {
         .local(i) => .some(i)
         .field(obj, _) => root(obj)
         .index(obj, _) => root(obj)
+        .attempt(x, _) => root(x)
         _ => .none
     }
 }

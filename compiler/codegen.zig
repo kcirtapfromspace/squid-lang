@@ -1054,6 +1054,7 @@ fn root(n: *const Node) ?u32 {
         .local => |i| i,
         .field => |f| root(f.obj),
         .index => |x| root(x.obj),
+        .try_ => |t| root(t.value),
         else => null,
     };
 }

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.1
+
+Two mistakes in 0.2.0 that broke the promise that memory is safe. Nothing else has changed.
+
+- **A call could read memory that it had just given back.** `f(mut a, a?)` with a list or text in the `Option` worked on what was left of it once `f` had changed `a`, and could give a wrong answer without a word.
+- **A function that only the library should use could be called**: `Vec._reorder(mut xs, order)`, which does not check the positions. All functions that start with `_` are closed now, also by their full name.
+
 ## 0.2.0 (2026-12-30)
 
 The first release that can be installed, for trying it out. Nobody outside has used Squid yet, and until 1.0 a new version may change the language;
