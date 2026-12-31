@@ -61,7 +61,6 @@ parts, and the repairs in two.
    trait's. `tests/run/trait_names.sq`. This changes what such a program prints.
 4. In `put(mut a[i], b[i])` and `a[i] += b[i]` with texts the program stopped at `a[i]` when both indexes were wrong. It
    is `b[i]` now. `tests/run/trap_order4.sq` to `6`.
-
 5. An element that is nothing was not looked for: `xs[5]` on an empty `Vec(unit)`, as a statement, went on.
    `tests/run/trap_unit.sq`.
 
@@ -117,6 +116,18 @@ under a load of 40 gave the same ratios (1.00, 1.11, 1.02) and times three times
 `evals/heldout2/prefixes.sq` was not touched and not measured again. It has its links in a `Vec`, so nothing changes for
 it until somebody writes it with an array, and then it is no blind trial any more.
 
+The compiler itself takes as long as before (`check` of `self`: 0.05 s, five times each). The C of the 45 programs in
+`evals/` differs from before; in the one that was looked at (`sort`) only in the library itself and its line numbers.
+
+## Tests
+
+- `tests/all.py`: 26 of 26 with `squidc`, 26 of 26 with `squidc-self`. `tests/self.py compare`: 295 of 295 programs the
+  same, with the C for WebAssembly, for browsers and of the tests.
+- `tests/native.py 150 9000`: all of it by way of our own machine code, without falling back.
+- `tests/native_read.py`: nothing refused.
+- Random programs beyond the default ones: some 1,500 in all, with both compilers and both ways, none wrong at the end.
+- Each new test was seen to fail: with the compiler from before, or with a mistake put in on purpose.
+
 ## Sentences for other files
 
 - `CHANGELOG.md`, next: **Arrays of fixed size.** `[i64; 4]` is a type: four numbers that lie in the value itself, in a
@@ -127,4 +138,4 @@ it until somebody writes it with an array, and then it is no blind trial any mor
   no longer be called by their full name.
 - `ROADMAP.md`: point 2, arrays of fixed size, is done. The line about "one of twelve: 2.7" stays until the blind trial
   is measured again; nobody has changed `prefixes`, and it uses no array.
-- `site/`: nothing. The guide there is made from `docs/`.
+- `site/`: no sentence. Its pages are made from `docs/`, so what `site/tests` keeps of them has to be made again.
