@@ -59,8 +59,9 @@ hello from squid
 squidc run hello.sq
 ```
 
-`squidc run` type-checks the file, emits C, compiles it into a cache directory and executes the result. Running the same
-file again without edits reuses the cached binary.
+`squidc run` type-checks the file, makes machine code of it in memory and executes that. Up to 0.2.0, and still for a program that
+needs C of its own, it goes by way of C instead: it compiles that into a cache directory, and running the same file again
+reuses the binary.
 
 Notice `!io !alloc` on both functions. Every Squid function declares what it can do outside plain computation: `!io`
 covers terminal output such as `print`, and `!alloc` covers allocating memory such as building an interpolated string.
@@ -149,8 +150,8 @@ fn main() !io !alloc {
 
 ## Building a binary
 
-`squidc run` and `squidc test` compile with `-O1` for fast turnaround. `squidc build` compiles an optimised binary with
-`-O3` and writes it to `build/NAME` inside a project, or next to the source file for a standalone `.sq` file:
+`squidc run` and `squidc test` are made for fast turnaround, not for fast programs. `squidc build` lets the C compiler make an
+optimised binary with `-O3` and writes it to `build/NAME` inside a project, or next to the source file for a standalone `.sq` file:
 
 ```sh
 squidc build --release

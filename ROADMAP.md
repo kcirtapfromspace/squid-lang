@@ -20,6 +20,7 @@ Nobody outside has used it. That is the largest gap, and no line of code closes 
 | | a debugger that stops at a line of Squid | missing |
 | **It is fast enough** | 1.10 times Rust's time or less on programs nobody tuned for, new ones each time | [1.08](evals/heldout2/README.md), before that [1.19](evals/heldout/README.md) |
 | | no such program takes more than 1.5 times | one of twelve: 2.7, since there are no arrays of fixed size |
+| | a change can be tried at once: one line within 0.02 s, the whole compiler within 0.25 s | there since 0.3.0, on machine code of our own |
 | **It can be trusted** | what it promises is attacked with every change, and losses are published | [there](evals/README.md) |
 | | two compilers agree on every program | there, byte for byte |
 | | a service runs on it for months | squid-lang.org, itself written in Squid, is to be the first |

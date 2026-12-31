@@ -55,6 +55,28 @@ A body edit that leaves the common header and boundaries alone normally changes 
 Function, type and site numbers still follow discovery order. Adding a declaration, changing
 a small inline body or moving source locations can invalidate every program part.
 
+## Our own machine code
+
+`squidc run` and `squidc test` do not start a C compiler for each program (`App.machine` in `self/src/main.sq`; only the
+compiler in Squid has it, the one in Zig goes by C). `codegen.sq` stays the one place that says what a program does:
+
+1. `native_read.sq` reads the C that it wrote into a tree with types. It knows the C that `codegen.sq` writes and nothing else, and
+   refuses the rest. What the runtime offers it knows from `native_protos.sq`, which `tools/native_protos.py` makes.
+2. `native_lower.sq` turns that into blocks and registers (`native_ir.sq`). `native_check.sq` holds a module to the rules, and
+   `native_print.sq` writes the tree as C again, so that each step can be tried by itself (`tests/native_read.py`).
+3. `native_regs.sq` gives out registers, `native_arm64.sq` and `native_x64.sq` write instructions, `native_blob.sq` the image.
+4. The runner (`runner.c`, with the whole runtime in it) maps the image, confines itself and starts it. The C compiler builds it once
+   and `build/objects` keeps it; a program with curl, SQLite, zlib or libpq gets one with those modules. Its table of functions comes
+   from `tools/native_symbols.py`. A number made from the runtime's sources is in both, and an image with another one is refused.
+
+The image and what the program may do reach the runner by two files that have no name. What the program may do never comes from
+the image. The kernel holds the program before its first instruction runs; on a Mac also where all of it is Squid.
+
+What this cannot do goes by way of C, without a word: `env.program`, since there is no file to start again, C in a package,
+`--sanitize`, `--confined`, `--unconfined` and `SQUID_CFLAGS`. `SQUID_NATIVE=no` sends everything there. `SQUID_NATIVE=only` makes an
+error of it and says why, which is what the tests use: `python3 tests/native.py [COUNT]`. After a change to the runtime's functions run
+both tools. `NOTES-native.md` and `NOTES-read.md` say what was measured and what is left.
+
 ## The same in Squid
 
 `self/src/` has one file for each of those, with the same functions in the same order and nearly the same names,

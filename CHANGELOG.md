@@ -2,6 +2,8 @@
 
 ## Next
 
+- **`squidc run` and `squidc test` start at once.** They make machine code by themselves, for ARM and Intel, on macOS and Linux. A program of one line runs 0.01 s after an edit instead of 0.16 s, and the whole compiler, 26,000 lines, after 0.23 s instead of 3.
+  Such a program takes about 1.7 times as long as the test build by C before it. `squidc build` still makes the fast one. What our machine code cannot do goes by way of C as before; `SQUID_NATIVE=no` sends everything there.
 - **No C compiler to install.** The installer fetches one, LLVM as the Zig project builds it (50 MB, from ziglang.org), and `squidc` uses it for every program that needs no library of the system. `SQUID_CC` and `CC` still come first.
   `cc` is still needed for programs with curl, SQLite, zlib, PostgreSQL or C libraries of your own, for `--sanitize` and for `squidc profile`. `SQUID_LLVM=no` leaves it out.
 
