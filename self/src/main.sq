@@ -216,7 +216,9 @@ fn with_runtime(s: sema.Sema, out: codegen.Output, options: codegen.Options) !al
     code += modules
     code += inner
     // A server with a certificate. After the modules, since it knows what is in http.c.
-    if out.libs.contains("ssl") { code += no_include(library.runtime("ssl.c").unwrap()) }
+    if out.libs.contains("ssl") {
+        for name in ["ssl.c", "quic.c"] { code += no_include(library.runtime(name).unwrap()) }
+    }
     code += out.code
     C { code, libs, names }
 }
@@ -283,7 +285,9 @@ fn with_library(s: sema.Sema, libs: Vec(str)) !alloc !panic -> Vec(str) {
     }
     out.extend(inner)
     if libs.contains("curl") || out.any(|c| links(c).contains("curl")) { out.insert(0, library.runtime("tls.c").unwrap()) }
-    if libs.contains("ssl") { out.push(library.runtime("ssl.c").unwrap()) }
+    if libs.contains("ssl") {
+        for name in ["ssl.c", "quic.c"] { out.push(library.runtime(name).unwrap()) }
+    }
     out
 }
 

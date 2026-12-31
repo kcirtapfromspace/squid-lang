@@ -1,6 +1,7 @@
 /// HTTP and HTTPS clients and a blocking server for HTTP/1.1 and HTTP/2.
 
 import "std/_h2"
+import "std/_h3"
 import "std/net"
 
 /// A header or query pair. Repeated names keep their order.
@@ -244,6 +245,9 @@ pub struct Server {
     certificate: Option(Certificate) = .none
     /// Beside HTTP/1.1, for clients that ask for it: over TLS as browsers do, or by starting with it.
     http2: bool = true
+    /// HTTP/3 as well, at the same port of UDP; the answers of the others then say so. It needs a certificate, and OpenSSL 3.5 or
+    /// newer where the program runs.
+    http3: bool = false
 }
 
 /// A bound server. Copies share the stop signal.
@@ -251,10 +255,11 @@ pub struct Service { _h: handle, _port: i64 }
 
 extern fn _listen(host: str, mut port: i64, threads: i64, limit: i64, idle: f64, mut code: i64) !net !alloc -> handle from "squid"
 extern fn _secure(h: handle, certificate: handle) !net from "squid"
-extern fn _http2<S>(h: handle, start: fn(mut S, i64, i64, i64, mut Vec(u8)) !any, feed: fn(mut S, Vec(u8), i64, mut i64, mut Vec(u8)) !any -> i64,
+extern fn _speaks<S>(h: handle, three: bool, start: fn(mut S, i64, i64, i64, mut Vec(u8)) !any, feed: fn(mut S, Vec(u8), i64, mut i64, mut Vec(u8)) !any -> i64,
     next: fn(mut S, mut str, mut str, mut Vec(Header), mut Vec(u8)) !any -> i64, reply: fn(mut S, i64, i64, str, str, Vec(u8), bool, i64, mut Vec(u8)) !any -> bool,
     pull: fn(mut S, i64, i64, mut Vec(u8)) !any, write: fn(mut S, i64, Vec(u8), bool, i64, mut Vec(u8)) !any -> i64, abandon: fn(mut S, i64, mut Vec(u8)) !any,
     tick: fn(mut S, bool, i64, mut Vec(u8)) !any -> i64) !net !alloc from "squid"
+extern fn _quic(h: handle, port: i64) !net !alloc -> str from "squid"
 extern fn _stop(h: handle) !net from "squid"
 extern fn _reply<H>(status: i64, fields: Vec(H), body: Vec(u8)) !alloc -> handle from "squid"
 extern fn _reply_takeover<H>(status: i64, fields: Vec(H), takeover: handle) !alloc -> handle from "squid"
@@ -268,7 +273,12 @@ pub fn listen(options: Server) !net !alloc -> Result(Service, net.NetError) {
     let h = _listen(options.host, mut port, options.threads, options.max_body, options.idle, mut code)
     if code != 0 { return .err(net.NetError { doing: "listen", kind: code, message: _message(code) }) }
     if let .some(c) = options.certificate { _secure(h, c._h) }
-    if options.http2 { _http2(h, _h2.start, _h2.feed, _h2.next, _h2.reply, _h2.pull, _h2.write, _h2.abandon, _h2.tick) }
+    if options.http2 { _speaks(h, false, _h2.start, _h2.feed, _h2.next, _h2.reply, _h2.pull, _h2.write, _h2.abandon, _h2.tick) }
+    if options.http3 {
+        _speaks(h, true, _h3.start, _h3.feed, _h2.next, _h2.reply, _h2.pull, _h2.write, _h2.abandon, _h2.tick)
+        let why = _quic(h, port)
+        if why != "" { return .err(net.NetError { doing: "listen", kind: 0, message: why }) }
+    }
     .ok(Service { _h: h, _port: port })
 }
 

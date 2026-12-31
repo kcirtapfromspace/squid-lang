@@ -196,7 +196,10 @@ const App = struct {
             }
         }
         // A server with a certificate. After the modules, since it knows what is in http.c.
-        for (out.libs) |lib| if (std.mem.eql(u8, lib, "ssl")) try c.appendSlice(app.a, noInclude(@embedFile("lib/runtime/ssl.c")));
+        for (out.libs) |lib| if (std.mem.eql(u8, lib, "ssl")) {
+            try c.appendSlice(app.a, noInclude(@embedFile("lib/runtime/ssl.c")));
+            try c.appendSlice(app.a, noInclude(@embedFile("lib/runtime/quic.c")));
+        };
         try c.appendSlice(app.a, out.code);
         return .{ .code = c.items, .libs = libs.items };
     }

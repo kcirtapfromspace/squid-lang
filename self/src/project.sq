@@ -11,7 +11,7 @@ import "./tree"
 
 // In the order used in diagnostics. Core is implicit.
 pub const LIBS = [
-    "_h2", "_hpack", "_lz", "_search", "audio", "base", "bigint", "binfmt", "bits", "blake", "brotli", "bytes", "cbor", "cli", "color", "config",
+    "_h2", "_h3", "_hpack", "_lz", "_qpack", "_search", "audio", "base", "bigint", "binfmt", "bits", "blake", "brotli", "bytes", "cbor", "cli", "color", "config",
     "cron", "crypto", "csv", "decimal", "diagram", "diff", "env", "explore", "font", "fs", "fuzzy", "gguf",
     "git", "glob", "graph", "gzip", "hash", "heap", "html", "http", "image", "io", "jpeg", "json", "jsonrpc",
     "jwt", "kv", "linear", "log", "lru", "lz4", "mail", "markdown", "math", "mcp", "merkle", "metrics",

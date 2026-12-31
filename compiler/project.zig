@@ -19,7 +19,9 @@ pub const core: Lib = std_("core", false);
 pub const libs = [_]Lib{
     std_("_h2", true),
     std_("_hpack", false),
+    std_("_h3", false),
     std_("_lz", false),
+    std_("_qpack", false),
     std_("_search", true),
     std_("audio", false),
     std_("base", false),

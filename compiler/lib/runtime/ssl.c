@@ -260,7 +260,11 @@ static void ssl_free(HttpTls *h) {
     pthread_mutex_destroy(&t->lock);
     free(t);
 }
-static const HttpTlsCalls ssl_calls = {ssl_open, ssl_handshake, ssl_recv, ssl_send, ssl_end, ssl_free};
+// In quic.c, which follows.
+static HttpQuic *quic_open(HttpServer *, SqStr *error);
+static int quic_run(HttpQuic *);
+static void quic_drop(HttpQuic *);
+static const HttpTlsCalls ssl_calls = {ssl_open, ssl_handshake, ssl_recv, ssl_send, ssl_end, ssl_free, quic_open, quic_run, quic_drop};
 
 static SqHandle *sqx_http__certificate(SqStr chain, SqStr key, SqStr *error) {
     SslCertificate *c = sq_handle_new(sizeof *c, ssl_certificate_drop);

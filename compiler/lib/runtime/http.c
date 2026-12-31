@@ -221,6 +221,13 @@ done:
 
 // ---- TLS, by way of what `http.certificate` brings along (ssl.c). A program without a certificate has no OpenSSL in it.
 typedef struct HttpTls HttpTls;
+typedef struct HttpServer HttpServer;
+/// The port for HTTP/3 and its thread, which waits for the bell too. See quic.c.
+typedef struct {
+    int fd, bell[2];
+    atomic_bool called, running;
+    pthread_t thread;
+} HttpQuic;
 typedef struct {
     /// Null if there is no memory for it.
     HttpTls *(*open)(SqHandle *certificate, int fd, bool http2);
@@ -232,6 +239,10 @@ typedef struct {
     /// Says goodbye.
     void (*end)(HttpTls *);
     void (*drop)(HttpTls *);
+    /// HTTP/3: opens the port, or says why not; begins; gives it back.
+    HttpQuic *(*quic)(HttpServer *, SqStr *);
+    int (*quic_run)(HttpQuic *);
+    void (*quic_drop)(HttpQuic *);
 } HttpTlsCalls;
 /// One connection's. Every call takes its lock, so one thread can read while another one writes.
 struct HttpTls {
@@ -253,9 +264,14 @@ static void http_tls_free(HttpTls *tls) { if (tls) tls->calls->drop(tls); }
 // Each worker owns its connections, including partial reads and writes.
 typedef struct HttpWorker HttpWorker;
 typedef struct HttpTakeovers HttpTakeovers;
-/// A connection of HTTP/2. See _h2.c.
+/// A connection of HTTP/2 or HTTP/3. See _h2.c.
 typedef struct HttpMux HttpMux;
+/// What Squid does for one, and what it keeps of it. Without a type, the server does not speak that version.
 typedef struct {
+    SqFn start, feed, next, reply, pull, write, abandon, tick;
+    const SqType *type;
+} HttpCalls;
+struct HttpServer {
     SqHandle h;
     int fd, threads, idle;
     int64_t limit;
@@ -284,16 +300,15 @@ typedef struct {
         int rest[3], pause[3];
     } plan;
     HttpTakeovers *takeovers;
-    /// What Squid does for a connection of HTTP/2, and what it keeps of it. Without a type, the server does not speak it.
-    struct {
-        SqFn start, feed, next, reply, pull, write, abandon, tick;
-        const SqType *type;
-    } http2;
-    /// There has been such a connection.
+    HttpCalls http2, http3;
+    HttpQuic *quic;
+    /// The field that tells the others of it.
+    SqStr alt;
+    /// There has been a connection with many requests at once.
     atomic_bool muxes;
     /// Seconds that a handler takes; the last ones count most.
     _Atomic double usual;
-} HttpServer;
+};
 /// The version times ten, method, target, fields and body.
 typedef SqHandle *(*HttpHandler)(SqEnv *, int64_t, SqStr, SqStr, SqVec *, SqVec *);
 typedef struct {
@@ -348,9 +363,11 @@ static SqHandle *sqx_http__reply_takeover(int64_t status, SqVec *fields, SqHandl
 static void http_server_drop(SqHandle *h) {
     HttpServer *s = (void *)h;
     if (s->fd >= 0) close(s->fd);
+    if (s->quic) s->certificate->calls->quic_drop(s->quic);
     sq_handle_drop((SqHandle *)s->certificate);
-    SqFn *f = &s->http2.start;
-    for (int i = 0; i < 8; i++) sq_fn_drop(f[i]);
+    for (int k = 0; k < 2; k++)
+        for (int i = 0; i < 8; i++) sq_fn_drop((&(k ? &s->http3 : &s->http2)->start)[i]);
+    sq_str_drop(s->alt);
     free(s);
 }
 static SqHandle *sqx_http__listen(SqStr host, int64_t *port, int64_t threads, int64_t limit, double idle,
@@ -374,13 +391,31 @@ static void sqx_http__secure(SqHandle *h, SqHandle *certificate) {
     ((HttpServer *)h)->certificate = (HttpCertificate *)certificate;
     sq_retain(&certificate->h);
 }
-static void sqx_http__http2(SqHandle *h, SqFn start, SqFn feed, SqFn next, SqFn reply, SqFn pull, SqFn write, SqFn abandon, SqFn tick, const SqType *t) {
+static void sqx_http__speaks(SqHandle *h, bool three, SqFn start, SqFn feed, SqFn next, SqFn reply, SqFn pull, SqFn write, SqFn abandon, SqFn tick, const SqType *t) {
     HttpServer *s = (void *)h;
-    s->http2.start = start, s->http2.feed = feed, s->http2.next = next, s->http2.reply = reply;
-    s->http2.pull = pull, s->http2.write = write, s->http2.abandon = abandon, s->http2.tick = tick;
-    s->http2.type = t;
-    SqFn *f = &s->http2.start;
-    for (int i = 0; i < 8; i++) sq_retain((SqHdr *)f[i].env);
+    HttpCalls *c = three ? &s->http3 : &s->http2;
+    *c = (HttpCalls){start, feed, next, reply, pull, write, abandon, tick, t};
+    for (int i = 0; i < 8; i++) sq_retain((SqHdr *)(&c->start)[i].env);
+}
+/// The port for HTTP/3, the same as for the others. Gives what is wrong.
+static SqStr sqx_http__quic(SqHandle *h, int64_t port) {
+    HttpServer *s = (void *)h;
+    if (!s->certificate) return SQ_LIT("HTTP/3 needs a certificate");
+    SqStr why = SQ_LIT("");
+    s->quic = s->certificate->calls->quic(s, &why);
+    char text[64];
+    int n = snprintf(text, sizeof text, "Alt-Svc: h3=\":%d\"; ma=86400", (int)port);
+    if (s->quic) s->alt = sq_str_new(text, n);
+    return why;
+}
+/// Whether an answer with these fields should say that there is HTTP/3 too.
+static bool http_alt(const HttpServer *s, SqStr lines) {
+    if (!s->alt.len) return false;
+    for (const char *p = lines.ptr, *end = p + lines.len; end - p > 8; p++) {
+        if (!strncasecmp(p, "alt-svc:", 8)) return false;
+        if (!(p = memchr(p, '\n', (size_t)(end - p)))) break;
+    }
+    return true;
 }
 static void sqx_http__stop(SqHandle *h) { ((HttpServer *)h)->stop = true; }
 static atomic_uint http_epoch;
@@ -410,6 +445,7 @@ struct HttpConn {
     /// Its place in the worker's list.
     int at;
     HttpConn *next;
+    const HttpServer *s;
     HttpTls *tls;
     /// The handshake is over.
     bool secure;
@@ -461,6 +497,7 @@ struct HttpWorker {
     atomic_bool asleep;
     SqVec *input;
     SqStr date;
+    int64_t date_len;
     time_t date_at;
     bool taken;
     int64_t woke;
@@ -550,6 +587,10 @@ static void http_response(HttpConn *c, int status, HttpReply *r) {
     int n =
         snprintf(line, sizeof line, "HTTP/1.%d %d %s\r\nDate: %s\r\n", !q->old, status, http_reason(status), date);
     sq_str_append(&c->out, (SqStr){0, line, n});
+    if (http_alt(c->s, r ? r->headers : SQ_LIT(""))) {
+        sq_str_append(&c->out, c->s->alt);
+        sq_str_append(&c->out, SQ_LIT("\r\n"));
+    }
     SqVec *body = r ? r->body : NULL;
     if (upgrade) {
         sq_str_append(&c->out, SQ_LIT("Connection: Upgrade\r\n"));
@@ -1714,13 +1755,15 @@ static void *http_worker(void *arg) {
         bool stop = http_stopping(s);
         int64_t now = http_now();
         // As long as that is not set, more clients can come.
-        if (stop && s->drain_until < INT64_MAX && (now >= s->drain_until || (!w->n && !w->fresh))) {
+        if (stop && s->drain_until < INT64_MAX && (now >= s->drain_until || (!w->n && !w->fresh && !(s->quic && s->quic->running)))) {
             pthread_mutex_lock(&w->gate);
             w->ended = now >= s->drain_until || !w->fresh;
             pthread_mutex_unlock(&w->gate);
             if (w->ended) break;
         }
         w->asleep = !more;
+        // What the thread of HTTP/3 has added since then, it did not call for.
+        if (w->asks.first) more = true;
         int n = http_wait(w->queue, events, 256, more ? 0 : stop ? 1 : 50);
         w->asleep = false;
         w->woke = http_now();
@@ -1766,7 +1809,7 @@ static bool http_accept(HttpServer *s) {
     // With megabytes waiting in the system, a slow client would seem to have stopped reading.
     setsockopt(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &unsent, sizeof unsent);
     HttpConn *c = sq_alloc(sizeof *c);
-    *c = (HttpConn){.fd = fd, .deadline = http_now() + s->idle};
+    *c = (HttpConn){.fd = fd, .s = s, .deadline = http_now() + s->idle};
     if (!http_give(http_least(s), c)) {
         close(fd);
         free(c);
@@ -1860,6 +1903,7 @@ static int64_t sqx_http__run(SqHandle *h, SqVec *fields, SqFn handler, const SqT
         pthread_mutex_unlock(&s->workers[i].gate);
     }
     if (n < s->threads) s->active = n;
+    if (!e && s->quic && (e = s->certificate->calls->quic_run(s->quic))) s->stop = true;
     // This thread also keeps the time for stopping, even when all others are in handlers.
     if (n) http_accept_all(s);
     s->drain_until = http_now() + 10000;
@@ -1869,6 +1913,7 @@ static int64_t sqx_http__run(SqHandle *h, SqVec *fields, SqFn handler, const SqT
     for (int i = n; i < s->threads; i++) http_close_all(s->workers + i);
     http_takeover_drain(s);
     for (int i = 0; i < n; i++) pthread_join(ids[i], NULL);
+    if (s->quic && s->quic->thread) pthread_join(s->quic->thread, NULL);
     http_takeovers_free(s);
     for (int i = 0; i < s->threads; i++) {
         HttpWorker *w = s->workers + i;

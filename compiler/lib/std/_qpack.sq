@@ -1,0 +1,139 @@
+/// Header compression for HTTP/3 (RFC 9204), without the table that both sides fill. We allow the client none, and have none
+/// ourselves: then no request has to wait for another one, and nobody can make a small table stand for a large head.
+
+import "std/_hpack"
+import "std/bytes"
+import "std/http"
+
+const STATIC: Vec(http.Header) = _static()
+/// The first entry with each name.
+const NAMES: HashMap(str, i64) = _names()
+
+fn _static() !alloc -> Vec(http.Header) {
+    let lines = ":authority|:path=/|age=0|content-disposition|content-length=0|cookie|date|etag|if-modified-since|if-none-match|last-modified|link|location|referer|set-cookie"
+        + "|:method=CONNECT|:method=DELETE|:method=GET|:method=HEAD|:method=OPTIONS|:method=POST|:method=PUT|:scheme=http|:scheme=https|:status=103|:status=200|:status=304|:status=404|:status=503"
+        + "|accept=*/*|accept=application/dns-message|accept-encoding=gzip, deflate, br|accept-ranges=bytes|access-control-allow-headers=cache-control|access-control-allow-headers=content-type"
+        + "|access-control-allow-origin=*|cache-control=max-age=0|cache-control=max-age=2592000|cache-control=max-age=604800|cache-control=no-cache|cache-control=no-store"
+        + "|cache-control=public, max-age=31536000|content-encoding=br|content-encoding=gzip|content-type=application/dns-message|content-type=application/javascript|content-type=application/json"
+        + "|content-type=application/x-www-form-urlencoded|content-type=image/gif|content-type=image/jpeg|content-type=image/png|content-type=text/css|content-type=text/html; charset=utf-8"
+        + "|content-type=text/plain|content-type=text/plain;charset=utf-8|range=bytes=0-|strict-transport-security=max-age=31536000|strict-transport-security=max-age=31536000; includesubdomains"
+        + "|strict-transport-security=max-age=31536000; includesubdomains; preload|vary=accept-encoding|vary=origin|x-content-type-options=nosniff|x-xss-protection=1; mode=block|:status=100|:status=204"
+        + "|:status=206|:status=302|:status=400|:status=403|:status=421|:status=425|:status=500|accept-language|access-control-allow-credentials=FALSE|access-control-allow-credentials=TRUE"
+        + "|access-control-allow-headers=*|access-control-allow-methods=get|access-control-allow-methods=get, post, options|access-control-allow-methods=options|access-control-expose-headers=content-length"
+        + "|access-control-request-headers=content-type|access-control-request-method=get|access-control-request-method=post|alt-svc=clear|authorization"
+        + "|content-security-policy=script-src 'none'; object-src 'none'; base-uri 'none'|early-data=1|expect-ct|forwarded|if-range|origin|purpose=prefetch|server|timing-allow-origin=*"
+        + "|upgrade-insecure-requests=1|user-agent|x-forwarded-for|x-frame-options=deny|x-frame-options=sameorigin"
+    lines.split("|").map(|line| {
+        let i = line.find("=") ?? line.len()
+        http.Header { name: line[..i], value: line[min(i + 1, line.len())..] }
+    })
+}
+
+fn _names() !alloc -> HashMap(str, i64) {
+    let out: HashMap(str, i64) = HashMap.new()
+    for i in 0..STATIC.len() {
+        if out.get(STATIC[i].name).is_none() { out[STATIC[i].name] = i }
+    }
+    out
+}
+
+/// Takes the head apart that lies in `data[from..to]`. `total` is how large the fields are, counted with 32 for each. What goes beyond
+/// `most` is not kept. False if it is broken.
+pub fn decode(data: Vec(u8), most: i64, mut fields: Vec(http.Header), mut total: i64) !alloc -> bool {
+    let at = 0
+    // How many entries of the table it needs, which we do not have, and where to count from.
+    if _hpack.number(data, mut at, 8) != 0 || _hpack.number(data, mut at, 7) < 0 { return false }
+    while at < data.len() {
+        let b = data[at].to_i64()
+        let field = http.Header { name: "", value: "" }
+        let size = 32
+        if b & 192 == 192 {
+            let i = _hpack.number(data, mut at, 6)
+            if i < 0 || i >= STATIC.len() { return false }
+            field = STATIC[i]
+            size += field.name.len() + field.value.len()
+        } else {
+            if b & 240 == 80 || b & 240 == 112 {
+                let i = _hpack.number(data, mut at, 4)
+                if i < 0 || i >= STATIC.len() { return false }
+                field.name = STATIC[i].name
+                size += field.name.len()
+            } else if b & 224 == 32 {
+                let .some(name) = _hpack.text(data, mut at, 3, mut size) else { return false }
+                field.name = name
+            } else {
+                return false
+            }
+            let .some(value) = _hpack.text(data, mut at, 7, mut size) else { return false }
+            field.value = value
+        }
+        total += size
+        if total <= most { fields.push(field) }
+    }
+    true
+}
+
+/// Begins a head.
+pub fn begin(mut out: Vec(u8), status: i64) !alloc {
+    out.push(0)
+    out.push(0)
+    let known = match status {
+        103 => 24, 200 => 25, 304 => 26, 404 => 27, 503 => 28, 100 => 63, 204 => 64, 206 => 65, 302 => 66, 400 => 67, 403 => 68, 421 => 69, 425 => 70, 500 => 71
+        _ => -1
+    }
+    if known >= 0 { return _hpack.put_number(mut out, 192, 6, known) }
+    _hpack.put_number(mut out, 80, 4, 24)
+    _hpack.put_text(mut out, "${status}")
+}
+
+/// `Name: value`.
+pub fn line(mut out: Vec(u8), line: str) !alloc {
+    let colon = line.find(": ") ?? return
+    let name = line[..colon].lower()
+    let value = line[colon + 2..]
+    // A proxy on the way must not put these into a table of its own.
+    let secret = if name == "set-cookie" || name == "www-authenticate" { 32 } else { 0 }
+    if let .some(first) = NAMES.get(name) {
+        let i = first
+        while i < STATIC.len() && STATIC[i].name == name {
+            if STATIC[i].value == value && secret == 0 { return _hpack.put_number(mut out, 192, 6, i) }
+            i += 1
+        }
+        _hpack.put_number(mut out, 80 + secret, 4, first)
+    } else {
+        _hpack.put_number(mut out, 32 + secret / 2, 3, name.len())
+        out.extend(name.bytes())
+    }
+    _hpack.put_text(mut out, value)
+}
+
+fn _shown(hex: str) !alloc !panic -> str {
+    let fields: Vec(http.Header) = []
+    let total = 0
+    if !decode(bytes.from_hex(hex.replace(" ", "")).unwrap(), 65536, mut fields, mut total) { return "broken" }
+    "${fields.map(|f| "${f.name}=${f.value}").join("; ")} | ${total}"
+}
+
+test "the example of RFC 9204, B.1, and what goes beyond it" {
+    assert_eq(_shown("0000 510b 2f69 6e64 6578 2e68 746d 6c"), ":path=/index.html | 48")
+    assert_eq(_shown("0000 d1 d7 c1 508c f1e3 c2e5 f23a 6ba0 ab90 f4ff"), ":method=GET; :scheme=https; :path=/; :authority=www.example.com | 181")
+    assert_eq(_shown("0000 ff23 2378 2d79 0131 7f0c 00"), "x-frame-options=sameorigin; x-y=1; :status= | 132")
+    // It needs a table (B.2), an entry of it, one that is still to come, a number too high, cut off, a name without a value.
+    for hex in ["0381 10 11", "00 00 80", "00 00 10", "00 00 00", "0000 ff24", "0000 5f54", "0000 51", "0000 5105 61", "0000 2378", "", "00", "0000 ffffffffffffffff"] {
+        assert_eq(_shown(hex), "broken")
+    }
+}
+
+test "both directions agree" {
+    for status in [103, 200, 204, 299, 304, 404, 418, 500, 503] {
+        let out: Vec(u8) = []
+        begin(mut out, status)
+        let lines = ["Content-Type: text/html; charset=utf-8", "Content-Type: x/y", "Vary: origin", "X-Mine: ${"long ".repeat(status)}", "Set-Cookie: a=b", "X-Frame-Options: sameorigin", "Alt-Svc: clear", "X: ", "A-Name-Of-More-Than-Seven: 1"]
+        for l in lines { line(mut out, l) }
+        let fields: Vec(http.Header) = []
+        let total = 0
+        assert(decode(out, 65536, mut fields, mut total))
+        assert_eq(fields[0].value, "${status}")
+        assert_eq(fields[1..].map(|f| "${f.name}: ${f.value}"), lines.map(|l| l.lower()))
+    }
+}

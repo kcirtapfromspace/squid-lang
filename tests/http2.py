@@ -20,7 +20,7 @@ SAN, STRETCH = http_stress.SAN, http_stress.STRETCH
 SECONDS = next((float(a.split("=")[1]) for a in sys.argv if a.startswith("--seconds=")), 5)
 MAC = sys.platform == "darwin"
 
-# A certificate if there are two arguments.
+# How many threads, where the certificate is, or `-`, and anything for a long `idle`.
 SERVER = """
 import "std/env"
 import "std/fs"
@@ -32,8 +32,8 @@ import "std/ws"
 fn main() !io !net !env !fs !time !thread !alloc -> Result(unit) {
     let args = env.args()
     let certificate: Option(http.Certificate) = .none
-    if args.len() > 1 { certificate = .some(http.certificate(fs.read_text(args[1] + "/chain.pem")?, fs.read_text(args[1] + "/server.key")?)?) }
-    let s = http.listen(http.Server { host: "127.0.0.1", port: 0, threads: args[0].to_i64() ?? 2, idle: 1.0, max_body: 5000000, certificate })?
+    if args.len() > 1 && args[1] != "-" { certificate = .some(http.certificate(fs.read_text(args[1] + "/chain.pem")?, fs.read_text(args[1] + "/server.key")?)?) }
+    let s = http.listen(http.Server { host: "127.0.0.1", port: 0, threads: args[0].to_i64() ?? 2, idle: if args.len() > 2 { 30.0 } else { 1.0 }, max_body: 5000000, certificate })?
     let runs = task.Mutex.new(0)
     let ended = task.Mutex.new(0)
     let big = "0123456789abcdef".repeat(500000).bytes()
@@ -484,7 +484,7 @@ def rules(port):
         ("X-Capital", "1"), ("x capital", "1"), ("", "1"), ("x:y", "1"), ("x", "a\rb"), ("x", "a\nb"), ("x", "a\0b"), ("x", " a"), ("x", "a "), ("x", "a\t"),
         ("host", "other"), ("content-length", "5"), ("content-length", "x"), ("content-length", "-1"), ("content-length", "+0"), ("content-length", ""),
         (":path", "/"), (":status", "200"), (":protocol", "websocket"), (":what", "x")]]
-    bad += [GOOD + (("host", "local"), ("host", "local")), GOOD + (("content-length", "0"), ("content-length", "0")), GOOD + (("x", "y"), (":path", "/"))]
+    bad += [GOOD + (("host", "local"), ("host", "local")), GOOD + (("content-length", "0"), ("content-length", "0")), GOOD[:2] + (("x", "y"),) + GOOD[2:]]
     bad += [tuple(x for x in GOOD if x[0] != name) for name in (":method", ":scheme", ":path")]
     bad += [tuple((a, value if a == name else b) for a, b in GOOD) for name, value in ((":method", "G T"), (":method", ""), (":path", ""), (":scheme", ""), (":authority", ""))]
     bad += [GOOD[:1] + GOOD]
@@ -654,11 +654,11 @@ def attacks(binary):
             while len(c.ends) < 100: c.step()
             assert set(c.ends.values()) == {CANCEL}
             c.s.close()
-        # Who asks and never reads.
-        with Client(port, window=False, receive=4096) as c:
+        # Who asks and never reads. `idle` is long here, and it does not take that long.
+        with https.running(binary, 2, "-", "-") as (_, patient), Client(patient, window=False, receive=4096) as c:
             c.s.settimeout(3 * STRETCH)
             i, begin = 0, time.monotonic()
-            with contextlib.suppress(ConnectionError, socket.timeout):
+            with contextlib.suppress(ConnectionError):
                 while i < 2000000:
                     c.send(*[frame(HEADERS, 5, 2 * (i + k) + 1, ask("/", "HEAD")) for k in range(50)])
                     i += 50
@@ -881,7 +881,8 @@ fn main() !io !net !alloc -> Result(unit) {
 
 def switched_off(root):
     """Without it, the first words of HTTP/2 are a bad request, and over TLS it is not offered."""
-    source = SERVER.replace("idle: 1.0,", "idle: 1.0, http2: false,")
+    source = SERVER.replace("max_body:", "http2: false, max_body:")
+    assert source != SERVER
     binary = https.build(root, source, "off", *SAN)
     with https.running(binary, 2) as (_, port), socket.create_connection(("127.0.0.1", port), timeout=5) as c:
         c.sendall(PREFACE)

@@ -1,0 +1,492 @@
+/// HTTP/3 for the server (RFC 9114). QUIC is OpenSSL's. `quic.c` moves bytes between its streams and here, in frames like those of HTTP/2:
+/// DATA is what comes or goes on the stream of a request, SIDE the same for a stream with one direction, RESET ends one, WINDOW says how
+/// much more may come or go, and GOAWAY ends the connection. So requests, answers, limits and time are those of `_h2.sq`. A request has
+/// the number that it would have there: 1, 3, 5.
+
+import "std/_h2"
+import "std/_hpack"
+import "std/_qpack"
+import "std/bytes"
+import "std/http"
+
+/// Beside those of `_h2.sq`: bytes for or from a stream with one direction, or with RESET as the flag, its end.
+const SIDE = 16
+const SIDE_RESET = 2
+/// The first bytes of a request.
+const FIRST = 2
+
+const STREAM_CREATION = 259
+const CLOSED_CRITICAL = 260
+const UNEXPECTED = 261
+const FRAME_ERROR = 262
+const LOAD = 263
+const ID_ERROR = 264
+const SETTINGS_ERROR = 265
+const MISSING_SETTINGS = 266
+const INCOMPLETE = 269
+const QPACK_ENCODER = 513
+const QPACK_DECODER = 514
+
+/// How HTTP/3 calls an error of HTTP/2.
+pub fn code(n: i64) -> i64 {
+    match n {
+        0 => 256
+        1 => 270
+        7 => 267
+        8 => 268
+        9 => 512
+        11 => LOAD
+        13 => 272
+        _ if n >= 256 => n
+        _ => 257
+    }
+}
+
+/// A stream with one direction: what it is for, the start of something whose rest has not come, and how much is to be left out.
+pub struct Side { id: i64, kind: i64 = -1, part: Vec(u8) = [], left: i64 = 0, begun: bool = false }
+
+/// A number of QUIC. Its first two bits say how long it is. -1 if it is not all there.
+fn _varint(data: Vec(u8), mut at: i64, to: i64) -> i64 {
+    if at >= to { return -1 }
+    let size = 1 << (data[at].to_i64() >> 6)
+    if to - at < size { return -1 }
+    let n = data[at].to_i64() & 63
+    for k in 1..size { n = n * 256 + data[at + k].to_i64() }
+    at += size
+    n
+}
+
+fn _put(mut out: Vec(u8), n: i64) !alloc {
+    if n < 64 { return out.push(n.to_u8()) }
+    if n < 16384 {
+        out.push((64 | n >> 8).to_u8())
+        return out.push((n & 255).to_u8())
+    }
+    out.push((128 | n >> 24 & 63).to_u8())
+    out.push((n >> 16 & 255).to_u8())
+    out.push((n >> 8 & 255).to_u8())
+    out.push((n & 255).to_u8())
+}
+
+/// Begins a frame of HTTP/3 inside one of ours. Gives how many bytes the stream gets.
+pub fn wrap(mut out: Vec(u8), id: i64, kind: i64, length: i64, flags: i64) !alloc -> i64 {
+    let all = length + (if length < 64 { 2 } else if length < 16384 { 3 } else { 5 })
+    _h2.frame(mut out, all, _h2.DATA, flags, id)
+    out.push(kind.to_u8())
+    _put(mut out, length)
+    all
+}
+
+/// The first words. `most` is for a body, `idle` in milliseconds.
+pub fn start(mut c: _h2.Conn, most: i64, idle: i64, now: i64, mut out: Vec(u8)) !alloc {
+    // QUIC looks after the connection's windows. What a stream may have at first is what `quic.c` thinks as well.
+    c = _h2.Conn { three: true, most, idle, looked: now, busy_at: now, moved_at: now, room: 1 << 60, stream_room: 16384 }
+    // What this stream is for, and SETTINGS: how large a head may be. That we have no table for heads need not be said.
+    _h2.frame(mut out, 8, SIDE, 0, 0)
+    out.extend([0, 4, 5, 6, 128, 1, 0, 0])
+}
+
+/// We take no further requests. The number is that of the first one that we have not seen.
+pub fn goodbye(c: _h2.Conn, mut out: Vec(u8)) !alloc {
+    let next: Vec(u8) = []
+    _put(mut next, (c.last + 1) / 2 * 4)
+    _h2.frame(mut out, 2 + next.len(), SIDE, 0, 0)
+    out.push(7)
+    out.push(next.len().to_u8())
+    out.extend(next)
+}
+
+/// Takes whole frames, as `_h2.feed` does.
+pub fn feed(mut c: _h2.Conn, data: Vec(u8), now: i64, mut asks: i64, mut out: Vec(u8)) !alloc -> i64 {
+    c.earn(now - c.looked)
+    c.looked = now
+    let at = 0
+    while !c.dead && data.len() - at >= 9 {
+        let to = at + 9 + (_h2.number(data, at) >> 8)
+        let flags = data[at + 4].to_i64()
+        let id = _h2.number(data, at + 5)
+        match data[at + 3].to_i64() {
+            0 => _request(mut c, id, flags, data, at + 9, to, now, mut out)
+            16 => _side(mut c, id, flags, data, at + 9, to, mut out)
+            3 => {
+                c.spend(_h2.WASTED, mut out)
+                if let .some(i) = c.find(id) {
+                    c.drop(i)
+                    c.settle(i, mut out)
+                }
+            }
+            // Without a stream: something of an earlier answer is still under way.
+            _ => if let .some(i) = c.find(id) { c.streams[i].room += _h2.number(data, at + 9) } else if id == 0 { c.busy_at = now }
+        }
+        at = to
+    }
+    asks = c.ready.len()
+    if c.dead { -1 } else { at }
+}
+
+fn _request(mut c: _h2.Conn, id: i64, flags: i64, data: Vec(u8), from: i64, to: i64, now: i64, mut out: Vec(u8)) !alloc {
+    if flags & FIRST != 0 {
+        if c.leaving || c.ids.len() >= _h2.STREAMS {
+            c.give_up(id, _h2.REFUSED, mut out)
+            return c.spend(_h2.WASTED, mut out)
+        }
+        c.last = max(c.last, id)
+        c.busy_at = now
+        c.ids.push(id)
+        c.streams.push(_h2.Stream { head: _h2.Head {}, open: true, room: c.stream_room, since: now })
+    }
+    let .some(i) = c.find(id) else { return c.spend(1, mut out) }
+    if c.streams[i].gone || !c.streams[i].open { return c.spend(1, mut out) }
+    let bytes = data
+    let at = from
+    let end = to
+    let held = !c.streams[i].part.is_empty()
+    if held {
+        bytes = c.streams[i].part
+        c.streams[i].part = []
+        bytes.extend(data[from..to])
+        at = 0
+        end = bytes.len()
+    }
+    let body = 0
+    while at < end {
+        let left = c.streams[i].left
+        if left != 0 {
+            let n = min(max(left, -left), end - at)
+            c.streams[i].left = if left > 0 { left - n } else { left + n }
+            if left > 0 {
+                if !c.body(i, bytes, at, at + n, false, now, mut out) { return }
+                c.streams[i].window -= n
+                body += n
+            }
+            at += n
+            continue
+        }
+        let start = at
+        let kind = _varint(bytes, mut at, end)
+        let length = if kind < 0 { -1 } else { _varint(bytes, mut at, end) }
+        if length < 0 {
+            at = start
+            break
+        }
+        let heads = c.streams[i].heads
+        match kind {
+            0 => {
+                if heads != 1 { return c.fail(UNEXPECTED, mut out) }
+                if length == 0 { c.spend(1, mut out) }
+                c.streams[i].left = length
+            }
+            1 => {
+                if heads > 1 { return c.fail(UNEXPECTED, mut out) }
+                if length > _h2.HEAD { return if heads == 0 { c.refuse(i, 431, mut out) } else { c.refuse_stream(id, _h2.PROTOCOL_ERROR, mut out) } }
+                if end - at < length {
+                    at = start
+                    break
+                }
+                let fields: Vec(http.Header) = []
+                let total = 0
+                if !_qpack.decode(bytes[at..at + length], _h2.HEAD, mut fields, mut total) { return c.fail(512, mut out) }
+                at += length
+                c.streams[i].heads = heads + 1
+                if heads == 1 {
+                    // Behind the body, which we check and forget, as in HTTP/1.
+                    if fields.any(|f| !_h2.plain(f)) { return c.refuse_stream(id, _h2.PROTOCOL_ERROR, mut out) }
+                    continue
+                }
+                let head = c.judge(fields, total)
+                let wrong = head.wrong
+                c.streams[i].head = head
+                if wrong == 1 { return c.refuse_stream(id, _h2.PROTOCOL_ERROR, mut out) }
+                if wrong != 0 { return c.refuse(i, wrong, mut out) }
+                c.welcome(i, mut out)
+            }
+            2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 13 => return c.fail(UNEXPECTED, mut out)
+            _ => {
+                c.spend(1, mut out)
+                c.streams[i].left = -length
+            }
+        }
+        if c.dead { return }
+    }
+    if flags & _h2.END_STREAM != 0 {
+        if c.streams[i].left != 0 || at < end { return c.fail(FRAME_ERROR, mut out) }
+        if c.streams[i].heads == 0 { return c.refuse_stream(id, INCOMPLETE, mut out) }
+        if c.body(i, bytes, 0, 0, true, now, mut out) { c.ask(i) }
+        return
+    }
+    if at < end { c.streams[i].part = if at == 0 { bytes } else { bytes[at..end] } }
+    // Only a body has to wait for room. For the rest, the client may send as much again.
+    c.streams[i].owed += to - from - body
+    if c.streams[i].owed >= 4096 {
+        _h2.more_room(mut out, id, c.streams[i].owed)
+        c.streams[i].owed = 0
+    }
+    if body > 0 { c.widen(i, mut out) }
+}
+
+fn _side(mut c: _h2.Conn, id: i64, flags: i64, data: Vec(u8), from: i64, to: i64, mut out: Vec(u8)) !alloc {
+    let k = -1
+    for i in 0..c.sides.len() {
+        if c.sides[i].id == id { k = i }
+    }
+    if k < 0 {
+        // Three are of use. Others may begin, and are told to stop as soon as they have said what they are.
+        c.spend(_h2.WASTED, mut out)
+        if c.sides.len() >= 8 { return c.fail(LOAD, mut out) }
+        k = c.sides.len()
+        c.sides.push(Side { id })
+    }
+    let s = c.sides[k]
+    c.sides[k].part = []
+    s.part.extend(data[from..to])
+    let at = 0
+    if s.kind < 0 {
+        let kind = _varint(s.part, mut at, s.part.len())
+        if kind == 1 || (kind >= 0 && kind <= 3 && c.sides.any(|x| x.kind == kind)) { return c.fail(STREAM_CREATION, mut out) }
+        if kind > 3 && flags == 0 {
+            _h2.frame(mut out, 4, SIDE, SIDE_RESET, id)
+            out.extend([0, 0, 1, 3])
+        }
+        if kind > 3 || (kind < 0 && flags != 0) {
+            c.sides.swap(k, c.sides.len() - 1)
+            let _ = c.sides.pop()
+            return
+        }
+        s.kind = kind
+    }
+    match s.kind {
+        0 => at = _control(mut c, mut s, at, mut out)
+        2 => {
+            // All that may be said about a table that does not exist: that it has no room.
+            while at < s.part.len() && !c.dead {
+                if s.part[at] != 32 { c.fail(QPACK_ENCODER, mut out) }
+                c.spend(1, mut out)
+                at += 1
+            }
+        }
+        3 => {
+            while at < s.part.len() && !c.dead {
+                // "I have given up that stream" is the only thing that makes sense.
+                if s.part[at] & 192 != 64 { return c.fail(QPACK_DECODER, mut out) }
+                let next = at
+                if _hpack.number(s.part, mut next, 6) < 0 {
+                    if s.part.len() - at > 5 { c.fail(QPACK_DECODER, mut out) }
+                    break
+                }
+                c.spend(1, mut out)
+                at = next
+            }
+        }
+        _ => {}
+    }
+    if c.dead { return }
+    if flags != 0 && s.kind >= 0 { return c.fail(CLOSED_CRITICAL, mut out) }
+    s.part = s.part[at..]
+    c.sides[k] = s
+}
+
+/// The client's side of what belongs to no request. Gives how far it has come.
+fn _control(mut c: _h2.Conn, mut s: Side, from: i64, mut out: Vec(u8)) !alloc -> i64 {
+    let at = from
+    let end = s.part.len()
+    while at < end && !c.dead {
+        if s.left > 0 {
+            let n = min(s.left, end - at)
+            s.left -= n
+            at += n
+            continue
+        }
+        let start = at
+        let kind = _varint(s.part, mut at, end)
+        let length = if kind < 0 { -1 } else { _varint(s.part, mut at, end) }
+        if length < 0 { return start }
+        c.spend(1 + min(length, 65536) / 64, mut out)
+        if !s.begun && kind != 4 {
+            c.fail(MISSING_SETTINGS, mut out)
+            break
+        }
+        match kind {
+            3 | 4 | 7 | 13 => {
+                if kind == 4 && s.begun { c.fail(UNEXPECTED, mut out) }
+                if length > (if kind == 4 { 4096 } else { 8 }) { c.fail(if kind == 4 { LOAD } else { FRAME_ERROR }, mut out) }
+                if c.dead { break }
+                if end - at < length { return start }
+                s.begun = true
+                if kind == 4 { _settings(mut c, s.part, at, at + length, mut out) } else {
+                    let n = at
+                    let value = _varint(s.part, mut n, at + length)
+                    if value < 0 || n != at + length { c.fail(FRAME_ERROR, mut out) }
+                    // There is no push, so there is nothing to give up.
+                    if kind == 3 || (kind == 13 && value < c.push) { c.fail(ID_ERROR, mut out) }
+                    if kind == 13 { c.push = value }
+                }
+                at += length
+            }
+            0 | 1 | 2 | 5 | 6 | 8 | 9 => c.fail(UNEXPECTED, mut out)
+            _ => s.left = length
+        }
+    }
+    at
+}
+
+fn _settings(mut c: _h2.Conn, data: Vec(u8), from: i64, to: i64, mut out: Vec(u8)) !alloc {
+    let at = from
+    let seen: Vec(i64) = []
+    while at < to {
+        let name = _varint(data, mut at, to)
+        if name < 0 || _varint(data, mut at, to) < 0 { return c.fail(FRAME_ERROR, mut out) }
+        // Those of HTTP/2 that mean nothing here, and any twice.
+        if name == 0 || (name >= 2 && name <= 5) || seen.contains(name) { return c.fail(SETTINGS_ERROR, mut out) }
+        // None of them is of interest: we have no table, and push nothing.
+        if seen.len() < 64 { seen.push(name) }
+    }
+}
+
+/// One of the frames that `quic.c` makes, from hex.
+fn _comes(kind: i64, id: i64, flags: i64, hex: str) !alloc !panic -> Vec(u8) {
+    let body = bytes.from_hex(hex.replace(" ", "")).unwrap()
+    let out: Vec(u8) = []
+    _h2.frame(mut out, body.len(), kind, flags, id)
+    out.extend(body)
+    out
+}
+
+/// How the connection ends or what is said about a stream, as "GOAWAY 261", "RESET 1 270" or "ok".
+fn _said(out: Vec(u8)) !alloc -> str {
+    let at = 0
+    let said = "ok"
+    while at < out.len() {
+        let n = _h2.number(out, at) >> 8
+        match out[at + 3].to_i64() {
+            7 => said = "GOAWAY ${_h2.number(out, at + 13)}"
+            3 => said = "RESET ${_h2.number(out, at + 5)} ${_h2.number(out, at + 9)}"
+            _ => {}
+        }
+        at += 9 + n
+    }
+    said
+}
+
+/// What comes, whether it is the last of its stream, and what is said to it.
+struct Case { hex: str, ends: i64, said: str }
+
+/// GET https://a/b as a frame.
+const ASK = "01 0b 0000 d1 d7 50 01 61 51 02 2f62"
+/// The same with POST and a body of three bytes, in two frames with something unknown between them.
+const POST = "01 0b 0000 d4 d7 50 01 61 51 02 2f62 00 02 6162 21 01 00 00 01 63"
+
+test "numbers of QUIC" {
+    for x in [Case { hex: "25", ends: 37, said: "" }, Case { hex: "4025", ends: 37, said: "" }, Case { hex: "7bbd", ends: 15293, said: "" }, Case { hex: "9d7f3e7d", ends: 494878333, said: "" }, Case { hex: "c2197c5eff14e88c", ends: 151288809941952652, said: "" }, Case { hex: "40", ends: -1, said: "" }, Case { hex: "9d7f3e", ends: -1, said: "" }, Case { hex: "", ends: -1, said: "" }] {
+        let n = x.ends
+        let data = bytes.from_hex(x.hex).unwrap()
+        let at = 0
+        assert_eq(_varint(data, mut at, data.len()), n)
+        assert_eq(at, if n < 0 { 0 } else { data.len() })
+    }
+    for n in [0, 63, 64, 16383, 16384, 1 << 29] {
+        let out: Vec(u8) = []
+        _put(mut out, n)
+        let at = 0
+        assert_eq(_varint(out, mut at, out.len()), n)
+        assert_eq(at, out.len())
+    }
+}
+
+test "a request, wherever it is cut" {
+    let all = bytes.from_hex(POST.replace(" ", "")).unwrap()
+    for cut in 0..all.len() + 1 {
+        for step in [1, all.len()] {
+            let c = _h2.Conn {}
+            let out: Vec(u8) = []
+            start(mut c, 100, 1000, 0, mut out)
+            let asks = 0
+            let from = 0
+            while from <= all.len() {
+                let to = if from == cut { all.len() } else { min(cut, from + step) }
+                let data: Vec(u8) = []
+                _h2.frame(mut data, to - from, 0, (if from == 0 { FIRST } else { 0 }) | (if to == all.len() { 1 } else { 0 }), 5)
+                data.extend(all[from..to])
+                assert(feed(mut c, data, 1, mut asks, mut out) > 0)
+                if to == all.len() { break }
+                from = to
+            }
+            assert_eq("${asks} ${_said(out)}", "1 ok")
+            let method = ""
+            let target = ""
+            let fields: Vec(http.Header) = []
+            let body: Vec(u8) = []
+            assert_eq(_h2.next(mut c, mut method, mut target, mut fields, mut body), 5)
+            assert_eq("${method} ${target} ${body}", "POST /b [97, 98, 99]")
+            out = []
+            let _ = _h2.reply(mut c, 5, 200, "", "", [120], false, 1, mut out)
+            assert_eq([c.ids.len(), c.last], [0, 5])
+        }
+    }
+}
+
+test "what a request must not be" {
+    for x in [
+        Case { hex: "00 00", ends: 0, said: "GOAWAY 261" }, Case { hex: ASK, ends: 1, said: "ok" }, Case { hex: "${ASK} ${ASK} ${ASK}", ends: 1, said: "RESET 1 270" }, Case { hex: "${ASK} 01 05 0000 21 78 00 01 05 0000 21 78 00", ends: 0, said: "GOAWAY 261" }, Case { hex: "04 00", ends: 0, said: "GOAWAY 261" },
+        Case { hex: "${ASK} 05 00", ends: 0, said: "GOAWAY 261" }, Case { hex: "${ASK} 00 05 61", ends: 1, said: "GOAWAY 262" }, Case { hex: "${ASK} 00", ends: 1, said: "GOAWAY 262" }, Case { hex: "", ends: 1, said: "RESET 1 269" }, Case { hex: "21 00", ends: 1, said: "RESET 1 269" }, Case { hex: "01 03 0300 80", ends: 0, said: "GOAWAY 512" },
+        Case { hex: "01 03 0000 d1", ends: 0, said: "RESET 1 270" }, Case { hex: "01 04 0000 d1", ends: 0, said: "ok" }, Case { hex: "01 04 0000 d1", ends: 1, said: "GOAWAY 262" }, Case { hex: "ffffffffffffffff 00", ends: 1, said: "RESET 1 269" }, Case { hex: "${ASK} 00 ffffffffffffffff", ends: 0, said: "ok" }, Case { hex: "${ASK} ffffffffffffffff ffffffffffffffff 00", ends: 0, said: "ok" },
+        Case { hex: "${ASK} 00 ffffffffffffffff 61", ends: 1, said: "GOAWAY 262" }, Case { hex: "01 80 01 00 01", ends: 0, said: "RESET 1 256" },
+    ] {
+        let c = _h2.Conn {}
+        let out: Vec(u8) = []
+        start(mut c, 100, 1000, 0, mut out)
+        let asks = 0
+        let _ = feed(mut c, _comes(0, 1, FIRST | x.ends, x.hex), 1, mut asks, mut out)
+        assert_eq("${x.hex}: ${_said(out)}", "${x.hex}: ${x.said}")
+    }
+}
+
+test "what the client says beside its requests" {
+    let settings = "00 04 00"
+    for x in [
+        Case { hex: settings, ends: 0, said: "ok" }, Case { hex: settings, ends: 1, said: "GOAWAY 260" }, Case { hex: "00 04 04 06 01 21 00", ends: 0, said: "ok" }, Case { hex: "00 04 02 02 00", ends: 0, said: "GOAWAY 265" }, Case { hex: "00 04 04 21 00 21 00", ends: 0, said: "GOAWAY 265" }, Case { hex: "00 04 01 06", ends: 0, said: "GOAWAY 262" },
+        Case { hex: "00 0d 01 00", ends: 0, said: "GOAWAY 266" }, Case { hex: "${settings} 04 00", ends: 0, said: "GOAWAY 261" }, Case { hex: "${settings} 00 00", ends: 0, said: "GOAWAY 261" }, Case { hex: "${settings} 0d 01 05 0d 01 04", ends: 0, said: "GOAWAY 264" }, Case { hex: "${settings} 0d 01 05 0d 01 06", ends: 0, said: "ok" },
+        Case { hex: "${settings} 03 01 00", ends: 0, said: "GOAWAY 264" }, Case { hex: "${settings} 07 02 00 00", ends: 0, said: "GOAWAY 262" }, Case { hex: "${settings} 07 09", ends: 0, said: "GOAWAY 262" }, Case { hex: "${settings} 21 03 00", ends: 0, said: "ok" }, Case { hex: "00 04 5001", ends: 0, said: "GOAWAY 263" },
+        Case { hex: "01", ends: 0, said: "GOAWAY 259" }, Case { hex: "02 20 20", ends: 0, said: "ok" }, Case { hex: "02 3f", ends: 0, said: "GOAWAY 513" }, Case { hex: "03 44 7f 00", ends: 0, said: "ok" }, Case { hex: "03 80", ends: 0, said: "GOAWAY 514" }, Case { hex: "03 7f ff ff ff ff ff ff", ends: 0, said: "GOAWAY 514" }, Case { hex: "21 00", ends: 0, said: "ok" }, Case { hex: "40", ends: 1, said: "ok" },
+    ] {
+        let whole = bytes.from_hex(x.hex.replace(" ", "")).unwrap()
+        for step in [1, whole.len()] {
+            let c = _h2.Conn {}
+            let out: Vec(u8) = []
+            start(mut c, 100, 1000, 0, mut out)
+            let asks = 0
+            let from = 0
+            while from < whole.len() && !c.dead {
+                let to = min(from + step, whole.len())
+                let data: Vec(u8) = []
+                _h2.frame(mut data, to - from, SIDE, if to == whole.len() { x.ends } else { 0 }, 1)
+                data.extend(whole[from..to])
+                let _ = feed(mut c, data, 1, mut asks, mut out)
+                from = to
+            }
+            assert_eq("${x.hex}: ${_said(out)}", "${x.hex}: ${x.said}")
+        }
+    }
+    let c = _h2.Conn {}
+    let out: Vec(u8) = []
+    start(mut c, 100, 1000, 0, mut out)
+    let asks = 0
+    let _ = feed(mut c, _comes(SIDE, 1, 0, "00"), 1, mut asks, mut out)
+    assert_eq(_said(out), "ok")
+    let _ = feed(mut c, _comes(SIDE, 2, 0, "00"), 1, mut asks, mut out)
+    assert_eq(_said(out), "GOAWAY 259")
+}
+
+test "as many as may run, and what comes after the goodbye" {
+    let c = _h2.Conn {}
+    let out: Vec(u8) = []
+    start(mut c, 100, 1000, 0, mut out)
+    assert_eq(out, _comes(SIDE, 0, 0, "00 04 05 06 8001 0000"))
+    let asks = 0
+    for k in 0..100 { let _ = feed(mut c, _comes(0, 2 * k + 1, FIRST | 1, ASK), 1, mut asks, mut out) }
+    assert_eq("${asks} ${_said(out)}", "100 ok")
+    let _ = feed(mut c, _comes(0, 201, FIRST | 1, ASK), 1, mut asks, mut out)
+    assert_eq("${asks} ${_said(out)}", "100 RESET 201 267")
+    out = []
+    assert_eq(_h2.tick(mut c, true, 2, mut out), 100)
+    assert_eq(out, _comes(SIDE, 0, 0, "07 02 4190"))
+}

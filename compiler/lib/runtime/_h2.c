@@ -1,7 +1,8 @@
 // link: curl
 #include "squid.h"
 // ---- connections with many requests at once
-// What HTTP/2 is stands in std/_h2.sq. Here are the socket, the threads and the time. One worker waits for the connection, as for any
+// What HTTP/2 is stands in std/_h2.sq. Here are the socket, the threads and the time. (With HTTP/3, quic.c has the socket, and only the
+// requests and answers are here.) One worker waits for the connection, as for any
 // other. But whoever has something for it, such as an answer, sends that itself, under the lock of the connection. What waits for
 // what is never decided by an edge: a socket that can be read is read until it is empty or its turn is over, and as long as something
 // could not be sent, the worker also waits for room. Order of locks: worker, connection, list of requests.
@@ -10,6 +11,9 @@ typedef struct HttpMux HttpMux;
 struct HttpMux {
     SqHandle h;
     HttpServer *s;
+    const HttpCalls *calls;
+    /// With HTTP/3, who sends what is in `out`.
+    HttpQuic *quic;
     pthread_mutex_t lock;
     /// A writer waits for room, or for the end.
     pthread_cond_t changed;
@@ -41,17 +45,17 @@ struct HttpMux {
 #define MUX_QUICK 1e-4
 enum { MUX_READ = 65536, MUX_ROUNDS = 16, MUX_FULL = 65536, MUX_TOO_MUCH = 1 << 22 };
 
-#define MUX_CALL(name, result, ...) ((result (*)(SqEnv *, void *, __VA_ARGS__))m->s->http2.name.fn)
-static void mux_start(HttpMux *m, int64_t now) { MUX_CALL(start, void, int64_t, int64_t, int64_t, SqVec **)(m->s->http2.start.env, m->state, m->s->limit, m->s->idle, now, &m->out); }
-static int64_t mux_feed(HttpMux *m, SqVec *data, int64_t now, int64_t *asks) { return MUX_CALL(feed, int64_t, SqVec *, int64_t, int64_t *, SqVec **)(m->s->http2.feed.env, m->state, data, now, asks, &m->out); }
-static int64_t mux_next(HttpMux *m, HttpRequest *q) { return MUX_CALL(next, int64_t, SqStr *, SqStr *, SqVec **, SqVec **)(m->s->http2.next.env, m->state, &q->method, &q->target, &q->fields, &q->body); }
+#define MUX_CALL(name, result, ...) ((result (*)(SqEnv *, void *, __VA_ARGS__))m->calls->name.fn)
+static void mux_start(HttpMux *m, int64_t now) { MUX_CALL(start, void, int64_t, int64_t, int64_t, SqVec **)(m->calls->start.env, m->state, m->s->limit, m->s->idle, now, &m->out); }
+static int64_t mux_feed(HttpMux *m, SqVec *data, int64_t now, int64_t *asks) { return MUX_CALL(feed, int64_t, SqVec *, int64_t, int64_t *, SqVec **)(m->calls->feed.env, m->state, data, now, asks, &m->out); }
+static int64_t mux_next(HttpMux *m, HttpRequest *q) { return MUX_CALL(next, int64_t, SqStr *, SqStr *, SqVec **, SqVec **)(m->calls->next.env, m->state, &q->method, &q->target, &q->fields, &q->body); }
 static bool mux_reply(HttpMux *m, int64_t id, int64_t status, SqStr date, SqStr lines, SqVec *body, bool writer) {
-    return MUX_CALL(reply, bool, int64_t, int64_t, SqStr, SqStr, SqVec *, bool, int64_t, SqVec **)(m->s->http2.reply.env, m->state, id, status, date, lines, body, writer, http_now(), &m->out);
+    return MUX_CALL(reply, bool, int64_t, int64_t, SqStr, SqStr, SqVec *, bool, int64_t, SqVec **)(m->calls->reply.env, m->state, id, status, date, lines, body, writer, http_now(), &m->out);
 }
-static void mux_pull(HttpMux *m) { MUX_CALL(pull, void, int64_t, int64_t, SqVec **)(m->s->http2.pull.env, m->state, MUX_FULL, http_now(), &m->out); }
-static int64_t mux_write(HttpMux *m, int64_t id, SqVec *piece, bool ends) { return MUX_CALL(write, int64_t, int64_t, SqVec *, bool, int64_t, SqVec **)(m->s->http2.write.env, m->state, id, piece, ends, http_now(), &m->out); }
-static void mux_abandon(HttpMux *m, int64_t id) { MUX_CALL(abandon, void, int64_t, SqVec **)(m->s->http2.abandon.env, m->state, id, &m->out); }
-static int64_t mux_tick(HttpMux *m, bool stop, int64_t now) { return MUX_CALL(tick, int64_t, bool, int64_t, SqVec **)(m->s->http2.tick.env, m->state, stop, now, &m->out); }
+static void mux_pull(HttpMux *m) { MUX_CALL(pull, void, int64_t, int64_t, SqVec **)(m->calls->pull.env, m->state, MUX_FULL, http_now(), &m->out); }
+static int64_t mux_write(HttpMux *m, int64_t id, SqVec *piece, bool ends) { return MUX_CALL(write, int64_t, int64_t, SqVec *, bool, int64_t, SqVec **)(m->calls->write.env, m->state, id, piece, ends, http_now(), &m->out); }
+static void mux_abandon(HttpMux *m, int64_t id) { MUX_CALL(abandon, void, int64_t, SqVec **)(m->calls->abandon.env, m->state, id, &m->out); }
+static int64_t mux_tick(HttpMux *m, bool stop, int64_t now) { return MUX_CALL(tick, int64_t, bool, int64_t, SqVec **)(m->calls->tick.env, m->state, stop, now, &m->out); }
 #undef MUX_CALL
 
 static void mux_drop(SqHandle *h) {
@@ -208,7 +212,9 @@ static bool mux_flush(HttpMux *m) {
 }
 /// For whoever is not the worker that has it: that one closes it.
 static void mux_send(HttpMux *m) {
-    if (!mux_flush(m)) shutdown(m->fd, SHUT_RDWR);
+    if (m->quic) {
+        if (!atomic_exchange(&m->quic->called, true)) (void)!write(m->quic->bell[1], "", 1);
+    } else if (!mux_flush(m)) shutdown(m->fd, SHUT_RDWR);
 }
 /// Reads what there is. False at the end.
 static bool mux_read(HttpWorker *w, HttpMux *m) {
@@ -255,19 +261,21 @@ static bool mux_read(HttpWorker *w, HttpMux *m) {
 }
 
 /// Nobody else has the socket from now on.
-static void mux_leave(HttpConn *c) {
-    HttpMux *m = c->mux;
+static void mux_end(HttpMux *m) {
     pthread_mutex_lock(&m->lock);
     m->fd = m->queue = -1;
     m->tls = NULL;
     m->c = NULL;
-    sq_drop_as(m->s->http2.type, m->state);
+    sq_drop_as(m->calls->type, m->state);
     free(m->state);
     m->state = NULL;
     pthread_cond_broadcast(&m->changed);
     pthread_mutex_unlock(&m->lock);
-    c->mux = NULL;
     sq_handle_drop(&m->h);
+}
+static void mux_leave(HttpConn *c) {
+    mux_end(c->mux);
+    c->mux = NULL;
 }
 /// Reads and writes. False if it is over. With `own`, the caller is the worker that has it, and then says goodbye.
 static bool mux_step(HttpWorker *w, HttpConn *c, bool ready, bool own) {
@@ -303,9 +311,7 @@ static bool mux_step(HttpWorker *w, HttpConn *c, bool ready, bool own) {
     }
     return true;
 }
-/// From now on, this connection speaks HTTP/2. What it has said already is in `in`.
-static bool mux_begin(HttpWorker *w, HttpConn *c) {
-    HttpServer *s = w->s;
+static HttpMux *mux_new(HttpServer *s, const HttpCalls *calls, int fd) {
     HttpMux *m = sq_handle_new(sizeof *m, mux_drop);
     pthread_mutex_init(&m->lock, NULL);
 #ifdef __APPLE__
@@ -318,14 +324,20 @@ static bool mux_begin(HttpWorker *w, HttpConn *c) {
     pthread_condattr_destroy(&a);
 #endif
     m->s = s;
-    m->c = c;
-    m->fd = c->fd;
-    m->tls = c->tls;
+    m->calls = calls;
+    m->fd = fd;
     m->queue = -1;
-    m->state = sq_alloc(s->http2.type->size);
-    memset(m->state, 0, s->http2.type->size);
+    m->state = sq_alloc(calls->type->size);
+    memset(m->state, 0, calls->type->size);
     m->moved = http_now();
     s->muxes = true;
+    return m;
+}
+/// From now on, this connection speaks HTTP/2. What it has said already is in `in`.
+static bool mux_begin(HttpWorker *w, HttpConn *c) {
+    HttpMux *m = mux_new(w->s, &w->s->http2, c->fd);
+    m->c = c;
+    m->tls = c->tls;
     if (c->in.len) m->in = sq_bytes_new(c->in.ptr, c->in.len);
     sq_str_drop(c->in);
     c->in = SQ_LIT("");
@@ -347,7 +359,8 @@ static bool mux_begin(HttpWorker *w, HttpConn *c) {
 
 // ---- answers
 
-static SqStr mux_date(HttpWorker *w) {
+/// The date, and that there is HTTP/3 too, unless the answer says something about that itself.
+static SqStr mux_date(HttpWorker *w, bool alt) {
     time_t now = time(NULL);
     if (now != w->date_at || !w->date.len) {
         struct tm tm;
@@ -356,9 +369,14 @@ static SqStr mux_date(HttpWorker *w) {
         size_t n = strftime(text, sizeof text, "Date: %a, %d %b %Y %H:%M:%S GMT", &tm);
         sq_str_drop(w->date);
         w->date = sq_str_new(text, (int64_t)n);
+        w->date_len = w->date.len;
         w->date_at = now;
+        if (w->s->alt.len) {
+            sq_str_append(&w->date, SQ_LIT("\r\n"));
+            sq_str_append(&w->date, w->s->alt);
+        }
     }
-    return w->date;
+    return alt ? w->date : (SqStr){0, w->date.ptr, w->date_len};
 }
 static void mux_writer(HttpMux *m, int64_t id, HttpTakeover *t);
 /// Sends what the answers so far have left behind.
@@ -386,7 +404,7 @@ static void mux_answer(HttpWorker *w, HttpMux *m) {
     w->serving = &http_elsewhere;
     double start = sq_seconds() - sq_waited;
     pthread_mutex_unlock(&w->lock);
-    HttpReply *r = (void *)((HttpHandler)s->handler.fn)(s->handler.env, 20, q.method, q.target, q.fields, q.body);
+    HttpReply *r = (void *)((HttpHandler)s->handler.fn)(s->handler.env, m->quic ? 30 : 20, q.method, q.target, q.fields, q.body);
     double took = sq_seconds() - sq_waited - start;
     s->usual = s->usual * 0.9 + took * 0.1;
     bool stream = r->takeover && http_is_stream(r->takeover), quiet = r->status == 204 || r->status == 304 || sq_str_eq(q.method, SQ_LIT("HEAD"));
@@ -396,7 +414,7 @@ static void mux_answer(HttpWorker *w, HttpMux *m) {
         status = 500;
         stream = false;
     }
-    SqStr date = mux_date(w);
+    SqStr date = mux_date(w, !m->quic && http_alt(s, r->headers));
     bool writer = false, more = false;
     pthread_mutex_lock(&m->lock);
     if (m->fd >= 0) {
