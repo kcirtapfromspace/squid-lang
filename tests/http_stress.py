@@ -637,7 +637,8 @@ def programs(tmp):
     # A test that cannot be started has failed, and says why.
     source = Path(tmp, "start.sq")
     source.write_text('test "one" {}\n')
-    env = dict(os.environ, SQUID_CACHE=os.path.join(tmp, "cache"))
+    # A program in a file of its own, as only C makes it.
+    env = dict(os.environ, SQUID_CACHE=os.path.join(tmp, "cache"), SQUID_NATIVE="no")
     subprocess.run([SQUIDC, "test", *EXTRA, source], check=True, env=env, stdout=subprocess.DEVNULL)
     binary = next(Path(tmp, "cache/build").glob("objects/*/program"))
     if os.getuid():  # Root has no such limit.

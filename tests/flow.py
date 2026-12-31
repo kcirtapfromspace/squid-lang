@@ -496,10 +496,11 @@ def one(seed, tmp):
     f = pathlib.Path(tmp) / f"flow{seed}.sq"
     f.write_text(text)
     env = dict(os.environ, SQUID_CACHE=os.environ.get("SQUID_CACHE", str(pathlib.Path(tmp) / "cache")), SQUID_CFLAGS="-O0")
+    if env.get("SQUID_NATIVE") == "only": del env["SQUID_CFLAGS"]
     # Keep the random temporary directory out of generated trap locations.
     env["SQUID_CACHE"] = os.path.abspath(env["SQUID_CACHE"])
     # Without the sanitizers memory comes from elsewhere (`SqPool` in squid.h): every second program runs both ways.
-    for how in [["--sanitize"], []][: 1 + seed % 2]:
+    for how in [[]] if os.environ.get("SQUID_NATIVE") == "only" else [["--sanitize"], []][: 1 + seed % 2]:
         cmd = [SQUIDC, "run", *how, *(["--target", TARGET] if TARGET else []), f.name]
         try: p = subprocess.run(cmd, cwd=f.parent, capture_output=True, text=True, timeout=120, env=env, errors="replace")
         except subprocess.TimeoutExpired: return seed, "FAIL", "it hangs"

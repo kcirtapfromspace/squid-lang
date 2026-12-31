@@ -545,6 +545,9 @@ pub const RUNTIME = """
     int64_t sqx_json__decode(SqStr text, SqVec **out, SqStr *msg, SqStr *path, const SqType *t);
     SqStr sqx_json__encode(const void *p, bool pretty, const SqType *t);
     SqStr sqx_native_compile(SqStr dir, SqStr code, SqVec *flags, SqVec *libs);
+    SqStr sqx_native_compile_one(SqStr dir, SqStr code, SqVec *flags, SqVec *libs);
+    SqStr sqx_native_machine(void);
+    SqStr sqx_native_start(SqStr runner, SqStr dir, SqVec *image, int64_t may, SqVec *args);
     SqHandle *sqx_net__open(SqStr host, int64_t *port, double timeout, bool server, int64_t *code, SqStr *peer);
     SqHandle *sqx_net__tls(SqStr host, int64_t port, double timeout, SqStr ca, SqStr server, int64_t *code, SqStr *peer, SqStr *error);
     SqHandle *sqx_net__accept(SqHandle *h, int64_t *code, SqStr *peer);

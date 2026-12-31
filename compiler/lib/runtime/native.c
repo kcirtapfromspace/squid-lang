@@ -422,7 +422,8 @@ static char *nb_run(NbBuild *b, NbJob *jobs, int n, int limit, char **flags, int
     return nb_stop ? NULL : "";
 }
 
-static char *nb_build(NbBuild *b, const char *root, const char *code, char **flags, int nf, char **libs, int nl) {
+/// `whole`: the code is one C file, and not in the layout that the back end writes.
+static char *nb_build(NbBuild *b, const char *root, const char *code, bool whole, char **flags, int nf, char **libs, int nl) {
     if (!nf || !*flags[0]) return "!cannot run the C compiler ``: AccessDenied; set SQUID_CC to another one";
     int cores = (int)sysconf(_SC_NPROCESSORS_ONLN);
     if (cores < 1) cores = 1;
@@ -457,7 +458,8 @@ static char *nb_build(NbBuild *b, const char *root, const char *code, char **fla
         if (!strcmp(flags[i], "-DSQ_DEV") || !strcmp(flags[i], "-DSQ_PROFILE") || NB_IS(flags[i], "-fsanitize="))
             release = false;
     }
-    if (!nb_split(b, &plan, code, release)) return "!invalid native C layout";
+    if (whole) nb_add(b, &plan.runtime, code, strlen(code));
+    else if (!nb_split(b, &plan, code, release)) return "!invalid native C layout";
     NbJob all[NB_MAX + 3];
     int n = 0;
     if (plan.runtime.n) all[n++] = nb_job(b, root, nb_hash(h, plan.runtime.s), NULL, &plan.runtime);
@@ -524,7 +526,7 @@ static void nb_free(NbBuild *b) {
 #ifdef SQ_HOST
 char *sq_native(const char *dir, const char *code, char **flags, int nf, char **libs, int nl) {
     NbBuild b = {0};
-    char *s = strdup(nb_build(&b, dir, code, flags, nf, libs, nl));
+    char *s = strdup(nb_build(&b, dir, code, false, flags, nf, libs, nl));
     nb_free(&b);
     return s;
 }
@@ -537,16 +539,68 @@ static char **nb_args(NbBuild *b, SqVec *v) {
     }
     return args;
 }
-static SqStr sqx_native_compile(SqStr dir, SqStr code, SqVec *flags, SqVec *libs) {
+static SqStr nb_compile(SqStr dir, SqStr code, bool whole, SqVec *flags, SqVec *libs) {
     NbBuild b = {0};
     char *path = nb_fmt(&b, "%.*s", (int)dir.len, dir.ptr);
     char *src = nb_alloc(&b, code.len + 1);
     if (code.len) memcpy(src, code.ptr, code.len);
     char **argv = nb_args(&b, flags);
     char **link = nb_args(&b, libs);
-    char *r = nb_build(&b, path, src, argv, sq_vec_len(flags), link, sq_vec_len(libs));
+    char *r = nb_build(&b, path, src, whole, argv, sq_vec_len(flags), link, sq_vec_len(libs));
     SqStr result = sq_str_lossy(r, strlen(r));
     nb_free(&b);
     return result;
+}
+static SqStr sqx_native_compile(SqStr dir, SqStr code, SqVec *flags, SqVec *libs) { return nb_compile(dir, code, false, flags, libs); }
+static SqStr sqx_native_compile_one(SqStr dir, SqStr code, SqVec *flags, SqVec *libs) { return nb_compile(dir, code, true, flags, libs); }
+
+static SqStr sqx_native_machine(void) {
+#if defined(__aarch64__) && defined(__APPLE__)
+    const char *name = "arm64-macos";
+#elif defined(__aarch64__) && defined(__linux__)
+    const char *name = "arm64-linux";
+#elif defined(__x86_64__) && defined(__APPLE__)
+    const char *name = "x64-macos";
+#elif defined(__x86_64__) && defined(__linux__)
+    const char *name = "x64-linux";
+#else
+    const char *name = "";
+#endif
+    return sq_str_lossy(name, strlen(name));
+}
+
+static SqStr sqx_native_start(SqStr runner, SqStr dir, SqVec *image, int64_t may, SqVec *args) {
+    NbBuild b = {0};
+    uint64_t words[2] = {0x31594c4f505153ULL, (uint64_t)may}; // "SQPOLY1"
+    int policy[2] = {-1, -1};
+    char *name = nb_fmt(&b, "%.*s/image.XXXXXX", (int)dir.len, dir.ptr);
+    int fd = mkstemp(name);
+    // It loses its name before it has anything in it.
+    bool ok = fd >= 0 && !unlink(name) && !pipe(policy) && write(policy[1], words, sizeof words) == sizeof words;
+    const char *p = (const char *)image->data;
+    for (int64_t left = sq_vec_len(image); ok && left > 0;) {
+        ssize_t n = write(fd, p, (size_t)left);
+        if (n < 0 && errno == EINTR) continue;
+        ok = n > 0;
+        p += n;
+        left -= n;
+    }
+    if (ok && lseek(fd, 0, SEEK_SET) == 0 && !close(policy[1])) {
+        policy[1] = -1;
+        int64_t n = sq_vec_len(args);
+        char **given = nb_args(&b, args), **argv = nb_alloc(&b, (size_t)(n + 4) * sizeof *argv);
+        argv[0] = nb_fmt(&b, "%.*s", (int)runner.len, runner.ptr);
+        argv[1] = nb_fmt(&b, "%d", policy[0]);
+        argv[2] = nb_fmt(&b, "%d", fd);
+        memcpy(argv + 3, given, (size_t)n * sizeof *argv);
+        sq_flush(0);
+        execv(argv[0], argv);
+    }
+    const char *why = strerror(errno);
+    if (fd >= 0) close(fd);
+    if (policy[0] >= 0) close(policy[0]);
+    if (policy[1] >= 0) close(policy[1]);
+    nb_free(&b);
+    return sq_str_lossy(why, strlen(why));
 }
 #endif

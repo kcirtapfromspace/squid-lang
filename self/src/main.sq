@@ -12,6 +12,11 @@ import "./format"
 import "./library"
 import "./lsp"
 import "./manifest"
+import "./native_arm64"
+import "./native_blob"
+import "./native_lower"
+import "./native_read"
+import "./native_x64"
 import "./parser"
 import "./profile"
 import "./project"
@@ -178,10 +183,15 @@ fn App.report(self, mut d: diag.Diags) !alloc !io !proc {
     if d.errors > 0 { proc.exit(1) }
 }
 
-struct C { code: str, may: i64, libs: Vec(str), names: HashMap(str, codegen.Name) }
+struct C { code: str, libs: Vec(str), names: HashMap(str, codegen.Name) }
 
 fn c_code(mut s: sema.Sema, options: codegen.Options) !alloc !panic -> C {
     let out = codegen.generate(mut s, options)
+    with_runtime(s, out, options)
+}
+
+/// Puts the runtime, in C as well, before what the program became.
+fn with_runtime(s: sema.Sema, out: codegen.Output, options: codegen.Options) !alloc !panic -> C {
     let libs = out.libs
     let names = out.names
     let code = library.runtime("squid.h").unwrap()
@@ -195,15 +205,13 @@ fn c_code(mut s: sema.Sema, options: codegen.Options) !alloc !panic -> C {
         let .some(name) = m.name.strip_prefix("std/") else { continue }
         if !project.LIBS.contains(name) { continue }
         let .some(c) = library.runtime(name + ".c") else { continue }
-        if c.starts_with("// link: ") {
-            libs.extend(c[9..c.find("\n") ?? c.len()].split(" ").filter(|x| x != ""))
-        }
+        libs.extend(links(c))
         modules += no_include(c)
     }
     if libs.contains("curl") { code += no_include(library.runtime("tls.c").unwrap()) }
     code += modules
     code += out.code
-    C { code, libs, names, may: out.may }
+    C { code, libs, names }
 }
 
 fn no_include(c: str) -> str {
@@ -211,34 +219,129 @@ fn no_include(c: str) -> str {
     if let .some(i) = c.find(line) { c[i + line.len()..] } else { c }
 }
 
-// Optional while the reader and the machine backends live in separate trees.
-// Only compiler output goes to the encoder. Its response is never a policy.
-fn App.machine(self, c: C, cache: str, tests: bool) !alloc !env !fs !io !proc {
-    let .some(dir) = env.get("SQUID_NATIVE_TOOLS") else { return }
-    if self.target != .native || self.sanitize || self.thread_sanitize || self.confined || self.unconfined || !c.libs.is_empty() { return }
-    let cmd = proc.Command { program: path.join(dir, "emit"), input: c.code }
-    let result = match cmd.run() {
-        .ok(r) => r
-        .err(e) => fatal(process_error(e))
+/// `run` and `test` need no C compiler for each program: this makes machine code of it, and a runner that has the runtime in it
+/// starts that. It comes back only where that cannot be done; then the program goes by way of C.
+/// SQUID_NATIVE=no leaves it out, and =only makes an error of what it cannot do.
+fn App.machine(self, s: sema.Sema, out: codegen.Output, cache: str) !alloc !env !fs !io !panic !proc {
+    let wish = env.get("SQUID_NATIVE") ?? ""
+    if wish == "no" { return }
+    let bringing = with_library(s, out.libs)
+    let why = match self.image(out, bringing) {
+        .err(e) => e
+        .ok(image) => {
+            let objects = project.join(cache, "build/objects")
+            make_dir(objects)
+            let libs: Vec(str) = []
+            for c in bringing { for lib in if c.contains("#define SQ_TLS 1\n") { ["curl"] } else { links(c) } { if !libs.contains(lib) { libs.push(lib) } } }
+            let cc = env.get("SQUID_CC") ?? env.get("CC") ?? (if libs.is_empty() { own_cc() } else { .none }) ?? "cc"
+            let flags = [cc, "-std=gnu17", "-O2", "-fno-strict-aliasing", "-fno-finite-loops", "-ffp-contract=off", "-w", "-pthread", "-fno-omit-frame-pointer"]
+            let runner = native.compile_one(objects, runner_code(bringing), flags, link_flags(libs))
+            if let .some(bin) = runner.strip_prefix("=") {
+                let args = [s.modules[s.root].name]
+                args.extend(self.rest)
+                fatal("cannot start the program: ${native.start(bin, objects, image, out.may, args)}")
+            }
+            "the runner cannot be built: ${runner[1..]}"
+        }
     }
-    if result.code == 8 { return } // Unsupported input goes through the ordinary C pipeline.
-    if result.code != 0 || result.out.is_empty() { fatal("native encoder failed: ${str.from_utf8_lossy(result.err)}") }
-    let image = path.join(cache, "native-${proc.pid()}.bin")
-    make_dir(cache)
-    ensure(fs.write_atomic(image, result.out))
-    let runner = path.join(dir, if tests { "test-runner" } else { "runner" })
-    let args = [path.join(dir, "launch"), runner, image, "${c.may}"]
-    args.extend(self.rest)
-    let error = proc.replace(args)
-    let _ = fs.remove(image)
-    fatal(process_error(error))
+    if wish == "only" { fatal("this has no machine code of ours: ${why}") }
+}
+
+fn App.image(self, out: codegen.Output, bringing: Vec(str)) !alloc !env !panic -> Result(Vec(u8), str) {
+    let special = self.target != .native || self.sanitize || self.thread_sanitize || self.confined || self.unconfined
+    if special || env.get("SQUID_CFLAGS").is_some() { return .err("it was asked for something else") }
+    let on = native.machine()
+    if on == "" { return .err("there is none for this machine") }
+    let m = native_lower.lower(native_read.read(out.code)).map_err(|e| e.what)?
+    let known = library.runtime("native_symbols.inc").unwrap() + entries(bringing)
+    for name in m.imports {
+        // Whoever asks for its own file means to start it, and there is none.
+        if name == "sqx_env_program" { return .err("the program asks for its own file") }
+        if !known.contains("(${name})") && !known.contains("\"${name}\"") { return .err("the runner has no ${name}") }
+    }
+    if on.starts_with("x64") { return .ok(native_blob.write_x64(native_x64.emit(m).map_err(|e| e.what)?)) }
+    let apple = on == "arm64-macos"
+    let blob = native_arm64.emit_for(m, apple).map_err(|e| e.what)?
+    .ok(if apple { native_blob.write(blob) } else { native_blob.write_linux(blob) })
+}
+
+/// The C of the modules that need a library of the system, as far as the program has them.
+fn with_library(s: sema.Sema, libs: Vec(str)) !alloc !panic -> Vec(str) {
+    let out: Vec(str) = []
+    for m in s.modules {
+        let .some(name) = m.name.strip_prefix("std/") else { continue }
+        if let .some(c) = library.runtime(name + ".c") && project.LIBS.contains(name) && !links(c).is_empty() { out.push(c) }
+    }
+    if libs.contains("curl") || out.any(|c| links(c).contains("curl")) { out.insert(0, library.runtime("tls.c").unwrap()) }
+    out
+}
+
+/// What `// link: ` in its first line says.
+fn links(c: str) !alloc -> Vec(str) {
+    let .some(rest) = c.strip_prefix("// link: ") else { return [] }
+    rest[..rest.find("\n") ?? rest.len()].split(" ").filter(|x| x != "")
+}
+
+/// The runner in one piece, with these modules besides those that it always has.
+fn runner_code(bringing: Vec(str)) !alloc !panic -> str {
+    let modules = "#include \"native_modules.inc\"\n"
+    let symbols = "#include \"native_symbols.inc\"\n"
+    let code = library.runtime("runner.c").unwrap().replace(modules, bringing.join("") + modules).replace(symbols, symbols + entries(bringing))
+    let seen: Vec(str) = []
+    inlined(code, mut seen)
+}
+
+/// All that a program can call in these modules, for the runner's table.
+fn entries(bringing: Vec(str)) !alloc !panic -> str {
+    let out = ""
+    let all = bringing
+    // With tls.c, net.c has a function more.
+    if bringing.any(|c| c.contains("#define SQ_TLS 1\n")) { all.push(library.runtime("net.c").unwrap()) }
+    for c in all {
+        for line in c.lines() {
+            if !line.starts_with("static ") || line.ends_with(";") { continue }
+            let .some(at) = line.find("sqx_") else { continue }
+            let rest = line[at..]
+            let entry = "ENTRY(${rest[..rest.find("(") ?? 0]}),\n"
+            if !out.contains(entry) { out += entry }
+        }
+    }
+    out
+}
+
+/// C of the runtime with every file that it includes in its place, each once.
+fn inlined(code: str, mut seen: Vec(str)) !alloc !panic -> str {
+    let out = ""
+    for line in code.lines() {
+        let .some(name) = line.strip_prefix("#include \"").and_then(|x| x.strip_suffix("\"")) else {
+            out += line + "\n"
+            continue
+        }
+        if seen.contains(name) { continue }
+        seen.push(name)
+        out += inlined(library.runtime(name).unwrap(), mut seen)
+    }
+    out
+}
+
+fn link_flags(libs: Vec(str)) !alloc !fs !proc -> Vec(str) {
+    let link = ["-lm"]
+    for lib in libs {
+        if lib == "pq" && let .some(base) = pq_lib_dir() {
+            link.push("-L" + base)
+            if !macos() { link.push("-Wl,-rpath," + base) }
+        }
+        link.push("-l" + lib)
+    }
+    link
 }
 
 fn App.compile(mut self, mut f: Program, options: codegen.Options) !alloc !env !fs !io !panic !proc -> str {
     let opts = options
     opts.target = self.target
-    let c = c_code(mut f.s, opts)
-    if !opts.lines && !self.release { self.machine(c, f.p.cache, opts.tests) }
+    let out = codegen.generate(mut f.s, opts)
+    if !opts.lines && !self.release { self.machine(f.s, out, f.p.cache) }
+    let c = with_runtime(f.s, out, opts)
     self.names = c.names
     let cc = ""
     let flags: Vec(str) = []
@@ -264,14 +367,7 @@ fn App.compile(mut self, mut f: Program, options: codegen.Options) !alloc !env !
         if self.confined { flags.push("-DSQ_CONFINED") }
     }
     if let .some(x) = env.get("SQUID_CFLAGS") { flags.extend(x.split(" ").filter(|v| v != "")) }
-    let link = ["-lm"]
-    for lib in c.libs {
-        if lib == "pq" && let .some(base) = pq_lib_dir() {
-            link.push("-L" + base)
-            if !macos() { link.push("-Wl,-rpath," + base) }
-        }
-        link.push("-l" + lib)
-    }
+    let link = link_flags(c.libs)
     if cc == "" { fatal("cannot run the C compiler ``: AccessDenied; set SQUID_CC to another one") }
     if options.lines && !macos() { link.extend(["-ldl", "-lrt"]) }
     if !self.target.is_wasm() {

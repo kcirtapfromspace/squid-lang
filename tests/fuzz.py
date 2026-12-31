@@ -1168,7 +1168,7 @@ def one(seed, folder):
     # Keep the random temporary directory out of generated trap locations.
     env["SQUID_CACHE"] = os.path.abspath(env["SQUID_CACHE"])
     # Without the sanitizers memory comes from elsewhere (`SqPool` in squid.h): every second program runs both ways.
-    for how in [["--sanitize"], []][: 1 + seed % 2]:
+    for how in [[]] if os.environ.get("SQUID_NATIVE") == "only" else [["--sanitize"], []][: 1 + seed % 2]:
         cmd = [SQUIDC, "run", *how, *(["--target", TARGET] if TARGET else []), path.name]
         p = subprocess.run(cmd, cwd=path.parent, capture_output=True, text=True, env=env, timeout=300)
         got = p.stdout.splitlines()
