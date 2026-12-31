@@ -1,0 +1,649 @@
+//! Two ways to see whether an `ir.Module` is what it should be, before any machine has it: rules that each one keeps, and
+//! C that does the same, to run with the runtime in front.
+import "./native_ir" as ir
+
+struct Check {
+    m: ir.Module
+    f: ir.Func
+    /// Where we are, for people.
+    block: i64 = 0
+    wrong: Vec(str) = []
+}
+
+/// What is wrong with it, one line each.
+pub fn check(m: ir.Module) !alloc -> Vec(str) {
+    if m.funcs.is_empty() { return ["no functions"] }
+    let c = Check { m, f: m.funcs[0] }
+    for i in [m.init, m.main] {
+        if i < 0 || i >= m.funcs.len() { c.wrong.push("no function ${i} to start with") }
+        else if m.funcs[i].params.len() > 0 { c.wrong.push("${m.funcs[i].name}: parameters for one that starts") }
+    }
+    for d in m.data {
+        let last = 0
+        for x in d.fixes {
+            if x.at < last || x.at + 8 > d.bytes.len() { c.wrong.push("data ${d.name}: an address at ${x.at} of ${d.bytes.len()}") }
+            last = x.at + 8
+            c.target(x.to)
+        }
+    }
+    for i, f in m.funcs {
+        c.f = f
+        if c.f.name == "" { c.f.name = "function ${i}" }
+        c.func()
+    }
+    c.wrong
+}
+
+fn Check.say(mut self, what: str) !alloc { self.wrong.push("${self.f.name}, block ${self.block}: ${what}") }
+
+fn Check.reg(mut self, r: i64, t: ir.Ty) !alloc {
+    if r < 0 || r >= self.f.regs.len() { return self.say("there is no register ${r}") }
+    if self.f.regs[r] != t { self.say("register ${r} has the other type") }
+}
+
+fn Check.target(mut self, t: ir.Target) !alloc {
+    match t {
+        .func(i) => if i < 0 || i >= self.m.funcs.len() { self.say("there is no function ${i}") }
+        .data(i) => if i < 0 || i >= self.m.data.len() { self.say("there is no data ${i}") }
+        .runtime(i) => if i < 0 || i >= self.m.imports.len() { self.say("there is no import ${i}") }
+    }
+}
+
+fn Check.goes(mut self, b: i64) !alloc { if b < 0 || b >= self.f.blocks.len() { self.say("there is no block ${b}") } }
+
+fn width(m: ir.Mem) -> i64 { match m { .i8 | .u8 => 1, .i16 | .u16 => 2, .i32 | .u32 => 4, _ => 8 } }
+
+fn Check.pass(mut self, p: ir.Pass) !alloc {
+    match p {
+        .word(r) => self.reg(r, .word)
+        .small(r, m) => {
+            self.reg(r, .word)
+            if width(m) == 8 { self.say("8 bytes are not small") }
+        }
+        .real(r) => self.reg(r, .real)
+        .pair(a, b) => {
+            self.reg(a, .word)
+            self.reg(b, .word)
+        }
+        .memory(r, n, _) => {
+            self.reg(r, .word)
+            if n <= 16 { self.say("a struct of ${n} bytes in memory") }
+        }
+    }
+}
+
+fn Check.take(mut self, t: ir.Take) !alloc {
+    match t {
+        .nothing => {}
+        .word(r) => self.reg(r, .word)
+        .small(r, m) => {
+            self.reg(r, .word)
+            if width(m) == 8 { self.say("8 bytes are not small") }
+        }
+        .real(r) => self.reg(r, .real)
+        .pair(a, b) => {
+            self.reg(a, .word)
+            self.reg(b, .word)
+        }
+        .memory(r) => self.reg(r, .word)
+    }
+}
+
+fn same_pass(a: ir.Pass, b: ir.Pass) -> bool {
+    match a {
+        .word(_) => match b { .word(_) => true, _ => false }
+        .real(_) => match b { .real(_) => true, _ => false }
+        .pair(_, _) => match b { .pair(_, _) => true, _ => false }
+        .small(_, x) => match b { .small(_, y) => x == y, _ => false }
+        .memory(_, x, _) => match b { .memory(_, y, _) => x == y, _ => false }
+    }
+}
+
+fn same_take(a: ir.Take, b: ir.Take) -> bool {
+    match a {
+        .nothing => b == .nothing
+        .word(_) => match b { .word(_) => true, _ => false }
+        .real(_) => match b { .real(_) => true, _ => false }
+        .pair(_, _) => match b { .pair(_, _) => true, _ => false }
+        .small(_, x) => match b { .small(_, y) => x == y, _ => false }
+        .memory(_) => match b { .memory(_) => true, _ => false }
+    }
+}
+
+/// The registers that an instruction reads, and those that it writes.
+struct Uses { reads: Vec(i64) = [], writes: Vec(i64) = [] }
+
+fn of_pass(p: ir.Pass, mut out: Vec(i64)) !alloc {
+    match p {
+        .word(r) => out.push(r)
+        .small(r, _) => out.push(r)
+        .real(r) => out.push(r)
+        .memory(r, _, _) => out.push(r)
+        .pair(a, b) => {
+            out.push(a)
+            out.push(b)
+        }
+    }
+}
+
+fn Uses.take(mut self, t: ir.Take) !alloc {
+    match t {
+        .nothing => {}
+        .word(r) => self.writes.push(r)
+        .small(r, _) => self.writes.push(r)
+        .real(r) => self.writes.push(r)
+        .memory(r) => self.reads.push(r)
+        .pair(a, b) => {
+            self.writes.push(a)
+            self.writes.push(b)
+        }
+    }
+}
+
+fn Uses.inst(mut self, i: ir.Inst) !alloc {
+    match i {
+        .int(d, _) => self.writes.push(d)
+        .float(d, _) => self.writes.push(d)
+        .slot(d, _, _) => self.writes.push(d)
+        .address(d, _, _) => self.writes.push(d)
+        .move(d, a) => self.both(d, [a])
+        .load(d, a, _, _) => self.both(d, [a])
+        .narrow(d, a, _) => self.both(d, [a])
+        .fneg(d, a) => self.both(d, [a])
+        .to_real(d, a, _) => self.both(d, [a])
+        .to_word(d, a, _) => self.both(d, [a])
+        .bits(d, a) => self.both(d, [a])
+        .op(_, d, a, b) => self.both(d, [a, b])
+        .compare(_, d, a, b) => self.both(d, [a, b])
+        .fop(_, d, a, b) => self.both(d, [a, b])
+        .fcompare(_, d, a, b) => self.both(d, [a, b])
+        .store(a, _, b, _) => self.reads.extend([a, b])
+        .copy(a, b, _) => self.reads.extend([a, b])
+        .zero(a, _) => self.reads.push(a)
+        .call(_, args, t) => {
+            for p in args { of_pass(p, mut self.reads) }
+            self.take(t)
+        }
+        .call_at(a, args, t) => {
+            self.reads.push(a)
+            for p in args { of_pass(p, mut self.reads) }
+            self.take(t)
+        }
+    }
+}
+
+fn Uses.both(mut self, d: i64, from: Vec(i64)) !alloc {
+    self.writes.push(d)
+    self.reads.extend(from)
+}
+
+fn Uses.last(mut self, l: ir.Last) !alloc {
+    match l {
+        .branch(r, _, _) => self.reads.push(r)
+        .switch(r, _, _) => self.reads.push(r)
+        .branch_if(_, a, b, _, _) => self.reads.extend([a, b])
+        .checked(_, d, a, b, _, _, _) => self.both(d, [a, b])
+        .give(p) => of_pass(p, mut self.reads)
+        _ => {}
+    }
+}
+
+fn next(l: ir.Last) !alloc -> Vec(i64) {
+    match l {
+        .jump(a) => [a]
+        .branch(_, a, b) => [a, b]
+        .branch_if(_, _, _, a, b) => [a, b]
+        .checked(_, _, _, _, _, a, b) => [a, b]
+        .switch(_, cases, b) => {
+            let out = [b]
+            for c in cases { out.push(c.block) }
+            out
+        }
+        _ => []
+    }
+}
+
+fn Check.func(mut self) !alloc {
+    self.block = 0
+    if self.f.blocks.is_empty() { return self.say("no blocks") }
+    for p in self.f.params { self.pass(p) }
+    self.take(self.f.result)
+    let before = self.wrong.len()
+    for i, b in self.f.blocks {
+        self.block = i
+        for x in b.insts { self.inst(x) }
+        self.last(b.last)
+    }
+    // Without numbers that hold there is no use in going on.
+    if self.wrong.len() > before { return }
+    self.written()
+}
+
+fn Check.two(mut self, d: i64, a: i64, b: i64, t: ir.Ty, to: ir.Ty) !alloc {
+    self.reg(d, to)
+    self.reg(a, t)
+    self.reg(b, t)
+}
+
+fn kind(m: ir.Mem) -> ir.Ty { if m == .f64 { .real } else { .word } }
+
+fn Check.inst(mut self, i: ir.Inst) !alloc {
+    match i {
+        .int(d, _) => self.reg(d, .word)
+        .float(d, _) => self.reg(d, .real)
+        .move(d, a) => {
+            if a >= 0 && a < self.f.regs.len() { self.reg(d, self.f.regs[a]) } else { self.say("there is no register ${a}") }
+        }
+        .slot(d, s, at) => {
+            self.reg(d, .word)
+            if s < 0 || s >= self.f.slots.len() || at < 0 || at >= self.f.slots[s].size { self.say("byte ${at} of slot ${s}") }
+        }
+        .address(d, t, _) => {
+            self.reg(d, .word)
+            self.target(t)
+        }
+        .load(d, a, _, m) => {
+            self.reg(d, kind(m))
+            self.reg(a, .word)
+        }
+        .store(a, _, b, m) => {
+            self.reg(a, .word)
+            self.reg(b, kind(m))
+        }
+        .copy(a, b, n) => {
+            self.reg(a, .word)
+            self.reg(b, .word)
+            if n <= 0 { self.say("a copy of ${n} bytes") }
+        }
+        .zero(a, n) => {
+            self.reg(a, .word)
+            if n <= 0 { self.say("${n} zeros") }
+        }
+        .op(_, d, a, b) => self.two(d, a, b, .word, .word)
+        .compare(_, d, a, b) => self.two(d, a, b, .word, .word)
+        .narrow(d, a, m) => {
+            self.reg(d, .word)
+            self.reg(a, .word)
+            if width(m) == 8 { self.say("8 bytes are not narrow") }
+        }
+        .fop(_, d, a, b) => self.two(d, a, b, .real, .real)
+        .fneg(d, a) => self.two(d, a, a, .real, .real)
+        .fcompare(c, d, a, b) => {
+            self.two(d, a, b, .real, .word)
+            match c { .below | .below_eq | .above | .above_eq => self.say("floats have a sign"), _ => {} }
+        }
+        .to_real(d, a, _) => self.two(d, a, a, .word, .real)
+        .to_word(d, a, _) => self.two(d, a, a, .real, .word)
+        .bits(d, a) => {
+            if d < 0 || a < 0 || d >= self.f.regs.len() || a >= self.f.regs.len() || self.f.regs[d] == self.f.regs[a] { self.say("the same bits in register ${d} from ${a}") }
+        }
+        .call(t, args, r) => {
+            self.target(t)
+            for p in args { self.pass(p) }
+            self.take(r)
+            if let .func(n) = t {
+                if n < 0 || n >= self.m.funcs.len() { return }
+                let callee = self.m.funcs[n]
+                if callee.params.len() != args.len() { return self.say("${args.len()} arguments for ${callee.name}") }
+                for k, p in callee.params { if !same_pass(p, args[k]) { self.say("argument ${k} of ${callee.name} does not fit") } }
+                if !same_take(callee.result, r) { self.say("the result of ${callee.name} does not fit") }
+            }
+        }
+        .call_at(a, args, r) => {
+            self.reg(a, .word)
+            for p in args { self.pass(p) }
+            self.take(r)
+        }
+    }
+}
+
+fn Check.last(mut self, l: ir.Last) !alloc {
+    for b in next(l) { self.goes(b) }
+    match l {
+        .branch(r, _, _) => self.reg(r, .word)
+        .branch_if(_, a, b, _, _) => {
+            self.reg(a, .word)
+            self.reg(b, .word)
+        }
+        .checked(o, d, a, b, m, _, _) => {
+            self.two(d, a, b, .word, .word)
+            if m == .f64 || o != .add && o != .sub && o != .mul { self.say("this cannot be checked") }
+        }
+        .switch(r, _, _) => self.reg(r, .word)
+        .give(p) => {
+            self.pass(p)
+            let same = match p {
+                .word(r) => same_take(self.f.result, .word(r))
+                .small(r, m) => same_take(self.f.result, .small(r, m))
+                .real(r) => same_take(self.f.result, .real(r))
+                .pair(a, b) => same_take(self.f.result, .pair(a, b))
+                .memory(r, _, _) => same_take(self.f.result, .memory(r))
+            }
+            if !same { self.say("it gives something else than it says") }
+        }
+        .give_nothing => if self.f.result != .nothing { self.say("it gives nothing") }
+        _ => {}
+    }
+}
+
+/// Every register is written before it is read, however one gets there.
+fn Check.written(mut self) !alloc {
+    let n = self.f.blocks.len()
+    let words = self.f.regs.len() / 64 + 1
+    // By block, which registers hold something at its start. All, until somebody gets there.
+    let have: Vec(Vec(u64)) = Vec.filled(n, [])
+    let start: Vec(u64) = Vec.filled(words, 0)
+    let given: Vec(i64) = []
+    for p in self.f.params { of_pass(p, mut given) }
+    if let .memory(r) = self.f.result { given.push(r) }
+    for r in given { start[r / 64] = start[r / 64] | 1 << (r % 64).to_u64() }
+    have[0] = start
+    let todo = [0]
+    let waits = Vec.filled(n, false)
+    let said = 0
+    // What each block writes; what it reads before that.
+    let writes: Vec(Vec(i64)) = []
+    let reads: Vec(Vec(i64)) = []
+    let seen: Vec(i64) = Vec.filled(self.f.regs.len(), -1)
+    for i, b in self.f.blocks {
+        let w: Vec(i64) = []
+        let r: Vec(i64) = []
+        for x in b.insts {
+            let u = Uses {}
+            u.inst(x)
+            for y in u.reads { if seen[y] != i { r.push(y) } }
+            for y in u.writes { if seen[y] != i {
+                seen[y] = i
+                w.push(y)
+            } }
+        }
+        let u = Uses {}
+        u.last(b.last)
+        for y in u.reads { if seen[y] != i { r.push(y) } }
+        w.extend(u.writes)
+        writes.push(w)
+        reads.push(r)
+    }
+    while let .some(b) = todo.pop() {
+        waits[b] = false
+        let now = have[b]
+        for r in writes[b] { now[r / 64] = now[r / 64] | 1 << (r % 64).to_u64() }
+        for c in next(self.f.blocks[b].last) {
+            let changed = have[c].is_empty()
+            if changed { have[c] = now } else {
+                for w in 0..words {
+                    let less = have[c][w] & now[w]
+                    if less != have[c][w] {
+                        have[c][w] = less
+                        changed = true
+                    }
+                }
+            }
+            if changed && !waits[c] {
+                waits[c] = true
+                todo.push(c)
+            }
+        }
+    }
+    for b in 0..n {
+        if have[b].is_empty() { continue }
+        for r in reads[b] {
+            if have[b][r / 64] >> (r % 64).to_u64() & 1 == 0 && said < 5 {
+                self.block = b
+                self.say("register ${r} may hold nothing yet")
+                said += 1
+            }
+        }
+    }
+}
+
+// ---- as C
+
+struct Text { m: ir.Module, f: ir.Func, out: str = "", sizes: Vec(i64) = [], result: i64 = 0, results: Vec(i64) = [], big: Vec(i64) = [] }
+
+/// What the runtime has to offer besides what `squid.h` and `squid.c` do: as `runner.c` should.
+pub const MORE = """
+    #if defined(SQ_LEAKS) || defined(SQ_TSAN)
+    #undef sq_block
+    static void *sq_block(size_t n) { return sq_alloc(n); }
+    #endif
+    static void sq_set_site(const SqSite *s) { sq_site = s; }
+    static void sq_main_error(const char *p, int64_t n) { fflush(stdout); fprintf(stderr, "error: %.*s\\n", (int)n, p); }
+    """
+
+/// The module as C, to stand behind the runtime. `tests`: its `main` runs tests, so nothing comes after it.
+pub fn text(m: ir.Module, may: i64) !alloc -> str {
+    let t = Text { m, f: m.funcs[0] }
+    for f in m.funcs { t.results.push(result_size(f)) }
+    for i, d in m.data { t.shape(i, d) }
+    for i, f in m.funcs { t.out += t.head(i, f) + ";\n" }
+    for i, d in m.data { t.data(i, d) }
+    for i, f in m.funcs { t.func(i, f) }
+    let types = ""
+    for x in m.imports { if let .some(name) = x.strip_prefix("c:") { types += "extern void x_${name}(void) __asm__(SQ_SYMBOL(${name}));\n" } }
+    for n in t.big { types += "typedef struct { _Alignas(8) uint8_t b[${n}]; } M${n};\n" }
+    let tests = m.imports.any(|x| x == "sq_run_tests")
+    let end = if tests { "return (int)F${m.main}();" } else { "sq_leaks_from_here(); int64_t r = F${m.main}(); return sq_finish(r >= 0 && r <= 255 ? (int)r : 255);" }
+    t.out += "int main(int argc, char **argv) { ${if tests { "" } else { "sq_confine(); " }}sq_start(argc, argv); F${m.init}(); ${end} }\n"
+    t.out += "const uint32_t sq_may = ${may};\nconst SqTraceName sq_trace_names[] = {\n"
+    for i, f in m.funcs { if f.name != "" { t.out += "    {\"F${i}\", \"${f.name.replace("\\", "\\\\").replace("\"", "\\\"")}\"},\n" } }
+    "\n// types\n" + MORE + PRELUDE + types + t.out + "    {0, 0}\n};\n"
+}
+
+const PRELUDE = """
+    typedef uint64_t W;
+    typedef uint16_t U16 __attribute__((aligned(1)));
+    typedef uint32_t U32 __attribute__((aligned(1)));
+    typedef uint64_t U64 __attribute__((aligned(1)));
+    typedef struct { W a, b; } P;
+    static inline double k_real(W x) { double d; memcpy(&d, &x, 8); return d; }
+    // The C compiler may not see that what is called calls its arguments pointers and not numbers.
+    static inline W k_hidden(W f) { __asm__("" : "+r"(f)); return f; }
+    static inline W k_bits(double x) { W d; memcpy(&d, &x, 8); return d; }
+
+    """
+
+fn result_size(f: ir.Func) -> i64 {
+    for b in f.blocks { if let .give(.memory(_, n, _)) = b.last { return n } }
+    24
+}
+
+fn Text.memory(mut self, n: i64) !alloc -> str {
+    if !self.big.contains(n) { self.big.push(n) }
+    "M${n}"
+}
+
+/// Structs are copied word by word, wherever they lie. Only those pieces have no sign.
+fn c_at(m: ir.Mem) -> str { match m { .u16 => "U16", .u32 => "U32", .u64 => "U64", _ => c_mem(m) } }
+
+fn c_mem(m: ir.Mem) -> str {
+    match m { .i8 => "int8_t", .i16 => "int16_t", .i32 => "int32_t", .i64 => "int64_t", .u8 => "uint8_t", .u16 => "uint16_t", .u32 => "uint32_t", .u64 => "uint64_t", .f64 => "double" }
+}
+
+/// A number of this type as 64 bits.
+fn wide(m: ir.Mem, x: str) !alloc -> str {
+    match m { .i8 | .i16 | .i32 | .i64 => "(W)(int64_t)(${c_mem(m)})${x}", .f64 => x, _ => "(W)(${c_mem(m)})${x}" }
+}
+
+fn Text.pass_type(mut self, p: ir.Pass) !alloc -> str {
+    match p { .word(_) => "W", .small(_, m) => c_mem(m), .real(_) => "double", .pair(_, _) => "P", .memory(_, n, _) => self.memory(n) }
+}
+
+fn Text.pass_value(mut self, p: ir.Pass) !alloc -> str {
+    match p {
+        .word(r) => "r${r}"
+        .small(r, m) => "(${c_mem(m)})r${r}"
+        .real(r) => "r${r}"
+        .pair(a, b) => "(P){r${a}, r${b}}"
+        .memory(r, n, _) => "*(${self.memory(n)} *)r${r}"
+    }
+}
+
+fn Text.take_type(mut self, t: ir.Take, size: i64) !alloc -> str {
+    match t { .nothing => "void", .word(_) => "W", .small(_, m) => c_mem(m), .real(_) => "double", .pair(_, _) => "P", .memory(_) => self.memory(size) }
+}
+
+fn Text.head(mut self, i: i64, f: ir.Func) !alloc -> str {
+    let ps = ""
+    for k, p in f.params { ps += "${if k > 0 { ", " } else { "" }}${self.pass_type(p)} p${k}" }
+    // In traces each has a frame of its own.
+    let marks = if f.name == "" { "static SQ_UNUSED " } else { "static SQ_UNUSED __attribute__((noinline)) " }
+    "${marks}SQ_BY_VALUE ${self.take_type(f.result, self.results[i])} F${i}(${if ps == "" { "void" } else { ps }})"
+}
+
+fn Text.shape(mut self, i: i64, d: ir.Data) !alloc {
+    self.out += "struct Y${i} {"
+    let at = 0
+    for f in d.fixes {
+        if f.at > at { self.out += " uint8_t b${at}[${f.at - at}];" }
+        self.out += " const void *p${f.at};"
+        at = f.at + 8
+    }
+    if d.bytes.len() > at { self.out += " uint8_t b${at}[${d.bytes.len() - at}];" }
+    self.out += " } __attribute__((packed, aligned(${d.align})));\nstatic ${if d.writable { "" } else { "const " }}struct Y${i} D${i};\n"
+}
+
+fn Text.data(mut self, i: i64, d: ir.Data) !alloc {
+    self.out += "static ${if d.writable { "" } else { "const " }}struct Y${i} D${i} = {"
+    let at = 0
+    for f in d.fixes {
+        self.bytes(d.bytes, at, f.at)
+        self.out += ".p${f.at} = (const char *)${self.symbol(f.to)} + ${f.plus}, "
+        at = f.at + 8
+    }
+    self.bytes(d.bytes, at, d.bytes.len())
+    self.out += "};\n"
+}
+
+fn Text.bytes(mut self, bytes: Vec(u8), from: i64, to: i64) !alloc {
+    if from >= to { return }
+    self.out += ".b${from} = {"
+    for i in from..to { self.out += "${bytes[i]}," }
+    self.out += "}, "
+}
+
+fn Text.symbol(self, t: ir.Target) !alloc -> str {
+    match t { .func(i) => "&F${i}", .data(i) => "&D${i}", .runtime(i) => "&" + self.m.imports[i].replace("c:", "x_") }
+}
+
+fn Text.func(mut self, i: i64, f: ir.Func) !alloc {
+    self.f = f
+    self.result = self.results[i]
+    self.sizes = Vec.filled(f.regs.len(), 0)
+    self.out += "${self.head(i, f)} {\n"
+    for k, t in f.regs { self.out += "${if t == .real { "double" } else { "W" }} r${k}; " }
+    self.out += "\n"
+    for k, s in f.slots { self.out += "_Alignas(${s.align}) uint8_t s${k}[${s.size}];\n" }
+    if let .memory(r) = f.result {
+        self.out += "${self.memory(self.result)} result; r${r} = (W)&result;\n"
+        self.sizes[r] = self.result
+    }
+    for k, p in f.params {
+        match p {
+            .word(r) => { self.out += "r${r} = p${k};\n" }
+            .small(r, m) => { self.out += "r${r} = ${wide(m, "p${k}")};\n" }
+            .real(r) => { self.out += "r${r} = p${k};\n" }
+            .pair(a, b) => { self.out += "r${a} = p${k}.a; r${b} = p${k}.b;\n" }
+            .memory(r, _, _) => { self.out += "r${r} = (W)&p${k};\n" }
+        }
+    }
+    for k, b in f.blocks {
+        self.out += "b${k}: ;\n"
+        for x in b.insts {
+            self.inst(x)
+            self.out += ";\n"
+        }
+        self.last(b.last)
+        self.out += "\n"
+    }
+    self.out += "}\n"
+}
+
+fn sign(c: ir.Cond) -> str {
+    match c { .eq => "==", .ne => "!=", .lt | .below => "<", .le | .below_eq => "<=", .gt | .above => ">", .ge | .above_eq => ">=" }
+}
+
+fn compare(c: ir.Cond, a: i64, b: i64) !alloc -> str {
+    match c { .lt | .le | .gt | .ge => "(int64_t)r${a} ${sign(c)} (int64_t)r${b}", _ => "r${a} ${sign(c)} r${b}" }
+}
+
+fn Text.inst(mut self, i: ir.Inst) !alloc {
+    match i {
+        .int(d, v) => { self.out += "r${d} = 0x${v.to_hex()}ULL" }
+        .float(d, x) => { self.out += "r${d} = k_real(0x${x.to_bits().to_hex()}ULL)" }
+        .move(d, a) => { self.out += "r${d} = r${a}" }
+        .slot(d, s, at) => {
+            self.sizes[d] = self.f.slots[s].size - at
+            self.out += "r${d} = (W)(s${s} + ${at})"
+        }
+        .address(d, t, at) => { self.out += "r${d} = (W)${self.symbol(t)} + ${at}" }
+        .load(d, a, at, m) => { self.out += "r${d} = ${wide(m, "*(${c_at(m)} *)(r${a} + ${at})")}" }
+        .store(a, at, b, m) => { self.out += "*(${c_at(m)} *)(r${a} + ${at}) = (${c_mem(m)})r${b}" }
+        .copy(a, b, n) => { self.out += "memmove((void *)r${a}, (void *)r${b}, ${n})" }
+        .zero(a, n) => { self.out += "memset((void *)r${a}, 0, ${n})" }
+        .op(o, d, a, b) => {
+            self.out += match o {
+                .sdiv => "r${d} = (W)((int64_t)r${a} / (int64_t)r${b})"
+                .srem => "r${d} = (W)((int64_t)r${a} % (int64_t)r${b})"
+                .sar => "r${d} = (W)((int64_t)r${a} >> r${b})"
+                _ => "r${d} = r${a} ${match o { .add => "+", .sub => "-", .mul => "*", .udiv => "/", .urem => "%", .bit_and => "&", .bit_or => "|", .bit_xor => "^", .shl => "<<", _ => ">>" }} r${b}"
+            }
+        }
+        .compare(c, d, a, b) => { self.out += "r${d} = ${compare(c, a, b)}" }
+        .narrow(d, a, m) => { self.out += "r${d} = ${wide(m, "r${a}")}" }
+        .fop(o, d, a, b) => { self.out += "r${d} = r${a} ${match o { .add => "+", .sub => "-", .mul => "*", .div => "/" }} r${b}" }
+        .fneg(d, a) => { self.out += "r${d} = -r${a}" }
+        .fcompare(c, d, a, b) => { self.out += "r${d} = r${a} ${sign(c)} r${b}" }
+        .to_real(d, a, s) => { self.out += "r${d} = (double)(${if s { "int64_t" } else { "uint64_t" }})r${a}" }
+        .to_word(d, a, s) => { self.out += "r${d} = (W)(${if s { "int64_t" } else { "uint64_t" }})r${a}" }
+        .bits(d, a) => { self.out += "r${d} = ${if self.f.regs[d] == .real { "k_real" } else { "k_bits" }}(r${a})" }
+        .call(t, args, r) => {
+            let size = match t { .func(n) => self.results[n], _ => 24 }
+            let to = match t { .runtime(_) => "k_hidden((W)${self.symbol(t)})", _ => self.symbol(t) }
+            self.call(to, args, r, size)
+        }
+        .call_at(a, args, r) => {
+            let size = if let .memory(x) = r { self.sizes[x] } else { 0 }
+            self.call("k_hidden(r${a})", args, r, size)
+        }
+    }
+}
+
+fn Text.call(mut self, to: str, args: Vec(ir.Pass), r: ir.Take, size: i64) !alloc {
+    let types = ""
+    let values = ""
+    for i, p in args {
+        let comma = if i > 0 { ", " } else { "" }
+        types += comma + self.pass_type(p)
+        values += comma + self.pass_value(p)
+    }
+    let what = "((${self.take_type(r, size)} (*)(${if types == "" { "void" } else { types }}))${to})(${values})"
+    self.out += match r {
+        .nothing => what
+        .word(d) => "r${d} = ${what}"
+        .small(d, m) => "r${d} = ${wide(m, what)}"
+        .real(d) => "r${d} = ${what}"
+        .pair(a, b) => "{ P t = ${what}; r${a} = t.a; r${b} = t.b; }"
+        .memory(a) => "*(${self.memory(size)} *)r${a} = ${what}"
+    }
+}
+
+fn Text.last(mut self, l: ir.Last) !alloc {
+    match l {
+        .jump(b) => { self.out += "goto b${b};" }
+        .branch(r, a, b) => { self.out += "if (r${r}) goto b${a}; goto b${b};" }
+        .branch_if(c, x, y, a, b) => { self.out += "if (${compare(c, x, y)}) goto b${a}; goto b${b};" }
+        .checked(o, d, x, y, m, a, b) => {
+            let t = c_mem(m)
+            self.out += "{ ${t} t; if (__builtin_${match o { .add => "add", .sub => "sub", _ => "mul" }}_overflow((${t})r${x}, (${t})r${y}, &t)) goto b${b}; r${d} = ${wide(m, "t")}; goto b${a}; }"
+        }
+        .switch(r, cases, b) => {
+            self.out += "switch ((int64_t)r${r}) {"
+            for c in cases { self.out += " case ${c.value}: goto b${c.block};" }
+            self.out += " } goto b${b};"
+        }
+        .give(p) => { self.out += "return ${self.pass_value(p)};" }
+        .give_nothing => { self.out += "return;" }
+        .never => { self.out += "__builtin_trap();" }
+    }
+}
