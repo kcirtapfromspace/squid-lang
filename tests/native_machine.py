@@ -307,6 +307,7 @@ def main():
     names = set(re.findall(r"\bsqx?_\w+", Path("compiler/lib/runtime/native_symbols.inc").read_text()))
     emitted = set(re.findall(r"\bsqx?_\w+", (src / "codegen.sq").read_text()))
     emitted = {x for x in emitted if not x.startswith("sq_web_")}
+    emitted = {x for x in emitted if not re.match(r"sqx?_debug_", x)}  # In debug.c, which is in the runner only for `squidc debug`.
     emitted -= {"sq_trace_names", "sq_may", "sq_limits", "sq_confine", "sq_site", "sq_neg_", "sq_to_", "sq_show_", "sq_t_", "sqx_line_"}
     emitted.update(["sq_set_site", "sq_site_addr", "sq_main_error", "sq_thread_pool_addr"])
     for t in ("i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"):

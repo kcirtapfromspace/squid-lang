@@ -15,6 +15,7 @@ fn href(url: str) !alloc -> str {
     // docs/book/03-types.md
     if let .some(h) = name.split_once("-") && h.before.len() == 2 && h.before.to_i64().is_some() { return "/guide/${h.after}/" + u[file.len()..] }
     // A chapter in docs/book means docs/ by `../`, a page in docs/ the root, where the names are in capitals.
+    if u.starts_with("../../") { return "https://github.com/kcirtapfromspace/squid-lang/blob/v1/" + u[6..] }
     let up = u.strip_prefix("../") ?? ("docs/" + u)
     let beside = u.starts_with("../") && name != "" && !name.contains("/") && name == name.lower()
     "https://github.com/kcirtapfromspace/squid-lang/blob/v1/" + (if beside { "docs/" + up } else { up })
@@ -210,6 +211,7 @@ test "headings, lists and links" {
     assert(inline("[held](../confinement.md)").contains("/blob/v1/docs/confinement.md"))
     assert(inline("[held](confinement.md)").contains("/blob/v1/docs/confinement.md"))
     assert(inline("[trials](../evals/README.md)").contains("/blob/v1/evals/README.md"))
+    assert(inline("[checks](../../tests/kept.py)").contains("/blob/v1/tests/kept.py"))
 }
 
 test "tables and escaped code" {

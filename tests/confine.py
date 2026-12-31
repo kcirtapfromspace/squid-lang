@@ -151,6 +151,11 @@ def folders(d, landlock):
         lost = sorted(n for n in allowed if rows[n][column] != 0)
         check(not lost, f"{what}: what the limits name works" + "".join(f"; it could not {ESCAPES[n]} ({rows[n][column]})" for n in lost))
 
+    def before(rows, what, abi):
+        # A kernel before the ninth cannot take sockets with a path away later, so such a program never has them.
+        lost = sorted(n for n in ways - START - {FORK, 32, 34} - ({29} if not MAC and abi < 9 else set()) if rows[n][2])
+        check(not lost, f"{what}: all of it was possible" + "".join(f"; not {ESCAPES[n]} ({rows[n][2]})" for n in lost))
+
     built(LIMITS, " !proc", flags=["--unconfined"])
     rows, said = tried()
     possible = {n for n in range(36) if rows[n][1] == 0}
@@ -183,7 +188,7 @@ def folders(d, landlock):
     check(said == "confined: no other programs; network; files", f"limits.files: {said}")
     held(rows, 1, "limits.files", ways | {4})
     held(rows, 3, "limits.files, in a thread that is older", ways | {4})
-    check(all(rows[n][2] == 0 for n in ways - START - {FORK, 32, 34}), "limits.files, before the call: all of it was possible")
+    before(rows, "limits.files, before the call", landlock)
     built(plain, " !proc", call=CALL)
     held(tried()[0], 1, "limits.files, `main !proc`", ways, ALLOWED | {4})
     # Both: what both allow.
@@ -225,7 +230,7 @@ fn main() !alloc !env !fs !io {
 
     if MAC or musl: return
     # Older kernels: what the kernel says about its Landlock is the only thing that differs.
-    for abi in range(1, min(8, landlock)):
+    for abi in range(1, min(10, landlock)):
         fake = cc(d, "older", f"-DABI={abi}")
         built(LIMITS)
         rows, said = tried(LD_PRELOAD=str(fake))
@@ -236,6 +241,8 @@ fn main() !alloc !env !fs !io {
         built(plain, call=CALL)
         rows, said = tried(LD_PRELOAD=str(fake))
         held(rows, 1, f"limits.files, Landlock {abi}", ways | {4}, allowed)
+        before(rows, f"limits.files, Landlock {abi}, before the call", abi)
+    fake = cc(d, "older", "-DABI=7")
     built(plain, call=CALL)
     r = run([d / "e"], env={**env, "ESCAPE": "thread", "LD_PRELOAD": str(fake)}, cwd=w)
     check("no: this kernel can hold only the thread that asks, and there are others already" in r.stdout, "limits.files, an older kernel and a second thread: " + r.stdout.splitlines()[0])

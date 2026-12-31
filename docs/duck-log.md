@@ -20105,3 +20105,16 @@ What does not hold, or not well:
 
 `squidc build -o` of the compiler in Squid wrote into the old file. If that program still ran, a Mac killed both (10 of 10 times the new one, 9 the old one). The suite met it once, because a gate lives a moment longer
 than its program. Now a new file takes the place of the old one, as with the compiler in Zig; `tests/cli.py` has it.
+
+### Round 24, what GitHub's machines said to the debugger and the limits
+
+Green here, red there, for four reasons, none of them in what is shipped:
+
+- The debugger's tests took for granted that a program is at the next line a moment after it has printed something. They now send ^C until it is there, and look at the terminal until it is as before. Tried with one processor, and with four
+  copies at once.
+- `limits.files` on Linux before Landlock 9: such a program has no sockets with a path from its start, as `docs/confinement.md` says. The test expected them. It pretended to have the kernels 1 to 7, GitHub has the 8th, and the machine here
+  the 10th. It pretends to have 1 to 9 now and says which attempt it was.
+- `tests/native_machine.py` did not know the names in `debug.c`.
+- A link in the guide that goes up by two folders was turned into one that leads nowhere. The website had not been built since "what compiled with 0.2.0"; only the other fifteen jobs had been looked at.
+
+So before a push: `tests/all.py`, `tests/self.py compare`, `tests/native_machine.py` and `squidc run site -- build`.

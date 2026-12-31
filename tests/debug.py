@@ -92,6 +92,17 @@ class Terminal:
         assert said.startswith(command + "\n"), said
         return said[len(command) + 1:]
 
+    def stop_at(self, *where):
+        """^C until it is there. On a busy machine it may take a while from what it prints to the next line."""
+        for _ in range(100):
+            self.type("\x03")
+            said = self.wait("(squid) ")
+            if all(x in said for x in where): return
+            self.type("continue\n")
+            self.wait("continue")
+            time.sleep(0.1)
+        raise AssertionError(f"it never came to {where}: {said}")
+
     def end(self):
         try: os.kill(self.pid, signal.SIGKILL)
         except ProcessLookupError: pass
@@ -120,9 +131,7 @@ def terminal(tmp, way):
         t.wait("(squid) ")
         t.type("run\n")
         t.wait("who?")
-        t.type("\x03")
-        said = t.wait("(squid) ")
-        assert "waiting for something" in said and "asking.sq:5" in said, said
+        t.stop_at("waiting for something", "asking.sq:5")
         # The program is still reading. This is not for it.
         assert "`name` has no value yet" in t.do("print name")
         t.type("continue\n")
@@ -130,16 +139,14 @@ def terminal(tmp, way):
         time.sleep(0.2) # Until the keys are the program's.
         t.type("ann\n")
         t.wait("ann")
-        t.type("\x03")
-        assert "asking.sq:6" in t.wait("(squid) ")
+        t.stop_at("asking.sq:6")
         assert t.do("print name") == '"ann"\n'
         t.type("continue\n")
         t.wait("continue")
         time.sleep(0.2)
         t.type("bob\n")
         t.wait("ann and bob, true")
-        t.type("\x03")
-        assert "asking.sq:9" in t.wait("(squid) ")
+        t.stop_at("asking.sq:9")
         assert t.do("print n > 0") == "true\n"
         # It goes on from there, and can be stopped again.
         t.type("continue\n")
@@ -186,7 +193,7 @@ def keys(tmp, way):
         t.wait("ready")
         t.type("a\x03")
         t.wait("(squid) ")
-        assert termios.tcgetattr(t.fd) == before
+        until(lambda: termios.tcgetattr(t.fd) == before)
         # Typed at the prompt: not a key of the program's.
         t.do("where")
         t.type("continue\n")
@@ -370,11 +377,15 @@ fn main() !alloc !io !thread !time {
 def dropping(tmp, way):
     """Somebody else stops while a large value is being given back: its name is gone by then."""
     (tmp / "dropping.sq").write_text(DROPPING)
-    out, code = piped("dropping.sq", ["break 9", "run", "thread 1", "where", "locals", "continue"], way, tmp)
-    said = out.split("(squid) ")
-    assert code == 0 and "breakpoint 1" in said[2] and "3000001" in said[6], out
-    assert "> 0  main at dropping.sq:11\n" in said[4], out
-    assert "big" not in said[5] and "go = " in said[5], out
+    for _ in range(20):
+        out, code = piped("dropping.sq", ["break 9", "run", "thread 1", "where", "locals", "continue"], way, tmp)
+        said = out.split("(squid) ")
+        assert code == 0 and "breakpoint 1" in said[2] and "3000001" in said[6], out
+        assert "big" not in said[5] and "go = " in said[5], out
+        if "> 0  main at dropping.sq:11\n" in said[4]: return
+        # On a busy machine the other one gets its turn only when all has been given back.
+        assert "> 0  main at dropping.sq:16\n" in said[4], out
+    raise AssertionError(out)
 
 
 # ---- an editor
