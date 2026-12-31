@@ -1308,6 +1308,7 @@ fn root(n: tir.Node) -> Option(i64) {
         .local(i) => .some(i)
         .field(obj, _) => root(obj)
         .index(obj, _) => root(obj)
+        .attempt(x, _) => root(x)
         _ => .none
     }
 }
@@ -2420,7 +2421,7 @@ fn Fun.statement(mut self, mut g: Gen, s: tir.Stmt, stream: str) !alloc !panic {
                 if let .interp(parts) = value.kind {
                     if let .some(rid) = root(target) && count_uses(value, rid) == 0 {
                         // The parts go straight to the end of it, unless one of them is made of it.
-                        let vals = self.part_values(mut g, parts)
+                        let vals = self.part_values(mut g, parts, .some(target))
                         let to = self.temp()
                         let addr = self.address(mut g, place, ty)
                         self.line(g, "SqStr *${to} = ${addr};")
@@ -2439,6 +2440,7 @@ fn Fun.statement(mut self, mut g: Gen, s: tir.Stmt, stream: str) !alloc !panic {
             }
             if let .some(bop) = op {
                 if ty == types.STR {
+                    v = self.steady(mut g, value, v, [target])
                     // `s += s[1..3]`: the text added may live in the buffer that grows.
                     let is_str_lit = match value.kind { .text(_) => true, _ => false }
                     if !v.owned && !is_str_lit && g.holder(value).is_some() && g.holder(value) == root(target) {
@@ -3047,7 +3049,7 @@ fn Fun.expr(mut self, mut g: Gen, n: tir.Node) !alloc !panic -> Val {
             plain(n.ty, "sq_to_${types.NAMES[n.ty]}_${suffix}(${v.code}, ${st})")
         }
         .interp(parts) => {
-            let vals = self.part_values(mut g, parts)
+            let vals = self.part_values(mut g, parts, .none)
             let t = self.temp()
             let room = 0
             let more = ""
@@ -3251,7 +3253,7 @@ fn Fun.array(mut self, mut g: Gen, ty: i64, zero: bool) !alloc !panic -> str {
     t
 }
 
-fn Fun.part_values(mut self, mut g: Gen, parts: Vec(tir.Part)) !alloc !panic -> Vec(Val) {
+fn Fun.part_values(mut self, mut g: Gen, parts: Vec(tir.Part), last: Option(tir.Node)) !alloc !panic -> Vec(Val) {
     let vals: Vec(Val) = []
     for i, p in parts {
         match p {
@@ -3261,6 +3263,7 @@ fn Fun.part_values(mut self, mut g: Gen, parts: Vec(tir.Part)) !alloc !panic -> 
                 for j in (i + 1)..parts.len() {
                     if let .node(q) = parts[j] { later.push(q) }
                 }
+                if let .some(x) = last { later.push(x) }
                 let ev = self.expr(mut g, node)
                 vals.push(self.steady(mut g, node, ev, later))
             }
@@ -3465,13 +3468,19 @@ fn Fun.result(mut self, mut g: Gen, n: tir.Node, code: str) !alloc !panic -> Val
     self.owned(mut g, n.ty, code)
 }
 
+/// What runs after the argument `i`: those that follow, and the checks in the places of those before it.
+fn after(args: Vec(tir.Arg), i: i64) !alloc -> Vec(tir.Node) {
+    let out: Vec(tir.Node) = []
+    for j, x in args { if j > i || j < i && x.is_mut { out.push(x.node) } }
+    out
+}
+
 /// Works out the arguments left to right, then the addresses of the `mut` ones.
 fn Fun.arguments(mut self, mut g: Gen, args: Vec(tir.Arg)) !alloc !panic -> Vec(str) {
     let places: Vec(Option(Place)) = Vec.filled(args.len(), .none)
     let out: Vec(str) = Vec.filled(args.len(), "")
     for i, a in args {
-        let later: Vec(tir.Node) = []
-        for j in (i + 1)..args.len() { later.push(args[j].node) }
+        let later = after(args, i)
         if a.is_mut {
             places[i] = .some(self.prepare(mut g, a.node))
             continue
@@ -3530,7 +3539,7 @@ fn Fun.call(mut self, mut g: Gen, n: tir.Node, id: i64, args: Vec(tir.Arg)) !all
         }
         if direct {
             // Force even deferred checked expressions before taking stdout's lock.
-            let vals = self.part_values(mut g, parts)
+            let vals = self.part_values(mut g, parts, .none)
             let lines = ""
             let b = self.temp()
             for i, p in parts {
@@ -3743,8 +3752,7 @@ fn Fun.extern_args(mut self, mut g: Gen, args: Vec(tir.Arg), params: Vec(sema.Pa
     let places: Vec(Option(Place)) = Vec.filled(args.len(), .none)
     let given: Vec(Val) = Vec.filled(args.len(), Val { code: "", ty: types.UNIT })
     for i, a in args {
-        let later: Vec(tir.Node) = []
-        for j in (i + 1)..args.len() { later.push(args[j].node) }
+        let later = after(args, i)
         if a.is_mut {
             places[i] = .some(self.prepare(mut g, a.node))
             continue

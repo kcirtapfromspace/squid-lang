@@ -23,6 +23,10 @@ fn main() !io !alloc {
     a[DOWN] = 1 //~ TYP_INDEX
     a[4] += 1 //~ TYP_INDEX
     change(mut a[5]) //~ TYP_INDEX
+    let _ = a[N - 1] + a[N * 0]
+    let _ = a[1 + 2] //~ TYP_INDEX
+    let _ = a[-N] //~ TYP_INDEX
+    let _ = a[(N << 1) % 5 - 2] //~ TYP_INDEX
     let _ = a["x"] //~ TYP_MISMATCH
     let _ = a[0..2] //~ TYP_INDEX
     a.push(4) //~ NAM_UNKNOWN_METHOD

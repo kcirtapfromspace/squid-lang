@@ -1,0 +1,10 @@
+// The place that a `mut` argument names is looked up after the other arguments: `b` stops the program, not `a`.
+fn put(mut slot: i64, value: i64) { slot = value }
+
+fn main() !io {
+    let a = [0; 1]
+    let b = [1; 2]
+    let i = 3
+    put(mut a[i], b[i])
+    print(a)
+}

@@ -58,4 +58,21 @@ fn h(x: [i64; 3]) -> i64 {
     p + q + r + s + t + u
 }
 
+fn i(x: [bool; 2]) -> i64 {
+    let [p, .., q] = x
+    let [.., r, s] = x
+    if p && q && r && s { return 0 }
+    match x {
+        [.., true, true] => 1
+        [true, .., false] => 2
+        [false, _, ..] => 3
+    }
+}
+
+fn j(x: [bool; 1]) -> i64 {
+    match x { //~ PAT_NOT_EXHAUSTIVE
+        [.., true] => 1
+    }
+}
+
 fn main() {}

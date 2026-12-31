@@ -91,11 +91,18 @@ fn value_of(mut s: sema.Sema, id: i64) !alloc -> Option(sema.Whole) {
     whole(mut s, k.module, d.value, want)
 }
 
-/// The value of an expression that is a number or such a constant.
-pub fn number(mut s: sema.Sema, n: tir.Node) !alloc -> Option(i64) {
+/// The value of an expression that is made of whole numbers and such constants, after it was checked.
+pub fn number(mut s: sema.Sema, n: tir.Node) !alloc -> Option(i64) { .some(settled(mut s, n)?.value) }
+
+fn settled(mut s: sema.Sema, n: tir.Node) !alloc -> Option(sema.Whole) {
     match n.kind {
-        .int(v) => if types.is_signed(n.ty) || v <= MOST { .some(v.wrap_i64()) } else { .none }
-        .constant(id) => .some(known(mut s, id)?.value)
+        .int(v) => if types.is_signed(n.ty) || v <= MOST { .some(sema.Whole { value: v.wrap_i64(), ty: n.ty }) } else { .none }
+        .constant(id) => known(mut s, id)
+        .neg(x) => minus(settled(mut s, x)?)
+        .binary(op, lhs, rhs) => {
+            let l = settled(mut s, lhs)?
+            work_out(op, l, settled(mut s, rhs)?)
+        }
         _ => .none
     }
 }
@@ -121,8 +128,7 @@ fn whole(mut s: sema.Sema, m: i64, e: tree.Expr, want: i64) !alloc -> Option(sem
         .int(v) => if v <= MOST { fits(v.wrap_i64(), own) } else { .none }
         .neg(x) => {
             if let .int(v) = x.kind { return if v <= MOST { fits(-v.wrap_i64(), own) } else { .none } }
-            let v = whole(mut s, m, x, want)?
-            if v.value == LEAST { .none } else { fits(-v.value, v.ty) }
+            minus(whole(mut s, m, x, want)?)
         }
         .ident(_) | .field(_, _) => {
             let x = known(mut s, named(s, m, e)?)?
@@ -133,15 +139,26 @@ fn whole(mut s: sema.Sema, m: i64, e: tree.Expr, want: i64) !alloc -> Option(sem
             if bare(lhs) && !bare(rhs) && !shift {
                 let r = whole(mut s, m, rhs, want)?
                 let l = whole(mut s, m, lhs, r.ty)?
-                return fits(work_out(op, l.value, r.value, l.ty)?, l.ty)
+                return work_out(op_of(op)?, l, r)
             }
             let l = whole(mut s, m, lhs, want)?
             let r = whole(mut s, m, rhs, if shift && is_name(rhs) { types.HOLE } else { l.ty })?
-            fits(work_out(op, l.value, r.value, l.ty)?, l.ty)
+            work_out(op_of(op)?, l, r)
         }
         _ => .none
     }
 }
+
+/// The operators that give a number.
+fn op_of(op: tree.BinOp) -> Option(tir.BinOp) {
+    .some(match op {
+        .add => .add, .sub => .sub, .mul => .mul, .div => .div, .rem => .rem
+        .bit_and => .bit_and, .bit_or => .bit_or, .bit_xor => .bit_xor, .shl => .shl, .shr => .shr
+        _ => return .none
+    })
+}
+
+fn minus(v: sema.Whole) -> Option(sema.Whole) { if v.value == LEAST { .none } else { fits(-v.value, v.ty) } }
 
 fn is_name(e: tree.Expr) -> bool {
     match e.kind {
@@ -153,31 +170,48 @@ fn is_name(e: tree.Expr) -> bool {
 const LEAST: i64 = -9223372036854775807 - 1
 
 /// None where the program would stop, and where the way there needs more than an `i64`.
-fn work_out(op: tree.BinOp, x: i64, y: i64, ty: i64) -> Option(i64) {
+fn work_out(op: tir.BinOp, l: sema.Whole, r: sema.Whole) -> Option(sema.Whole) {
+    let ty = l.ty
     let bits = types.bits(ty)
-    match op {
+    let x = l.value
+    let y = r.value
+    let v = match op {
         .add => {
-            let r = x.wrapping_add(y)
-            if (r < x) == (y < 0) { .some(r) } else { .none }
+            let sum = x.wrapping_add(y)
+            if (sum < x) != (y < 0) { return .none }
+            sum
         }
         .sub => {
-            let r = x.wrapping_sub(y)
-            if (r > x) == (y < 0) { .some(r) } else { .none }
+            let left = x.wrapping_sub(y)
+            if (left > x) != (y < 0) { return .none }
+            left
         }
-        .mul => times(x, y)
-        .div => if y == 0 || y == -1 && x == LEAST { .none } else { .some(x / y) }
-        .rem => if y == 0 { .none } else { .some(x % y) }
-        .bit_and => .some(x & y)
-        .bit_or => .some(x | y)
-        .bit_xor => .some(x ^ y)
+        .mul => times(x, y)?
+        .div => {
+            if y == 0 || y == -1 && x == LEAST { return .none }
+            x / y
+        }
+        .rem => {
+            if y == 0 { return .none }
+            x % y
+        }
+        .bit_and => x & y
+        .bit_or => x | y
+        .bit_xor => x ^ y
         .shl => {
-            if y < 0 || y >= bits || y > 62 { return .none }
+            if y < 0 || y >= bits { return .none }
             // Bits move out of a number without a sign.
-            times(if types.is_signed(ty) || bits == 64 { x } else { x & ((1 << (bits - y)) - 1) }, 1 << y)
+            let z = if types.is_signed(ty) || bits == 64 { x } else { x & ((1 << (bits - y)) - 1) }
+            for _ in 0..y { z = times(z, 2)? }
+            z
         }
-        .shr => if y < 0 || y >= bits { .none } else { .some(x >> y) }
-        _ => .none
+        .shr => {
+            if y < 0 || y >= bits { return .none }
+            x >> y
+        }
+        _ => return .none
     }
+    fits(v, ty)
 }
 
 fn times(x: i64, y: i64) -> Option(i64) {

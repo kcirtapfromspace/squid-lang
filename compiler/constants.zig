@@ -85,11 +85,17 @@ fn valueOf(s: *Sema, id: u32) ?Whole {
     return whole(s, k.module, d.value, want);
 }
 
-/// The value of an expression that is a number or such a constant.
+/// The value of an expression that is made of whole numbers and such constants, after it was checked.
 pub fn number(s: *Sema, n: *const tir.Node) ?i64 {
+    return if (settled(s, n)) |x| x.value else null;
+}
+
+fn settled(s: *Sema, n: *const tir.Node) ?Whole {
     return switch (n.kind) {
-        .int => |v| if (n.ty.isSigned() or v <= std.math.maxInt(i64)) @bitCast(v) else null,
-        .const_ => |id| if (known(s, id)) |x| x.value else null,
+        .int => |v| if (n.ty.isSigned() or v <= std.math.maxInt(i64)) .{ .value = @bitCast(v), .ty = n.ty } else null,
+        .const_ => |id| known(s, id),
+        .neg => |x| if (settled(s, x)) |v| negated(v) else null,
+        .binary => |b| workOut(b.op, settled(s, b.lhs) orelse return null, settled(s, b.rhs) orelse return null),
         else => null,
     };
 }
@@ -113,8 +119,7 @@ fn whole(s: *Sema, m: u32, e: *const ast.Expr, want: Type) ?Whole {
         .int => |v| return if (v <= std.math.maxInt(i64)) fits(@intCast(v), if (want == .hole) .i64 else want) else null,
         .neg => |x| {
             if (x.kind == .int) return if (x.kind.int <= std.math.maxInt(i64)) fits(-@as(i64, @intCast(x.kind.int)), if (want == .hole) .i64 else want) else null;
-            const v = whole(s, m, x, want) orelse return null;
-            return fits(std.math.negate(v.value) catch return null, v.ty);
+            return negated(whole(s, m, x, want) orelse return null);
         },
         .ident, .field => {
             const x = known(s, named(s, m, e) orelse return null) orelse return null;
@@ -131,32 +136,41 @@ fn whole(s: *Sema, m: u32, e: *const ast.Expr, want: Type) ?Whole {
                 l = whole(s, m, b.lhs, want) orelse return null;
                 r = whole(s, m, b.rhs, if (shift and (b.rhs.kind == .ident or b.rhs.kind == .field)) .hole else l.ty) orelse return null;
             }
-            const x = l.value;
-            const y = r.value;
-            const bits = l.ty.bits();
-            const math = std.math;
-            return fits(switch (b.op) {
-                .add => math.add(i64, x, y) catch return null,
-                .sub => math.sub(i64, x, y) catch return null,
-                .mul => math.mul(i64, x, y) catch return null,
-                .div => math.divTrunc(i64, x, y) catch return null,
-                .rem => if (y == 0) return null else if (y == -1) 0 else @rem(x, y),
-                .bit_and => x & y,
-                .bit_or => x | y,
-                .bit_xor => x ^ y,
-                .shl => blk: {
-                    if (y < 0 or y >= bits or y > 62) return null;
-                    const by = @as(i64, 1) << @intCast(y);
-                    // Bits move out of a number without a sign.
-                    const kept = if (l.ty.isSigned() or bits == 64) x else x & ((@as(i64, 1) << @intCast(bits - y)) - 1);
-                    break :blk math.mul(i64, kept, by) catch return null;
-                },
-                .shr => if (y < 0 or y >= bits) return null else x >> @intCast(y),
-                else => return null,
-            }, l.ty);
+            return workOut(std.meta.stringToEnum(tir.BinOp, @tagName(b.op)) orelse return null, l, r);
         },
         else => return null,
     }
+}
+
+fn negated(v: Whole) ?Whole {
+    return fits(std.math.negate(v.value) catch return null, v.ty);
+}
+
+/// Null where the program would stop, and where the way there needs more than an `i64`.
+fn workOut(op: tir.BinOp, l: Whole, r: Whole) ?Whole {
+    const x = l.value;
+    const y = r.value;
+    const bits = l.ty.bits();
+    const math = std.math;
+    return fits(switch (op) {
+        .add => math.add(i64, x, y) catch return null,
+        .sub => math.sub(i64, x, y) catch return null,
+        .mul => math.mul(i64, x, y) catch return null,
+        .div => math.divTrunc(i64, x, y) catch return null,
+        .rem => if (y == 0) return null else if (y == -1) 0 else @rem(x, y),
+        .bit_and => x & y,
+        .bit_or => x | y,
+        .bit_xor => x ^ y,
+        .shl => blk: {
+            if (y < 0 or y >= bits) return null;
+            // Bits move out of a number without a sign.
+            var v = if (l.ty.isSigned() or bits == 64) x else x & ((@as(i64, 1) << @intCast(bits - y)) - 1);
+            for (0..@intCast(y)) |_| v = math.mul(i64, v, 2) catch return null;
+            break :blk v;
+        },
+        .shr => if (y < 0 or y >= bits) return null else x >> @intCast(y),
+        else => return null,
+    }, l.ty);
 }
 
 /// Whether a number takes its type from what is next to it.

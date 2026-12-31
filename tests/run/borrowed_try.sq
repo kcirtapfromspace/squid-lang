@@ -1,0 +1,89 @@
+// What `a?` gives still lies in `a`. Whatever changes `a` before the value was used may not take it away.
+struct Pair { a: Vec(i64), b: str }
+struct Holder { list: Vec(str), maybe: Option(Vec(str)), pair: Result(Pair, str) }
+
+fn change(mut a: Option(Vec(i64)), old: Vec(i64)) !alloc !io {
+    a = .none
+    let fresh = [7]
+    print("${old[0]} ${fresh[0]}")
+}
+
+fn turned(old: Pair, mut a: Option(Pair)) !alloc !io {
+    a = .none
+    let fresh = [7]
+    print("${old.a[0]} ${old.b} ${fresh[0]}")
+}
+
+fn wide(mut a: Option([Vec(i64); 9]), mut x: Vec(i64), old: [Vec(i64); 9]) !alloc !io {
+    a = .none
+    x[0] = 7
+    print(old[8][0])
+}
+
+fn both(mut a: Option(Vec(i64)), n: i64) !alloc -> i64 {
+    a = .some([n])
+    n
+}
+
+fn pair(a: Vec(i64), n: i64) -> i64 { a[0] * 10 + n }
+
+fn demo(n: i64) !io !alloc -> Option(i64) {
+    let a: Option(Vec(i64)) = .some([n])
+    change(mut a, a?)
+    let b: Option(Pair) = .some(Pair { a: [n], b: "text ${n}" })
+    turned(b?, mut b)
+    let x = [n]
+    let c: Option([Vec(i64); 9]) = .some([x; 9])
+    wide(mut c, mut x, c?)
+
+    a = .some([1])
+    print(pair(a?, both(mut a, 2)))
+    a = .some([3, 4])
+    for y in a? {
+        a = .none
+        let fresh = [y * 100]
+        print("${y} ${fresh}")
+    }
+    a = .some([5, 6])
+    match a? {
+        [p, ..] => {
+            a = .none
+            print("${p}")
+        }
+        _ => {}
+    }
+    let f = |mut o: Option(Vec(i64)), old: Vec(i64)| {
+        o = .none
+        old.len()
+    }
+    a = .some([n, n])
+    print(f(mut a, a?))
+
+    let h = Holder { list: ["a ${n}"], maybe: .some(["b ${n}"]), pair: .ok(Pair { a: [1], b: "c ${n}" }) }
+    h.list.extend(h.maybe?)
+    h.maybe = .some(h.list)
+    h.list = h.maybe?
+    print(h)
+
+    a = .some([n])
+    let two = Two { first: a?, second: both(mut a, 5) }
+    print("${two} ${a?} ${both(mut a, 6)} ${a?}")
+    let big: Option([str; 9]) = .some(["big ${n}"; 9])
+    print("${big?[1]} ${empty(mut big, big?[2], big?)} ${last(mut a)}")
+    .some(1)
+}
+
+struct Two { first: Vec(i64), second: i64 }
+
+fn empty(mut a: Option([str; 9]), one: str, all: [str; 9]) !alloc -> str {
+    a = .none
+    let fresh = "new ${one.len()}"
+    "${one} ${all[3]} ${fresh}"
+}
+
+fn last(mut a: Option(Vec(i64))) -> Option(Vec(i64)) {
+    defer { a = .none }
+    .some(a?)
+}
+
+fn main() !io !alloc { print(demo(42) ?? 0) }

@@ -816,7 +816,9 @@ const Ctx = struct {
                 const back = c.list(*const tir.Pattern, l.back.len);
                 for (l.front, front) |x, *o| o.* = c.pattern(x, elem, kind);
                 for (l.back, back) |x, *o| o.* = c.pattern(x, elem, kind);
-                if (fits) out.kind = .{ .list = .{ .front = front, .back = back, .rest = rest } };
+                if (!fits) return out;
+                // Without a gap there is no end to count from.
+                out.kind = .{ .list = if (rest) .{ .front = front, .back = back, .rest = true } else .{ .front = std.mem.concat(s.arena, *const tir.Pattern, &.{ front, back }) catch @panic("out of memory"), .back = &.{}, .rest = false } };
             },
             .variant => |v| {
                 if (ty == .err) {
@@ -1403,6 +1405,7 @@ const Ctx = struct {
 
     pub fn expr(c: *Ctx, e: *const ast.Expr, want: Type) *const Node {
         const n = c.exprKind(e, want);
+        if (c.s.types.arrays) c.s.widenNew(e.span);
         if (!c.s.types.too_big) return n;
         c.s.types.too_big = false;
         return c.fail("TYP_TOO_BIG", e.span, "this needs a type with more than 2,000 parts", .{});
@@ -2149,14 +2152,25 @@ const Ctx = struct {
         return null;
     }
 
+    /// What generic code asks of a trait is what the trait has, also where the type has a method of that name by itself.
+    fn traitMethod(c: *Ctx, ty: Type, name: ast.Name) ?Method {
+        const s = c.s;
+        const from = s.by_trait.get(Sema.spot(name.span)) orelse return null;
+        for (s.impls.items) |im| if (im.target == ty) for (s.traits.items[im.trait].methods, im.methods) |m, id| {
+            if (id != 0 and Sema.spot(m.decl.name.span) == from) return .{ .fn_ = id };
+        };
+        return null;
+    }
+
     fn methodCall(c: *Ctx, obj: *const Node, obj_ast: ?*const ast.Expr, name: ast.Name, args: []const ast.Arg, want: Type, span: Span) *const Node {
         const s = c.s;
         if (obj.ty == .err or obj.ty == .never) {
             for (args) |a| _ = c.expr(a.expr, .err);
             return if (obj.ty == .never) obj else c.bad(span);
         }
-        if (s.types.kind(obj.ty) == .array) if (c.arrayMethod(obj, name, args, span)) |n| return n;
-        const m = c.method(obj.ty, name.text) orelse {
+        const by_trait = c.traitMethod(obj.ty, name);
+        if (by_trait == null and s.types.kind(obj.ty) == .array) if (c.arrayMethod(obj, name, args, span)) |n| return n;
+        const m = by_trait orelse c.method(obj.ty, name.text) orelse {
             s.use(.{ .span = name.span, .def = null, .what = .{ .value = .{ .name = name.text, .ty = obj.ty } } });
             if (s.adtOf(obj.ty)) |a| if (s.adts.items[a.id].field(name.text) != null) return c.callValue(c.fieldOf(obj, name, name.span), args, span);
             for (args) |a| if (a.expr.kind != .lambda and a.expr.kind != .dot) {
@@ -2172,6 +2186,7 @@ const Ctx = struct {
             .trait => |t| {
                 // Only while generic code is checked by itself: with real types it is a plain function.
                 s.use(.{ .span = name.span, .def = t.decl.name.span, .what = .{ .trait_ = 0 } });
+                s.by_trait.put(s.arena, Sema.spot(name.span), Sema.spot(t.decl.name.span)) catch @panic("out of memory");
                 if (args.len + 1 != t.params.len) return c.fail("TYP_ARITY", span, "`{s}` takes {d} argument{s}, not {d}", .{ name.text, t.params.len - 1, if (t.params.len == 2) "" else "s", args.len });
                 if (t.params[0].is_mut) {
                     if (obj_ast) |o| _ = c.place(o);
@@ -2238,7 +2253,10 @@ const Ctx = struct {
     fn noMethod(c: *Ctx, ty: Type, name: ast.Name) *const Node {
         const s = c.s;
         const hint: []const u8 = blk: {
-            if (s.types.kind(ty) == .array and s.core_methods.get(s.diags.print("Vec.{s}", .{name.text})) != null) break :blk "; `.to_vec()` makes a `Vec`, which has one";
+            if (s.types.kind(ty) == .array) {
+                if (std.mem.eql(u8, name.text, "append")) break :blk "; an array keeps its length; `.to_vec()` makes a `Vec`, which has `push` and `extend`";
+                if (s.core_methods.get(s.diags.print("Vec.{s}", .{name.text}))) |f| if (s.fns.items[f].has_self) break :blk "; `.to_vec()` makes a `Vec`, which has one";
+            }
             if (s.adtOf(ty)) |a| {
                 if (a.id == s.option) if (c.method(a.args[0], name.text) != null) break :blk "; it may be empty, look inside first: `if let .some(x) = ...`, or `??`";
                 if (a.id == s.result) if (c.method(a.args[0], name.text) != null) break :blk "; it may be an error, use `?` first";

@@ -144,6 +144,10 @@ pub const Sema = struct {
     keys: std.ArrayList(struct { ty: Type, span: Span }) = .empty,
     /// Where types stand that may have an array in them, for `checkSizes`.
     wide: std.ArrayList(struct { ty: Type, span: Span }) = .empty,
+    /// So many types are in there already, or need no look.
+    noted: usize = 0,
+    /// Where the name of a trait's method stands in generic code, and where the trait has it. See `spot`.
+    by_trait: std.AutoHashMapUnmanaged(u64, u64) = .empty,
     /// There was a mistake in one of them.
     bad_constants: bool = false,
     /// Constants without a value that something takes as a length.
@@ -187,8 +191,10 @@ pub const Sema = struct {
         const before = s.diags.errors;
         for (0..s.adts.items.len) |i| s.hasEnd(@intCast(i));
         if (s.diags.errors > before) return;
+        for (s.adts.items, 0..) |a, i| if (a.type_params.len == 0) s.widen(s.types.get(.{ .adt = .{ .id = @intCast(i), .args = &.{} } }), a.decl.name.span);
         for (0..s.traits.items.len) |i| try s.resolveTrait(@intCast(i));
         for (0..s.modules.len) |m| try s.resolveFns(@intCast(m));
+        s.noted = s.types.kinds.items.len;
         try check.all(s);
         if (s.types.arrays) s.checkSizes();
         s.checkLengths();
@@ -479,14 +485,30 @@ pub const Sema = struct {
         if (s.types.arrays) s.wide.append(s.arena, .{ .ty = ty, .span = span }) catch @panic("out of memory");
     }
 
+    /// Notes the types that have come up since the last time, such as those of a generic function that is called.
+    pub fn widenNew(s: *Sema, span: Span) void {
+        while (s.noted < s.types.kinds.items.len) : (s.noted += 1) s.widen(@enumFromInt(s.noted), span);
+    }
+
     fn checkSizes(s: *Sema) void {
-        for (s.adts.items, 0..) |a, i| if (a.type_params.len == 0) s.widen(s.types.get(.{ .adt = .{ .id = @intCast(i), .args = &.{} } }), a.decl.name.span);
-        var seen: std.AutoHashMapUnmanaged(Type, void) = .empty;
+        var said: std.AutoHashMapUnmanaged(Type, void) = .empty;
+        // First the types that stand there, then what they are made of, which may be too wide only for these arguments.
+        for (s.wide.items) |x| _ = s.checkSize(x.ty, x.span, &said);
+        var all: std.AutoArrayHashMapUnmanaged(Type, void) = .empty;
         for (s.wide.items) |x| {
-            if (s.types.mentions(x.ty, .err) or s.types.mentions(x.ty, .param) or s.types.mentions(x.ty, .hole) or !s.tooWide(x.ty)) continue;
-            if ((seen.getOrPut(s.arena, x.ty) catch @panic("out of memory")).found_existing or s.wideInside(x.ty)) continue;
-            s.diags.err("TYP_TOO_WIDE", x.span, "{s} takes {d} bytes; with an array in it a value can have {d} at most, so use a `Vec`", .{ s.show(x.ty), s.sizeOf(x.ty).bytes, max_bytes });
+            var k = all.count();
+            all.put(s.arena, x.ty, {}) catch @panic("out of memory");
+            while (k < all.count()) : (k += 1) if (s.checkSize(all.keys()[k], x.span, &said)) s.inside(all.keys()[k], &all, false);
         }
+    }
+
+    /// Whether what is in it may still be too wide.
+    fn checkSize(s: *Sema, t: Type, span: Span, said: *std.AutoHashMapUnmanaged(Type, void)) bool {
+        if (s.types.mentions(t, .err) or s.types.mentions(t, .param) or s.types.mentions(t, .hole)) return false;
+        if (!s.tooWide(t) or s.wideInside(t)) return true;
+        if (!(said.getOrPut(s.arena, t) catch @panic("out of memory")).found_existing)
+            s.diags.err("TYP_TOO_WIDE", span, "{s} takes {d} bytes; with an array in it a value can have {d} at most, so use a `Vec`", .{ s.show(t), s.sizeOf(t).bytes, max_bytes });
+        return false;
     }
 
     /// Mistakes in the constants themselves come first: they may be why one has no value.
@@ -514,7 +536,10 @@ pub const Sema = struct {
     /// The length in `[T; N]` and `[x; N]`: a number or the name of a constant.
     pub fn arrayLen(s: *Sema, m: u32, e: *const ast.Expr) ?u32 {
         var value: ?i64 = null;
-        if (e.kind == .int) value = if (e.kind.int <= std.math.maxInt(i64)) @intCast(e.kind.int) else std.math.maxInt(i64);
+        if (e.kind == .int) {
+            if (e.kind.int > max_bytes) return s.tooMany(e.span, e.kind.int);
+            value = @intCast(e.kind.int);
+        }
         if (constants.named(s, m, e)) |id| {
             const k = s.consts.items[id];
             if (e.kind == .field) {
@@ -530,11 +555,17 @@ pub const Sema = struct {
             };
         }
         const n = value orelse return s.noLength(e.span);
-        if (n < 0 or n > max_bytes) {
-            s.diags.err("TYP_ARRAY_LENGTH", e.span, "an array has 0 to {d} elements, not {d}; more fit in a `Vec`", .{ max_bytes, n });
-            return null;
-        }
+        if (n < 0 or n > max_bytes) return s.tooMany(e.span, n);
         return @intCast(n);
+    }
+
+    fn tooMany(s: *Sema, span: Span, n: anytype) ?u32 {
+        s.diags.err("TYP_ARRAY_LENGTH", span, "an array has 0 to {d} elements, not {d}; more fit in a `Vec`", .{ max_bytes, n });
+        return null;
+    }
+
+    pub fn spot(at: Span) u64 {
+        return @as(u64, at.file) << 32 | at.start;
     }
 
     pub fn noLength(s: *Sema, span: Span) ?u32 {

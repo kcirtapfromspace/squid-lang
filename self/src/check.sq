@@ -913,7 +913,11 @@ fn Ctx.pattern_kind(mut self, p: tree.Pattern, ty: i64, kind: tir.LocalKind) !al
             }
             let a = self.patterns(front, elem, kind)
             let b = self.patterns(back, elem, kind)
-            if fits { .list(a, b, more) } else { .wildcard }
+            // Without a gap there is no end to count from.
+            if !fits { return .wildcard }
+            if more { return .list(a, b, true) }
+            a.extend(b)
+            .list(a, [], false)
         }
         .variant(of, name, args) => self.variant_pattern(p.span, of, name, args, ty, kind)
         .record(name, fields, rest) => self.record_pattern(p.span, name, fields, rest, ty, kind)
@@ -1460,6 +1464,7 @@ fn Ctx.int_literal(mut self, value: u64, negative: bool, want: i64, span: tree.S
 
 fn Ctx.expr(mut self, e: tree.Expr, want: i64) !alloc !panic -> tir.Node {
     let n = self.expr_kind(e, want)
+    if self.s.types.arrays { self.s.widen_new(e.span) }
     if !self.s.types.too_big { return n }
     self.s.types.too_big = false
     self.fail("TYP_TOO_BIG", e.span, "this needs a type with more than 2,000 parts")
@@ -2188,13 +2193,24 @@ fn Ctx.method(self, ty: i64, name: str) !alloc -> Option(Method) {
     .none
 }
 
+/// What generic code asks of a trait is what the trait has, also where the type has a method of that name by itself.
+fn Ctx.trait_method(self, ty: i64, name: tree.Name) -> Option(Method) {
+    let from = self.s.by_trait.get(sema.spot(name.span))?
+    for im in self.s.impls {
+        if im.target != ty { continue }
+        for i, m in self.s.traits[im.of].methods { if im.methods[i] != 0 && sema.spot(m.decl.name.span) == from { return .some(.func(im.methods[i])) } }
+    }
+    .none
+}
+
 fn Ctx.method_call(mut self, obj: tir.Node, from: Option(tree.Expr), name: tree.Name, args: Vec(tree.Arg), want: i64, span: tree.Span) !alloc !panic -> tir.Node {
     if obj.ty == ERR || obj.ty == NEVER {
         self.look_at(args, ERR)
         return if obj.ty == NEVER { obj } else { bad(span) }
     }
-    if let .array(elem, len) = self.s.types.kind(obj.ty) && (name.text == "len" || name.text == "to_vec") { return self.array_method(obj, elem, len, name, args, span) }
-    let .some(m) = self.method(obj.ty, name.text) else {
+    let by_trait = self.trait_method(obj.ty, name)
+    if by_trait.is_none() && let .array(elem, len) = self.s.types.kind(obj.ty) && (name.text == "len" || name.text == "to_vec") { return self.array_method(obj, elem, len, name, args, span) }
+    let .some(m) = by_trait ?? self.method(obj.ty, name.text) else {
         self.s.use(name.span, .none, .value(name.text, obj.ty))
         if let .some(a) = self.s.adt_of(obj.ty) && self.s.adts[a.id].field(name.text).is_some() {
             let f = self.field_of(obj, name, name.span)
@@ -2211,6 +2227,7 @@ fn Ctx.method_call(mut self, obj: tir.Node, from: Option(tree.Expr), name: tree.
         .of_trait(t) => {
             // Only while generic code is checked by itself: with real types it is a plain function.
             self.s.use(name.span, .some(t.decl.name.span), .symbol(.traits(0)))
+            self.s.by_trait[sema.spot(name.span)] = sema.spot(t.decl.name.span)
             if args.len() + 1 != t.params.len() { return self.fail("TYP_ARITY", span, "`${name.text}` takes ${sema.count(t.params.len() - 1, "argument")}, not ${args.len()}") }
             if t.params[0].is_mut && let .some(o) = from { let _ = self.place(o) }
             for i, a in args {
@@ -2289,7 +2306,10 @@ fn Ctx.look_at_plain(mut self, args: Vec(tree.Arg)) !alloc !panic {
 fn Ctx.no_method(mut self, ty: i64, name: tree.Name) !alloc -> tir.Node { self.fail("NAM_UNKNOWN_METHOD", name.span, "${self.s.show_type(ty)} has no method `${name.text}`${self.method_hint(ty, name.text)}") }
 
 fn Ctx.method_hint(self, ty: i64, name: str) !alloc -> str {
-    if let .array(_, _) = self.s.types.kind(ty) && self.s.core_methods.contains("Vec.${name}") { return "; `.to_vec()` makes a `Vec`, which has one" }
+    if let .array(_, _) = self.s.types.kind(ty) {
+        if name == "append" { return "; an array keeps its length; `.to_vec()` makes a `Vec`, which has `push` and `extend`" }
+        if let .some(f) = self.s.core_methods.get("Vec.${name}") && self.s.fns[f].has_self { return "; `.to_vec()` makes a `Vec`, which has one" }
+    }
     if let .some(a) = self.s.adt_of(ty) {
         if a.id == self.s.option && self.method(a.args[0], name).is_some() { return "; it may be empty, look inside first: `if let .some(x) = ...`, or `??`" }
         if a.id == self.s.result && self.method(a.args[0], name).is_some() { return "; it may be an error, use `?` first" }

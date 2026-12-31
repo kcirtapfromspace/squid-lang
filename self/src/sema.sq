@@ -154,6 +154,10 @@ pub struct Sema {
     keys: Vec(Key) = []
     /// Where types stand that may have an array in them, for `check_sizes`.
     wide: Vec(Key) = []
+    /// So many types are in there already, or need no look.
+    noted: i64 = 0
+    /// Where the name of a trait's method stands in generic code, and where the trait has it. See `spot`.
+    by_trait: HashMap(i64, i64) = HashMap.new()
     sizes: HashMap(i64, Size) = HashMap.new()
     /// There was a mistake in one of them.
     bad_constants: bool = false
@@ -202,8 +206,10 @@ pub fn Sema.run(mut self) !alloc !panic {
     let before = self.diags.errors
     for i in 0..self.adts.len() { self.has_end(i) }
     if self.diags.errors > before { return }
+    for i, a in self.adts { if a.type_params.is_empty() { self.widen(self.types.get(.adt(i, [])), a.decl.name.span) } }
     for i in 0..self.traits.len() { self.resolve_trait(i) }
     for m in 0..self.modules.len() { self.resolve_fns(m) }
+    self.noted = self.types.kinds.len()
     check.all(mut self)
     if self.types.arrays { self.check_sizes() }
     self.check_lengths()
@@ -509,16 +515,38 @@ fn Sema.too_wide(mut self, t: i64) !alloc -> bool {
 /// Notes a type that may be too wide.
 pub fn Sema.widen(mut self, ty: i64, span: tree.Span) !alloc { if self.types.arrays { self.wide.push(Key { ty, span }) } }
 
-fn Sema.check_sizes(mut self) !alloc {
-    for i, a in self.adts { if a.type_params.is_empty() { self.widen(self.types.get(.adt(i, [])), a.decl.name.span) } }
-    let seen: HashSet(i64) = HashSet.new()
-    for x in self.wide {
-        if self.types.mentions(x.ty, .err) || self.types.mentions(x.ty, .param) || self.types.mentions(x.ty, .hole) || !self.too_wide(x.ty) { continue }
-        if seen.contains(x.ty) { continue }
-        seen.insert(x.ty)
-        if self.wide_inside(x.ty) { continue }
-        self.diags.err("TYP_TOO_WIDE", x.span, "${self.show_type(x.ty)} takes ${self.size_of(x.ty).bytes} bytes; with an array in it a value can have ${MAX_BYTES} at most, so use a `Vec`")
+/// Notes the types that have come up since the last time, such as those of a generic function that is called.
+pub fn Sema.widen_new(mut self, span: tree.Span) !alloc {
+    while self.noted < self.types.kinds.len() {
+        self.widen(self.noted, span)
+        self.noted += 1
     }
+}
+
+fn Sema.check_sizes(mut self) !alloc {
+    let said: HashSet(i64) = HashSet.new()
+    // First the types that stand there, then what they are made of, which may be too wide only for these arguments.
+    for x in self.wide { let _ = self.check_size(x.ty, x.span, mut said) }
+    let all = Seen {}
+    for x in self.wide {
+        let k = all.order.len()
+        let _ = all.add(x.ty)
+        while k < all.order.len() {
+            if self.check_size(all.order[k], x.span, mut said) { self.inside(all.order[k], mut all, false) }
+            k += 1
+        }
+    }
+}
+
+/// Whether what is in it may still be too wide.
+fn Sema.check_size(mut self, t: i64, span: tree.Span, mut said: HashSet(i64)) !alloc -> bool {
+    if self.types.mentions(t, .err) || self.types.mentions(t, .param) || self.types.mentions(t, .hole) { return false }
+    if !self.too_wide(t) || self.wide_inside(t) { return true }
+    if !said.contains(t) {
+        said.insert(t)
+        self.diags.err("TYP_TOO_WIDE", span, "${self.show_type(t)} takes ${self.size_of(t).bytes} bytes; with an array in it a value can have ${MAX_BYTES} at most, so use a `Vec`")
+    }
+    false
 }
 
 /// Mistakes in the constants themselves come first: they may be why one has no value.
@@ -548,7 +576,10 @@ fn Sema.wide_inside(mut self, t: i64) !alloc -> bool {
 /// The length in `[T; N]` and `[x; N]`: a number or the name of a constant.
 pub fn Sema.array_len(mut self, m: i64, e: tree.Expr) !alloc -> Option(i64) {
     let value: Option(i64) = .none
-    if let .int(v) = e.kind { value = .some(if v > 9223372036854775807 { 9223372036854775807 } else { v.wrap_i64() }) }
+    if let .int(v) = e.kind {
+        if v > MAX_BYTES.to_u64() { return self.too_many(e.span, "${v}") }
+        value = .some(v.to_i64())
+    }
     if let .some(id) = constants.named(self, m, e) {
         let k = self.consts[id]
         let at = e.span
@@ -566,12 +597,15 @@ pub fn Sema.array_len(mut self, m: i64, e: tree.Expr) !alloc -> Option(i64) {
         value = .some(x.value)
     }
     let .some(n) = value else { return self.no_length(e.span) }
-    if n < 0 || n > MAX_BYTES {
-        self.diags.err("TYP_ARRAY_LENGTH", e.span, "an array has 0 to ${MAX_BYTES} elements, not ${n}; more fit in a `Vec`")
-        return .none
-    }
-    value
+    if n < 0 || n > MAX_BYTES { self.too_many(e.span, "${n}") } else { value }
 }
+
+fn Sema.too_many(mut self, span: tree.Span, n: str) !alloc -> Option(i64) {
+    self.diags.err("TYP_ARRAY_LENGTH", span, "an array has 0 to ${MAX_BYTES} elements, not ${n}; more fit in a `Vec`")
+    .none
+}
+
+pub fn spot(at: tree.Span) -> i64 { at.file << 32 | at.start }
 
 pub fn Sema.no_length(mut self, span: tree.Span) !alloc -> Option(i64) {
     self.diags.err("TYP_ARRAY_LENGTH", span, "the length of an array is a number, or the name of a constant: `const SIZE = ...`; for one that only the running program knows there is `Vec.filled(n, x)`")

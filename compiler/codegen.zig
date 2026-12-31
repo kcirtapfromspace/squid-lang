@@ -227,6 +227,13 @@ const Gen = struct {
         return info.is_extern and std.mem.eql(u8, info.full_name, "Vec.len");
     }
 
+    /// What runs after the argument `i`: those that follow, and the checks in the places of those before it.
+    fn after(g: *Gen, args: []const tir.Arg, i: usize) []const *const Node {
+        var out: std.ArrayList(*const Node) = .empty;
+        for (args, 0..) |x, j| if (j > i or j < i and x.is_mut) out.append(g.a, x.node) catch oom();
+        return out.items;
+    }
+
     /// The text in `text[a..b]`.
     fn sliced(g: *Gen, n: *const Node) ?*const Node {
         if (n.kind != .call) return null;
@@ -1106,6 +1113,7 @@ fn root(n: *const Node) ?u32 {
         .local => |i| i,
         .field => |f| root(f.obj),
         .index => |x| root(x.obj),
+        .try_ => |t| root(t.value),
         else => null,
     };
 }
@@ -1911,7 +1919,7 @@ const Fun = struct {
                     walk(a.value, &used);
                     if (used.n == 0) {
                         const parts = a.value.kind.interp;
-                        const vals = f.partValues(parts);
+                        const vals = f.partValues(parts, a.target);
                         const to = f.temp();
                         f.line("SqStr *{s} = {s};", .{ to, f.address(place, ty) });
                         f.append(to, parts, vals);
@@ -1928,6 +1936,7 @@ const Fun = struct {
                 }
                 if (a.op) |op| {
                     if (ty == .str) {
+                        v = f.steady(a.value, v, &.{a.target});
                         // `s += s[1..3]`: the text added may live in the buffer that grows.
                         if (!v.owned and a.value.kind != .str and g.holder(a.value) != null and g.holder(a.value) == root(a.target)) v = f.keep(v);
                         f.line("sq_str_append({s}, {s});", .{ f.address(place, ty), v.code });
@@ -2433,7 +2442,7 @@ const Fun = struct {
                 return plain(n.ty, g.fmt("sq_to_{s}_{s}({s}, {s})", .{ @tagName(n.ty), suffix, v.code, f.site(n.span) }));
             },
             .interp => |parts| {
-                const vals = f.partValues(parts);
+                const vals = f.partValues(parts, null);
                 const t = f.temp();
                 var room: usize = 0;
                 var more: Buf = .empty;
@@ -2583,12 +2592,13 @@ const Fun = struct {
         return t;
     }
 
-    fn partValues(f: *Fun, parts: []const tir.Part) []const Val {
+    fn partValues(f: *Fun, parts: []const tir.Part, last: ?*const Node) []const Val {
         const g = f.g;
         const vals = g.a.alloc(Val, parts.len) catch oom();
         for (parts, vals, 0..) |p, *v, i| if (p == .node) {
             var later: std.ArrayList(*const Node) = .empty;
             for (parts[i + 1 ..]) |q| if (q == .node) later.append(g.a, q.node) catch oom();
+            if (last) |x| later.append(g.a, x) catch oom();
             v.* = f.steady(p.node, f.expr(p.node), later.items);
         };
         return vals;
@@ -2760,8 +2770,7 @@ const Fun = struct {
         const out = g.a.alloc([]const u8, args.len) catch oom();
         for (args, places, out, 0..) |a, *p, *o, i| {
             p.* = null;
-            const later = g.a.alloc(*const Node, args.len - i - 1) catch oom();
-            for (args[i + 1 ..], later) |x, *y| y.* = x.node;
+            const later = g.after(args, i);
             if (a.is_mut) {
                 p.* = f.prepare(a.node, later);
                 continue;
@@ -2808,7 +2817,7 @@ const Fun = struct {
                 if (!ty.isInt() and ty != .str and ty != .bool_ and ty != .f64) break :direct;
             };
             // Force even deferred checked expressions before taking stdout's lock.
-            const vals = f.partValues(parts);
+            const vals = f.partValues(parts, null);
             var lines: Buf = .empty;
             const b = f.temp();
             for (parts, vals) |p, v| switch (p) {
@@ -2996,8 +3005,7 @@ const Fun = struct {
         const given = g.a.alloc(Val, args.len) catch oom();
         for (args, 0..) |a, i| {
             places[i] = null;
-            const later = g.a.alloc(*const Node, args.len - i - 1) catch oom();
-            for (args[i + 1 ..], later) |x, *y| y.* = x.node;
+            const later = g.after(args, i);
             if (a.is_mut) {
                 places[i] = f.prepare(a.node, later);
                 continue;
