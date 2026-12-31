@@ -140,7 +140,17 @@ static const char *sq_symbol(SqSymbols *s, uintptr_t pc, char *buf) {
 #endif
 
 #if defined(__APPLE__) || (defined(__linux__) && defined(__LP64__))
+#ifdef SQ_TRACE_HOOK
+// Install before starting threads. The callback must be signal-safe.
+const char *(*sq_frame_hook)(uintptr_t) = NULL;
+#endif
 static const char *sq_frame_name(SqSymbols *s, uintptr_t pc) {
+#ifdef SQ_TRACE_HOOK
+    if (sq_frame_hook) {
+        const char *name = sq_frame_hook(pc);
+        if (name) return name;
+    }
+#endif
     char buf[256];
     const char *sym = sq_symbol(s, pc, buf);
     if (!sym) return NULL;

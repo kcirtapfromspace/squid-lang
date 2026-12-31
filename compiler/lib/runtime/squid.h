@@ -23,6 +23,9 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#ifdef SQ_TRACE_HOOK
+extern const char *(*sq_frame_hook)(uintptr_t);
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -641,7 +644,12 @@ void sq_unlock(SqLock *l);
 /// The start of a `Mutex`; the value it guards follows.
 typedef struct {
     SqHandle h;
+#ifdef SQ_RUNNER
+    // The native reader gives the lock 112 bytes regardless of libc.
+    union { SqLock lock; unsigned char storage[112]; };
+#else
     SqLock lock;
+#endif
     const SqType *type;
     char value[] __attribute__((aligned(16)));
 } SqMutex;

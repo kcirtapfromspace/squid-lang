@@ -1,0 +1,45 @@
+//! Wire format for runtime/runner.c. Lengths and offsets are little-endian
+//! words. Page padding is implicit. An outside index of -1 denotes the image.
+import "std/bytes"
+import "./native_ir" as ir
+import "./native_version"
+
+fn put(mut out: Vec(u8), n: i64) !alloc { bytes.put_u64_le(mut out, n.wrap_u64()) }
+fn string(mut out: Vec(u8), s: str) !alloc {
+    put(mut out, s.len())
+    out.extend(s.bytes())
+}
+
+/// Serialize a development image for the native runner.
+pub fn write(b: ir.Blob) !alloc -> Vec(u8) {
+    serialize(b, "SQARM001")
+}
+
+pub fn write_linux(b: ir.Blob) !alloc -> Vec(u8) {
+    serialize(b, "SQLNX001")
+}
+
+pub fn write_x64(b: ir.Blob) !alloc -> Vec(u8) {
+    serialize(b, "SQX64001")
+}
+
+fn serialize(b: ir.Blob, magic: str) !alloc -> Vec(u8) {
+    let out = magic.bytes()
+    for n in [b.code.len(), b.constants.len(), b.data.len(), b.imports.len(), b.fixes.len(), b.names.len(), b.init, b.main] { put(mut out, n) }
+    out.extend(b.code)
+    out.extend(b.constants)
+    out.extend(b.data)
+    for name in b.imports { string(mut out, name) }
+    for f in b.fixes {
+        put(mut out, f.at)
+        put(mut out, f.outside ?? -1)
+        put(mut out, f.plus)
+    }
+    for n in b.names {
+        put(mut out, n.from)
+        put(mut out, n.to)
+        string(mut out, n.name)
+    }
+    put(mut out, native_version.ABI)
+    out
+}

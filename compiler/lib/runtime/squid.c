@@ -184,11 +184,11 @@ void *sq_block_new(SqPool *p, size_t k) {
     return sq_alloc((k + 1) * 16);
 }
 #else
-#if defined(SQ_LEAKS) && !defined(__wasm__)
+#if defined(SQ_LEAKS) && !defined(__wasm__) && !defined(SQ_RUNNER)
 size_t __sanitizer_get_allocated_size(const volatile void *);
 #endif
 void sq_block_free(void *p, size_t n SQ_UNUSED) {
-#if defined(SQ_LEAKS) && !defined(__wasm__)
+#if defined(SQ_LEAKS) && !defined(__wasm__) && !defined(SQ_RUNNER)
     if (__sanitizer_get_allocated_size(p) != n) sq_trap(0, "a block is freed with another size than it was made with; this is a fault in Squid");
 #endif
     free(p);
@@ -1927,7 +1927,7 @@ static void sq_on_fault(int sig, siginfo_t *info SQ_UNUSED, void *ctx SQ_UNUSED)
 /// Each thread needs a stack of its own for reporting that its real one is full.
 static void *sq_guard_stack(void) {
     sq_profile_thread();
-#ifdef SQ_LEAKS
+#if defined(SQ_LEAKS) && !defined(SQ_RUNNER)
     return 0; // The address sanitizer has its own.
 #endif
     stack_t st = {.ss_sp = sq_alloc(65536), .ss_size = 65536};
@@ -1968,11 +1968,17 @@ void sq_test_fail(SqStr msg) {
 int sq_run_tests(const SqTest *tests, int n) {
     for (int i = 0; i < n; i++) if (tests[i].source) return sq_samples(tests,n);
     if (sq_argc > 1) return sq_samples(tests,n);
-    typedef struct { pid_t pid; int out; double start, end; int status; } Run;
+    typedef struct { pid_t pid; int out; double start, end; int status; bool timed_out; } Run;
     Run *r = calloc((size_t)n + 1, sizeof *r);
     long jobs = sysconf(_SC_NPROCESSORS_ONLN);
     if (jobs > 4) jobs = 4;
     if (jobs < 1) jobs = 1;
+    // Preserve the ordinary harness's unlimited wait unless requested.
+    const char *limit = getenv("SQ_TEST_TIMEOUT_MS");
+    double seconds = limit ? strtod(limit, NULL) / 1000 : 0;
+#ifdef SQ_RUNNER
+    if (!(seconds > 0)) seconds = 60;
+#endif
     int started = 0, running = 0, failed = 0;
     double begin = sq_seconds();
     while (started < n || running > 0) {
@@ -2000,7 +2006,19 @@ int sq_run_tests(const SqTest *tests, int n) {
             running++;
         }
         int status = 1 << 8; // For those that did not start: once no child is left, `p` is -1 too.
-        pid_t p = waitpid(-1, &status, 0);
+        pid_t p = waitpid(-1, &status, seconds > 0 ? WNOHANG : 0);
+        if (p < 0 && errno == EINTR) continue;
+        if (!p) {
+            double now = sq_seconds();
+            for (int i = 0; i < started; i++) {
+                if (r[i].pid > 0 && !r[i].timed_out && now - r[i].start >= seconds) {
+                    r[i].timed_out = true;
+                    kill(r[i].pid, SIGKILL);
+                }
+            }
+            usleep(1000);
+            continue;
+        }
         for (int i = 0; i < started; i++)
             if (r[i].pid == p) {
                 r[i].pid = 0;
@@ -2012,7 +2030,7 @@ int sq_run_tests(const SqTest *tests, int n) {
     for (int i = 0; i < n; i++) {
         bool ok = WIFEXITED(r[i].status) && WEXITSTATUS(r[i].status) == 0;
         printf("%s %s (%.0f ms)\n", ok ? "ok  " : "FAIL", tests[i].name, (r[i].end - r[i].start) * 1000);
-        if (ok) continue;
+        if (ok) { close(r[i].out); continue; }
         failed++;
         printf("     %s\n", tests[i].at);
         fflush(stdout);
@@ -2027,7 +2045,9 @@ int sq_run_tests(const SqTest *tests, int n) {
                 fresh = buf[j] == '\n';
             }
         if (!fresh) putchar('\n');
-        if (WIFSIGNALED(r[i].status)) printf("     | killed by signal %d\n", WTERMSIG(r[i].status));
+        close(r[i].out);
+        if (r[i].timed_out) printf("     | timed out\n");
+        else if (WIFSIGNALED(r[i].status)) printf("     | killed by signal %d\n", WTERMSIG(r[i].status));
     }
     printf("%d passed, %d failed (%.2f s)\n", n - failed, failed, sq_seconds() - begin);
     fflush(stdout);

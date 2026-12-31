@@ -1,0 +1,19 @@
+//! Compiler subprocess. Exit 8 requests the ordinary C backend.
+import "std/io"
+import "std/proc"
+import "./host"
+import "./native_arm64" as arm
+import "./native_blob" as blob
+import "./native_lower" as lower
+import "./native_read" as reader
+import "./native_x64" as intel
+
+fn main() !io !proc !alloc !panic {
+    let text = io.read_all()
+    let .some(at) = text.find("\n// types\n") else { proc.exit(8) }
+    let .ok(m) = lower.lower(reader.read(text[at..])) else { proc.exit(8) }
+    for name in m.imports { if !host.IMPORTS.contains(name) { proc.exit(8) } }
+    let .ok(b) = (if host.X64 { intel.emit(m) } else { arm.emit_for(m, host.APPLE) }) else { proc.exit(8) }
+    let image = if host.X64 { blob.write_x64(b) } else if host.APPLE { blob.write(b) } else { blob.write_linux(b) }
+    if !io.write_pipe(image) { proc.exit(1) }
+}

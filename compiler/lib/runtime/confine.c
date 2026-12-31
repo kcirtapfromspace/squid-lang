@@ -11,7 +11,11 @@
 #endif
 
 enum { SQ_MAY_FILES = 1, SQ_MAY_NET = 2, SQ_MAY_PROGRAMS = 4, SQ_MAY_LOCAL = 8, SQ_MAY_SIGNAL = 16, SQ_HAS_C = 32 };
+#ifdef SQ_RUNNER
+static uint32_t sq_may;
+#else
 extern const uint32_t sq_may;
+#endif
 /// How far it went: 0 nothing, 1 the calls, 2 the folders too.
 static int sq_confined;
 static const char *sq_confine_why = "this system has no way to do it";
@@ -118,6 +122,15 @@ static void sq_confine_now(char **env) {
     sq_op(SQ_LOAD, 0, 0, 0);
     sq_op(SQ_OVER, SQ_LAST_CALL, 0, 1);
     sq_op(SQ_ANSWER, SQ_REFUSE(ENOSYS), 0, 0);
+#ifdef SQ_RUNNER
+    // The loader has finished all executable mappings.
+    sq_refuse_bits(SYS_mmap, 2, PROT_EXEC, EPERM);
+    sq_refuse_bits(SYS_mprotect, 2, PROT_EXEC, EPERM);
+#ifdef SYS_pkey_mprotect
+    sq_refuse_bits(SYS_pkey_mprotect, 2, PROT_EXEC, EPERM);
+#endif
+    sq_refuse_bits(SYS_shmat, 2, 0100000 /* SHM_EXEC */, EPERM);
+#endif
     // Another program, another process, a second way to do any call (io_uring), and what only an administrator needs.
     SQ_REFUSE_ALL(SYS_execve, SYS_execveat, SYS_ptrace, SYS_process_vm_readv, SYS_process_vm_writev, SYS_kcmp, 438 /* pidfd_getfd */,
         425, 426, 427 /* io_uring */, SYS_bpf, SYS_perf_event_open, SQ_USERFAULTFD,
@@ -175,15 +188,17 @@ static void sq_confine_now(char **env) {
     if (!folders) sq_confine_why = "the kernel has no Landlock, so the program can read files";
 }
 
+#ifndef SQ_RUNNER
 // Before `main`, and before the start code of any library that is linked. musl does not do that; there `main` begins with it.
 static void sq_confine_first(int argc SQ_UNUSED, char **argv SQ_UNUSED, char **env) { if (!(sq_may & SQ_MAY_PROGRAMS)) sq_confine_now(env); }
 __attribute__((used, section(".preinit_array"))) static void (*const sq_confine_early)(int, char **, char **) = sq_confine_first;
+#endif
 
 #elif defined(__APPLE__)
 extern int sandbox_init(const char *profile, uint64_t flags, char **error);
 
 static void sq_confine_now(char **env) {
-#ifndef SQ_CONFINED
+#if !defined(SQ_CONFINED) && !defined(SQ_RUNNER)
     // It takes about 3.5 ms here, twice as long as starting an empty program. Where all of the code is Squid, the compiler has checked it.
     if (!(sq_may & SQ_HAS_C)) { sq_confine_why = "all of it is Squid, which the compiler has checked"; return; }
 #endif
@@ -226,6 +241,12 @@ __attribute__((noinline)) void sq_confine(void) {
     else sq_confine_now(environ);
 #ifdef SQ_CONFINED
     if (sq_confined < 2) { fprintf(stderr, "error: this program was built to run confined only, and it cannot be: %s\n", sq_confine_why); _exit(1); }
+#endif
+#ifdef SQ_RUNNER
+    if (!sq_confined && !programs) {
+        fprintf(stderr, "native runner: confinement failed: %s\n", sq_confine_why);
+        _exit(126);
+    }
 #endif
     const char *ask = getenv("SQUID_CONFINED");
     if (!ask || !*ask) return;

@@ -178,7 +178,7 @@ fn App.report(self, mut d: diag.Diags) !alloc !io !proc {
     if d.errors > 0 { proc.exit(1) }
 }
 
-struct C { code: str, libs: Vec(str), names: HashMap(str, codegen.Name) }
+struct C { code: str, may: i64, libs: Vec(str), names: HashMap(str, codegen.Name) }
 
 fn c_code(mut s: sema.Sema, options: codegen.Options) !alloc !panic -> C {
     let out = codegen.generate(mut s, options)
@@ -203,7 +203,7 @@ fn c_code(mut s: sema.Sema, options: codegen.Options) !alloc !panic -> C {
     if libs.contains("curl") { code += no_include(library.runtime("tls.c").unwrap()) }
     code += modules
     code += out.code
-    C { code, libs, names }
+    C { code, libs, names, may: out.may }
 }
 
 fn no_include(c: str) -> str {
@@ -211,10 +211,34 @@ fn no_include(c: str) -> str {
     if let .some(i) = c.find(line) { c[i + line.len()..] } else { c }
 }
 
+// Optional while the reader and the machine backends live in separate trees.
+// Only compiler output goes to the encoder. Its response is never a policy.
+fn App.machine(self, c: C, cache: str, tests: bool) !alloc !env !fs !io !proc {
+    let .some(dir) = env.get("SQUID_NATIVE_TOOLS") else { return }
+    if self.target != .native || self.sanitize || self.thread_sanitize || self.confined || self.unconfined || !c.libs.is_empty() { return }
+    let cmd = proc.Command { program: path.join(dir, "emit"), input: c.code }
+    let result = match cmd.run() {
+        .ok(r) => r
+        .err(e) => fatal(process_error(e))
+    }
+    if result.code == 8 { return } // Unsupported input goes through the ordinary C pipeline.
+    if result.code != 0 || result.out.is_empty() { fatal("native encoder failed: ${str.from_utf8_lossy(result.err)}") }
+    let image = path.join(cache, "native-${proc.pid()}.bin")
+    make_dir(cache)
+    ensure(fs.write_atomic(image, result.out))
+    let runner = path.join(dir, if tests { "test-runner" } else { "runner" })
+    let args = [path.join(dir, "launch"), runner, image, "${c.may}"]
+    args.extend(self.rest)
+    let error = proc.replace(args)
+    let _ = fs.remove(image)
+    fatal(process_error(error))
+}
+
 fn App.compile(mut self, mut f: Program, options: codegen.Options) !alloc !env !fs !io !panic !proc -> str {
     let opts = options
     opts.target = self.target
     let c = c_code(mut f.s, opts)
+    if !opts.lines && !self.release { self.machine(c, f.p.cache, opts.tests) }
     self.names = c.names
     let cc = ""
     let flags: Vec(str) = []
