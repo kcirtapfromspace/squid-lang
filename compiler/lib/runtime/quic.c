@@ -353,13 +353,14 @@ static bool quic_step(QuicPort *q, QuicConn *c, int64_t now, bool stop) {
                 continue;
             }
             *p = t->next;
-            quic_stream_free(t);
             q->did |= open >= QUIC_STREAMS;
+            open -= !t->side;
+            quic_stream_free(t);
         }
         int64_t asks = 0;
         bool look = stop || now >= c->deadline;
-        // What is under way is none of its business any more, but the connection is not idle.
-        if (look && c->used) quic_tell(q, QUIC_WINDOW, 0, 0, 0);
+        // What is under way, in either direction, is none of its business any more, but the connection is not idle.
+        if (look && open) quic_tell(q, QUIC_WINDOW, 0, 0, 0);
         pthread_mutex_lock(&m->lock);
         if (sq_vec_len(q->in)) m->over = mux_feed(m, q->in, now, &asks) < 0;
         if (asks) {

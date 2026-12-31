@@ -771,6 +771,28 @@ def refused(root):
         assert r.returncode == 1 and b"HTTP/3: Address already in use" in r.stderr, r
 
 
+def own_client(root, port):
+    """`http3: true` in a request. As in http2.py, this needs a system that is thrown away afterwards."""
+    bundle = Path("/etc/ssl/certs/ca-certificates.crt")
+    if not Path("/run/.containerenv").exists() or not bundle.exists(): return print("left out: our own client, which needs a system that trusts the test's authority", flush=True)
+    text = bundle.read_text()
+    bundle.write_text(text + (root / "root-only.pem").read_text())
+    (root / "client.sq").write_text(f"""
+import "std/http"
+
+fn main() !io !net !alloc !panic {{
+    let r = http.send(http.Request {{ url: "https://127.0.0.1:{port}/echo", method: "POST", body: "x".repeat(300000).bytes(), http3: true }}).unwrap()
+    print("${{r.version}} ${{r.body.len()}}")
+}}
+""")
+    try:
+        out = subprocess.run([https.SQUIDC, "run", root / "client.sq"], capture_output=True, text=True, timeout=60)
+        can = "3" if "HTTP3" in subprocess.run(["curl", "-V"], capture_output=True, text=True).stdout else "2"
+        assert out.stdout == f"{can} 300000\n", out
+    finally: bundle.write_text(text)
+    print("ok our own client", flush=True)
+
+
 async def with_aioquic(root, port):
     """Another implementation of all of it, from QUIC up."""
     from aioquic.asyncio.client import connect
@@ -860,7 +882,9 @@ def main():
         replaced(root)
         release = https.build(root, SERVER, "release", "--release")
         attacks(release, root)
-        with https.running(release, 4, root) as (_, port): tools(root, port)
+        with https.running(release, 4, root) as (_, port):
+            tools(root, port)
+            own_client(root, port)
         for flags in [SAN, ["--sanitize=thread"]][:1 if http_stress.THREAD or "--quick" in sys.argv else 2]:
             binary = https.build(root, SERVER, "server", *flags)
             with https.running(binary, 4, root, "-") as (_, port): network(port)

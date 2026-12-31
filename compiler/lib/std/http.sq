@@ -17,6 +17,9 @@ pub struct Request {
     timeout: f64 = 30.0
     follow: bool = true
     max_bytes: i64 = 67108864
+    /// Tries HTTP/3 too, if the libcurl of the system can do that and nothing limits the network of the program. Whatever the server
+    /// answers first is used; `Response.version` says what it was.
+    http3: bool = false
 }
 
 /// Transport errors have status zero.
@@ -73,7 +76,7 @@ pub fn send(req: Request) !net !alloc -> Result(Response, HttpError) {
     let fields: Vec(Header) = []
     let data: Vec(u8) = []
     let message = ""
-    let version = 11
+    let version = if req.http3 { 30 } else { 11 }
     let status = _send(req.url, req.method, req.headers, req.body, req.timeout, req.follow, req.max_bytes, mut fields, mut data, mut message, mut version)
     if status == 0 { return .err(HttpError { message }) }
     .ok(Response { status, headers: fields, body: data, version: _version(version) })

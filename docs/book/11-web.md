@@ -93,6 +93,36 @@ how long a body may stand still in either direction, and `max_body` how large on
 
 `http.get` and `http.send` use HTTP/2 over HTTPS when the server can, and `res.version` says so.
 
+## HTTP/3
+
+HTTP/3 runs over UDP. A phone that goes from one mast to the next and loses a few packets waits only for the answer that they belonged to,
+and not for all of them; on a good line it is no faster. It is off until you ask for it, next to a certificate:
+
+```squid
+import "std/fs"
+import "std/http"
+
+fn main() !fs !net !alloc -> Result(unit) {
+    let certificate = http.certificate(fs.read_text("fullchain.pem")?, fs.read_text("privkey.pem")?)?
+    let server = http.Server { port: 443, certificate: .some(certificate), http3: true }
+    .ok(http.serve(server, |req| http.text(200, "hello over HTTP/${req.version}\n"))?)
+}
+```
+
+The server then also listens at the same port of UDP, which a firewall has to let through. Browsers come over HTTP/2 first: every answer has a field
+`Alt-Svc` that tells them of HTTP/3, for a day, unless your handler sets that field itself. The handler, streams and limits are the same as in HTTP/2, and
+`req.version` is `"3"`. WebSockets stay with HTTP/1.1.
+
+- QUIC, which is below HTTP/3, comes from OpenSSL 3.5 or newer where the program runs (Debian 13, Homebrew; not Ubuntu 24.04). With an older one the server does not
+  start and says why. So it does in a program whose [`[limits]`](../confinement.md) or `limits.network` name ports, as one UDP socket can send to every address.
+- A new client is asked first whether it can be reached where it says it is, so nobody can direct our answers at somebody else. That costs one more turn at the start.
+- Nothing is taken from the first packet of a client that was here before ("0-RTT"), as somebody could send a copy of it.
+- A client whose address changes in the middle has to connect again: OpenSSL 3.5 does not follow it.
+- One thread sees to all connections of HTTP/3. Many small answers and large downloads take several times as much processor time as with HTTP/2, which leaves
+  most of that work to the kernel.
+
+`http.Request { url, http3: true }` tries it from the other side, if the libcurl of the system can do that; the one that comes with macOS cannot, and goes on with HTTP/2.
+
 ## JSON structs and shared state
 
 `json.decode<T>` reads JSON into a struct, applying field defaults for omitted keys, `.none` for omitted `Option`

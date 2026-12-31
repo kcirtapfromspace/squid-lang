@@ -311,6 +311,17 @@ asking for something has a price, in `_h2.sq`: `PATIENCE` is what it has, and it
 request keeps its place, one of a hundred, until its handler has returned, even when the client gave it up at once. Bodies
 over 64 KB take all that they can still need from an account for the connection, or wait; so those that began can also end.
 
+HTTP/3 has the same `Conn`. QUIC is OpenSSL's, and `quic.c` looks at its streams and speaks to Squid in frames like those of HTTP/2: DATA
+with what came on a stream, WINDOW with how much more may come or go. `_h3.sq` finds the frames of HTTP/3 in that, `_qpack.sq` the heads, and a request is
+then what it is in `_h2.sq`, with the same limits, answers and writers. We offer no table for heads, so no stream ever waits for one. One thread, for all
+connections, calls OpenSSL; handlers run where those of HTTP/2 do and ring a bell when they have something. The functions are looked up while the
+program runs (`dlsym`), so that a program that was built with an older OpenSSL, or runs with one, can say what is missing.
+
+OpenSSL keeps what is under way until the client has it, so `quic.c` decides how much that is: 448 KB for a stream, and 1 MB for a connection, shared by those
+that have much to send. It gives a client room for another stream as soon as we take one, not when that one is over; so we take a hundred, and the rest waits.
+A stream that nobody wants to read may only be let go once the client has stopped sending, or what it still sends is missing for ever from the room of its connection.
+So up to 1 MB of that is read and forgotten, and after that the connection says goodbye when its requests are done.
+
 A Close goes out after the message that is on its way, and before anything else. From then on nobody waits to
 send, and `receive` waits `ping_timeout` for the answer (30 s in a client). Two things start that time again:
 bytes of a message, and the other side still taking what was sent before the Close. Pings and empty parts of a
@@ -349,6 +360,7 @@ becomes a JavaScript error and ends the instance, because its memory may be half
 | `docs.py` | the whole programs in `README.md` and `docs/guide.md`, and `examples/` |
 | `http_stress.py` | the server under load, with broken and slow clients, and when it stops |
 | `http2.py` | HTTP/2: what the rules say, what an attacker would try, random frames, and other people's clients |
+| `http3.py` | the same for HTTP/3, with a client made of OpenSSL (`quic.py`), and over a network that loses packets; needs OpenSSL 3.5 |
 | `https.py` | the same server with a certificate: the cases of `http_stress.py` and `ws.py` over TLS, and handshakes that go wrong |
 | `debug.py` | sessions with `squidc debug` from a pipe, a terminal and an editor; the programs of `tests/run` do not notice it |
 | `profile.py` | `squidc profile` names the function and the line that a program was made to be slow in |

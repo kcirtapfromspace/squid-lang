@@ -307,8 +307,19 @@ WebAssembly has no `http`, `ws`, `net`, `sqlite`, `postgres`, `gzip`, `proc`, ta
 `--target web` there are none, waiting blocks the page, and calls go only as deep as the browser allows. The
 last digit of `exp`, `tan` and the like may differ from one system to another, here as elsewhere.
 
-The server speaks HTTP/1.1 and HTTP/2, as the client asks; the handler is the same. For HTTPS, give the server a certificate: `http.Server { port: 443, certificate: .some(http.certificate(chain, key)?) }`, both as PEM text.
+The server speaks HTTP/1.1 and HTTP/2, as the client asks; the handler is the same. For HTTPS, give the server a certificate, as PEM text. `http3: true` adds HTTP/3, with OpenSSL 3.5 or newer.
 [More in the book](book/11-web.md#https).
+
+```squid
+import "std/fs"
+import "std/http"
+
+fn main() !fs !net !alloc -> Result(unit) {
+    let certificate = http.certificate(fs.read_text("fullchain.pem")?, fs.read_text("privkey.pem")?)?
+    let server = http.Server { port: 443, certificate: .some(certificate), http3: true }
+    .ok(http.serve(server, |req| http.text(200, "hello over HTTP/${req.version}\n"))?)
+}
+```
 
 A service with most of it:
 

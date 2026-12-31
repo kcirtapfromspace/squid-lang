@@ -120,6 +120,7 @@ If `write` is not everything, nobody in the program can change modes, owners, ti
 - What is asked for by name has to be named by name. `"localhost:5432"` does not open `127.0.0.1`. A redirect to a host that is not named fails. To listen, a program names an address or `localhost`.
 - It is TCP alone, and only through `std/net`, `std/http`, `std/ws` and `std/postgres`. **Other C code gets no connection**, and neither does a program that is started. On Linux, C code loses all but TCP already
   at the start of a program that calls `limits.network` later. A proxy that the environment names is not used, and sockets with a path are closed.
+- **HTTP/3** is not there: it needs a UDP socket, and that can send to every address. A server with `http3: true` says so and does not start.
 - **PostgreSQL on a Mac** is reached only at `localhost`, named in `squid.toml` as `"localhost:5432"`, and not in a program that calls `limits.network`. Its library opens its own connections, and `localhost` is the
   one host that the sandbox knows by name. Other C code can connect there too then. On Linux every host that is named works, up to 16 in one address of a database.
 - On a Mac, a library that does much when it is loaded can break the gate, because the system does not allow every process to be doubled. Then there are no connections.

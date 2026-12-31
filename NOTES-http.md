@@ -103,3 +103,31 @@ The suite found on the way, and these are fixed: the race of a time stamp in the
 got 64 KB every 10 ms.
 
 `tests/https.py` failed once in five runs, and it was the test: Python lets two threads into one OpenSSL connection and then crashes. Its client now goes in turns.
+
+## Step 3, HTTP/3
+
+What is in it: `std/_qpack.sq` (heads, without a table), `std/_h3.sq` (frames of HTTP/3, the client's one-way streams), `runtime/quic.c` (OpenSSL's QUIC, one thread). `_h2.sq` was cut so
+that both share requests, answers, limits and times. It is off unless `http3: true`, which needs a certificate. OpenSSL's functions for it are looked up while the program
+runs: with an OpenSSL older than 3.5 `http.listen` gives "HTTP/3 needs OpenSSL 3.5 or newer; this is …".
+
+What we learned about OpenSSL's server API, each of which costs a day if one does not know it:
+
+- Its limit for streams counts those that nobody has accepted yet, not those that are open. So `quic.c` accepts no more than a hundred at a time; before, one request in ten thousand
+  of an honest client was refused, when it sent more than a hundred at once.
+- To say that nobody wants to read a stream is only possible by freeing it, with code 0. What the client still sends on it then stays missing from the room of the whole connection. So up to
+  1 MB is read and forgotten first.
+- The settings of a connection are not those of the listener's `SSL_CTX`: modes and values are set on each accepted one. The idle time cannot be: in 3.5 it stays at 30 seconds.
+- `SSL_write_ex2` with no bytes and "that was all" does nothing; `SSL_stream_conclude` does it.
+- A failed handshake must be kept until its time is over. If it is freed at once, each packet that still comes begins a new connection that cannot succeed, thousands a second. OpenSSL 3.5
+  also does not always tell the client why.
+- It answers to the old address when a client's changes (no migration). The client has to connect again.
+- It checks addresses with a Retry before anything else, and does no 0-RTT, by default. Both stay so.
+
+Decided:
+
+- **No 0-RTT.** The first packets can be sent again by anybody who has seen them, and the server cannot know whether a handler minds.
+- **No table for heads.** Answers name what is in the static table and send the rest as it is. So no stream waits for another, which is the point of HTTP/3, and an attack less exists ("blocked streams").
+- **1 MB under way for a connection**, shared by those that have much to send, 448 KB for one alone. Without it, OpenSSL keeps all that it is given: 20 clients that took nothing made 950 MB; now about 110 to 160 MB.
+- **A program with a limited network has no HTTP/3** and says so at its start. The gate could open the UDP socket and hand it over, but that one socket can send to every address, so a program that may only
+  listen could send anything anywhere. No rule of the kernel was changed for it. The same holds for a program that calls `limits.network` later.
+- **The client**: `http.Request.http3`, for a libcurl that can. The one of macOS cannot, that of Debian 13 can. Off by default: UDP is blocked in many networks, and libcurl then waits a little before it goes on with HTTP/2.

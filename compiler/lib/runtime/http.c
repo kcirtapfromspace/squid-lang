@@ -203,6 +203,10 @@ static int64_t sqx_http__send(SqStr url, SqStr method, SqVec *headers, SqVec *bo
             HTTP_SET(POSTREDIR, (long)(CURL_REDIR_POST_301 | CURL_REDIR_POST_302));
         }
     }
+    // Without it, libcurl goes on as if nobody had asked. The gate opens no socket for it.
+    if (*version == 30 && !strncasecmp(u, "https://", 8) && !sq_gated() && curl_version_info(CURLVERSION_NOW)->features & CURL_VERSION_HTTP3)
+        HTTP_SET(HTTP_VERSION, (long)CURL_HTTP_VERSION_3);
+    *version = 11;
 #undef HTTP_SET
     TlsGate gate;
     rc = tls_gate(&gate, c, NULL, ms);
