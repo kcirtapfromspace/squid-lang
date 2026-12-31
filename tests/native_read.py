@@ -192,7 +192,7 @@ def suite(name, jobs, random_args):
     if name == "threads":
         # A struct of 256 KB there: clang works on the copies of its bytes for minutes if it is to optimise them.
         env["SQUID_CFLAGS"] = "-O0"
-    if name in ("std", "fuzz") and os.environ.get("NATIVE_STEP") == "ir":
+    if name in ("std", "fuzz", "libs_packing") and os.environ.get("NATIVE_STEP") == "ir":
         # Thousands of variables and blocks in one function, and the sanitizers on top.
         env["SQUID_CFLAGS"] = "-O0"
     start = time.time()
