@@ -264,6 +264,30 @@ fn main() !io !panic { print(Tree { depth: 4211 }.visit()) }
                            env=dict(ENV, SQUID_CFLAGS="-O0"), timeout=30)
     check("recursive trace", trace.returncode == 134 and trace.stderr.splitlines()[1:] == [
         "  in walk", "  from walk (4,211 times)", "  from Tree.visit", "  from main"], trace.stderr)
+    # `pick` is put into both callers, and its two ends are alike. The linker of a Mac made one of them, and the trace named both callers.
+    (tmp / "alike.sq").write_text("""import "std/env"
+fn pick(xs: Vec(i64), i: i64) -> i64 { xs[i + 1] }
+fn alpha(xs: Vec(i64), i: i64) -> i64 {
+    let s = 0
+    for k in 0..xs.len() { s += xs[k] * pick(xs, i) }
+    s
+}
+fn beta(xs: Vec(i64), i: i64) -> i64 {
+    let s = 1
+    for k in 0..xs.len() { s = s * 3 % 1000003 + pick(xs, i) }
+    s
+}
+fn main() !alloc !env !io {
+    let n = env.args().len()
+    let xs = [1, 2, 3 + n]
+    for k in 0..3 { print(alpha(xs, k - 1) + beta(xs, k - 1)) }
+    if n == 1 { for k in 0..5 { print(beta(xs, k)) } } else { for k in 0..5 { print(alpha(xs, k)) } }
+}
+""")
+    squidc("build", "alike.sq", "-o", "alike", cwd=tmp)
+    for args, right in ((["x"], "beta"), (["x", "y"], "alpha")):
+        trace = subprocess.run([tmp / "alike", *args], capture_output=True, text=True, timeout=30).stderr
+        check(f"a trace of {right}", trace.splitlines()[1:] in (["  in pick", f"  from {right}", "  from main"], ["  in pick", "  from main"]), trace) # A C compiler may put the caller into `main`.
     (tmp / "failing.sq").write_text('test "one" { assert_eq(1 + 1, 3) }\ntest "two" { assert(true) }\n')
     out = squidc("test", "failing.sq", cwd=tmp, want=1)
     check("a failing test", "FAIL one" in out and "found:  2" in out and "1 passed, 1 failed" in out, out)

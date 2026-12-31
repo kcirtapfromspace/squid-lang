@@ -45,9 +45,7 @@ _Static_assert(sizeof(SqStr)==24 && offsetof(SqStr,len)==16 && sizeof(SqHdr)==8 
 #ifdef SQ_LEAKS
 // The counting allocator replaces these with function-like macros.
 #undef sq_block
-#undef sq_block_grow
 #define sq_block sq_alloc
-#define sq_block_grow sq_realloc
 #undef free
 #define free sq_count_free
 #endif

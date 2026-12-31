@@ -248,4 +248,8 @@ keeps the processor busy, `task.cores()` reports how many threads can run at onc
 many; starting dozens more adds scheduling cost and lock waiting without finishing sooner. For work that mostly waits on
 sockets, files or timers, more threads than cores is fine, and a `Channel` with a limit keeps queued work bounded.
 
+On Linux, what a thread holds also depends on the C library. On Ubuntu 26.04 for ARM (glibc 2.43) we saw a page of 2 MB behind the memory of
+each thread. A web server with 16 threads held 39 MB there, and 11 MB when started with `GLIBC_TUNABLES=glibc.malloc.hugetlb=0`.
+Programs with a lot of data can be faster with the large pages, so measure before you set it.
+
 Next: [programs for the terminal](10-programs.md).

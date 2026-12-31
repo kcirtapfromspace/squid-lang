@@ -207,6 +207,34 @@ fn main() !io !alloc !thread {
 """
 
 
+# Each thread keeps some freed blocks for the next of their size. A text that grows must take from there as well as give.
+GROWING = """
+import "std/io"
+import "std/task"
+
+fn main() !io !alloc !panic !thread {
+    let go = task.Event.new()
+    let ready: task.Channel(i64) = task.Channel.new(64)
+    let jobs = [0; 48].to_vec().map(|_| task.spawn(|| {
+        let n = 0
+        for i in 0..20000 {
+            let s = "${i}"
+            for _ in 0..8 { s += "abcdefghij" }
+            n += s.len()
+        }
+        assert(ready.send(n))
+        assert(go.wait(60.0))
+    }))
+    let sum = 0
+    for _ in jobs { sum += ready.receive() ?? 0 }
+    eprint(sum)
+    let _ = io.read_line()
+    go.set()
+    for job in jobs { job.join() }
+}
+"""
+
+
 def memory(pid):
     """What a process holds, in MB."""
     if Path("/proc/self/status").exists(): kb = re.search(r"VmRSS:\s+(\d+)", Path(f"/proc/{pid}/status").read_text())[1]
@@ -214,15 +242,18 @@ def memory(pid):
     return int(kb) / 1024
 
 
-def many(tmp):
-    source, program = Path(tmp, "many.sq"), Path(tmp, "many")
-    source.write_text(MANY)
+def held_by(tmp, code, says, most, what):
+    source, program = Path(tmp, "held.sq"), Path(tmp, "held")
+    source.write_text(code)
     subprocess.run([SQUIDC, "build", source, "-o", program], check=True, stdout=subprocess.DEVNULL)
-    with subprocess.Popen([program], stdin=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as p:
-        assert p.stderr.readline() == "2999\n"
+    # On Ubuntu 26.04 for ARM, glibc gives each thread a page of 2 MB unless this is set. What it does is not measured here.
+    env = dict(os.environ, GLIBC_TUNABLES="glibc.malloc.hugetlb=0")
+    with subprocess.Popen([program], stdin=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env) as p:
+        assert p.stderr.readline() == says
         held = memory(p.pid)
         p.stdin.close()
-    assert p.returncode == 0 and held < 15, f"3,000 tasks that have ended hold {held:.0f} MB"
+    assert p.returncode == 0 and held < most, f"{what} hold {held:.0f} MB"
+    print(f"{what} hold {held:.1f} MB")
 
 
 def large_frame():
@@ -258,7 +289,8 @@ def main():
         groups.write_text(GROUPS)
         for flag in ["--sanitize", "--sanitize=thread"]:
             subprocess.run([SQUIDC, "run", flag, groups], check=True, timeout=30)
-        many(tmp)
+        held_by(tmp, MANY, "2999\n", 15, "3,000 tasks that have ended")
+        held_by(tmp, GROWING, "81066720\n", 8, "48 threads whose texts have grown and gone")
         for name, body in [("shared", SHARED), ("channel", CHANNEL), ("detached", DETACHED), ("stack", None)]:
             path = Path(tmp, name + ".sq")
             source = large_frame() if body is None else "fn main() !thread !alloc !panic {\n" + body + "}\n"

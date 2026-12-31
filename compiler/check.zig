@@ -1308,7 +1308,7 @@ const Ctx = struct {
                 if (std.mem.eql(u8, name, "Self") and c.self_type != .hole) return if (s.adtOf(c.self_type)) |a| .{ .adt = a.id } else .{ .builtin = .{ .name = name, .ty = c.self_type } };
                 if (types.primitives.get(name)) |t| return .{ .builtin = .{ .name = name, .ty = t } };
                 if (std.mem.eql(u8, name, "Vec") or std.mem.eql(u8, name, "HashMap")) return .{ .builtin = .{ .name = name, .ty = .hole } };
-                const sym = s.modules[c.module].names.get(name) orelse s.modules[0].names.get(name) orelse return null;
+                const sym = c.find(name) orelse return null;
                 if (sym != .adt) return null;
                 s.use(.{ .span = e.span, .def = s.symSpan(sym), .what = .{ .adt = sym.adt } });
                 return .{ .adt = sym.adt };
@@ -1324,6 +1324,16 @@ const Ctx = struct {
             },
             else => return null,
         }
+    }
+
+    /// What a name means in this file.
+    fn find(c: *Ctx, name: []const u8) ?sema.Sym {
+        return c.s.modules[c.module].names.get(name) orelse c.s.modules[0].names.get(name);
+    }
+
+    /// The core is in every file, but what it keeps to itself is not. `_from_bytes` believes that the bytes are UTF-8.
+    fn closed(c: *Ctx, name: ast.Name, sym: sema.Sym) void {
+        if (c.module != 0 and std.mem.startsWith(u8, name.text, "_") and c.s.modules[c.module].names.get(name.text) == null and !c.s.isPub(sym)) c.private(name, 0);
     }
 
     fn private(c: *Ctx, name: ast.Name, module: u32) void {
@@ -1449,7 +1459,10 @@ const Ctx = struct {
                     s.use(.{ .span = e.span, .def = l.span, .what = .{ .value = .{ .name = name, .ty = l.ty } } });
                     return c.node(l.ty, e.span, .{ .local = id });
                 }
-                if (s.modules[c.module].names.get(name) orelse s.modules[0].names.get(name)) |sym| return c.symbol(sym, e.span);
+                if (c.find(name)) |sym| {
+                    c.closed(.{ .text = name, .span = e.span }, sym);
+                    return c.symbol(sym, e.span);
+                }
                 if (s.modules[c.module].imports.getPtr(name)) |im| {
                     im.used = true;
                     return c.fail("NAM_MODULE_AS_VALUE", e.span, "`{s}` is a module; use something in it: `{s}.name`", .{ name, name });
@@ -2095,11 +2108,12 @@ const Ctx = struct {
         const s = c.s;
         switch (callee.kind) {
             .ident => |name| if (!c.hasLocal(name)) {
-                const sym = s.modules[c.module].names.get(name) orelse s.modules[0].names.get(name) orelse {
+                const sym = c.find(name) orelse {
                     for (args) |a| _ = c.expr(a.expr, .hole);
                     if (types.primitives.has(name)) return c.fail("NAM_TYPE_AS_VALUE", callee.span, "convert a number with a method: `x.to_{s}()`", .{name});
                     return c.unknown(name, callee.span);
                 };
+                c.closed(.{ .text = name, .span = callee.span }, sym);
                 if (sym == .fn_) {
                     s.use(.{ .span = callee.span, .def = s.symSpan(sym), .what = .{ .fn_ = sym.fn_ } });
                     return c.callFn(sym.fn_, null, args, want, callee.span, span);

@@ -40,8 +40,16 @@ fn main() !io !thread !alloc {
 }
 
 // What the library keeps to itself. `Vec._reorder` believes its indexes, `Vec._from_array` the type.
-fn inner(mut xs: Vec(str)) !alloc {
+fn inner(mut xs: Vec(str)) !alloc !io {
     xs._reorder([5, 5, 5]) //~ NAM_PRIVATE
     Vec._reorder(mut xs, [5, 5, 5]) //~ NAM_PRIVATE
     xs = Vec._from_array([1; 3]) //~ NAM_PRIVATE
+    print(_from_bytes([255])) //~ NAM_PRIVATE
+    print(_plain(xs)) //~ NAM_PRIVATE
+    let _check = _utf8_ok //~ NAM_PRIVATE //~ TYP_GENERIC_VALUE
+    print(_own(1))
 }
+
+// A name of one's own may be the same as one in there.
+fn _own(n: i64) -> bool { n == _order(0) }
+fn _order(n: i64) -> i64 { n + 1 }

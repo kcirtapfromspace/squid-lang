@@ -96,6 +96,10 @@ static void sq_count_free(void *p) {
 #define SQ_LIKELY(x) __builtin_expect(!!(x), 1)
 #define SQ_COLD __attribute__((cold, noinline))
 #define SQ_UNUSED __attribute__((unused))
+/// Of a constant that is read as a whole, 16 bytes at a time. One that lies across two pages made a program with trees run at half its speed.
+#define SQ_WHOLE __attribute__((aligned(64)))
+/// Runs often, but is called from so many places that a copy in each would make a program a quarter larger.
+#define SQ_APART __attribute__((noinline))
 // A function that gets a struct by value. Clang (18 to 20 at least) notes that it only reads the struct, then makes a
 // loop of its last call to itself, which writes the next one there. Put into its caller, that changes the caller's own.
 // So on x86-64 and in WebAssembly. Clang only heeds this on a function's first declaration.
@@ -173,11 +177,11 @@ static inline SqPool *sq_pool(void) {
     return SQ_LIKELY(p != 0) ? p : sq_pool_new();
 }
 
-/// A block whose size the one who frees it knows: `sq_block_free` gets the same `n`. A block that grows goes through `sq_block_grow`.
+/// A block whose size the one who frees it knows: `sq_block_free` gets the same `n`. A block that grows goes through `sq_block_grow`, with the size that it `had`.
 #if defined(SQ_LEAKS) || defined(SQ_TSAN)
 // The tools want to see every block. That sizes agree is checked here.
 #define sq_block(n) sq_alloc(n)
-#define sq_block_grow(p, n) sq_realloc(p, n)
+void *sq_block_grow(void *p, size_t had, size_t n);
 void sq_block_free(void *p, size_t n);
 #else
 void *sq_block_new(SqPool *p, size_t k);
@@ -207,7 +211,7 @@ static inline void sq_block_free(void *block, size_t n) {
     }
     free(block);
 }
-static inline void *sq_block_grow(void *p, size_t n) { return sq_realloc(p, n <= SQ_SMALL ? (n + 15) / 16 * 16 : n); }
+void *sq_block_grow(void *p, size_t had, size_t n);
 #endif
 
 // ---- types, described for the generic parts of the runtime
@@ -279,6 +283,14 @@ typedef struct {
     const char *at;
     const char *fn;
 } SqSite;
+/// For the many places of a program: their names stay out of its table of symbols.
+#ifdef __APPLE__
+#define SQ_NAMELESS(name) __asm__("l_" name)
+#elif defined(__ELF__)
+#define SQ_NAMELESS(name) __asm__(".L" name)
+#else
+#define SQ_NAMELESS(name)
+#endif
 
 extern _Thread_local const SqSite *sq_site;
 
@@ -333,8 +345,10 @@ static inline void sq_vec_capacity(SqVec *v, int64_t cap) {
 #define SQ_LIT(s) ((SqStr){0, s, sizeof(s) - 1})
 
 static inline void sq_str_retain(SqStr s) { sq_retain(s.buf); }
+/// These free what has lost its last owner. Only the count is looked at in place.
+SQ_APART void sq_str_gone(SqHdr *b);
 static inline void sq_str_drop(SqStr s) {
-    if (s.buf && sq_release(s.buf)) sq_block_free(s.buf, sizeof(SqStrBuf) + (size_t)((SqStrBuf *)s.buf)->cap);
+    if (s.buf && sq_release(s.buf)) sq_str_gone(s.buf);
 }
 /// Whether `n` bytes are the same. Most texts are short, and a call to `memcmp` costs more than they do.
 bool sq_bytes_eq(const char *a, const char *b, size_t n);
@@ -375,8 +389,9 @@ static inline int64_t sq_vec_len(const SqVec *v) {
     if (SQ_UNLIKELY((uint64_t)n > (UINT64_C(1) << 58))) sq_trap(sq_site, "out of memory");
     return n;
 }
+SQ_APART void sq_vec_gone(SqVec *v, const SqType *t);
 static inline void sq_vec_drop(SqVec *v, const SqType *t) {
-    if (v && sq_release(&v->h)) sq_free_deep(v, sq_vec_free, t);
+    if (v && sq_release(&v->h)) sq_vec_gone(v, t);
 }
 static inline SqVec *sq_vec_with(int64_t cap, const SqType *t) {
     if (cap == 0) return 0;
@@ -574,8 +589,9 @@ void sq_map_own(SqMap **m, const SqType *k, const SqType *v);
 static inline int64_t sq_map_len(const SqMap *m) { return m ? m->len : 0; }
 static inline void *sq_map_key(const SqMap *m, int64_t i) { return (void *)(m->data + i * m->stride); }
 static inline void *sq_map_value(const SqMap *m, int64_t i) { return (void *)(m->data + i * m->stride + m->value_at); }
+SQ_APART void sq_map_gone(SqMap *m, const SqType *k);
 static inline void sq_map_drop(SqMap *m, const SqType *k, const SqType *v SQ_UNUSED) {
-    if (m && sq_release(&m->h)) sq_free_deep(m, sq_map_free, k);
+    if (m && sq_release(&m->h)) sq_map_gone(m, k);
 }
 static inline void *sq_map_at(const SqMap *m, const void *key, const SqType *k, const SqSite *site) {
     int64_t i = sq_map_find(m, key, k);
@@ -609,8 +625,9 @@ typedef struct {
     SqEnv *env;
 } SqFn;
 
+SQ_APART void sq_fn_gone(SqEnv *e);
 static inline void sq_fn_drop(SqFn f) {
-    if (f.env && sq_release(&f.env->h)) sq_free_deep(f.env, f.env->drop, 0);
+    if (f.env && sq_release(&f.env->h)) sq_fn_gone(f.env);
 }
 
 // ---- for `squidc debug` (debug.c)
@@ -638,8 +655,9 @@ typedef struct SqHandle {
 } SqHandle;
 
 void sq_handle_free(void *p, const SqType *t);
+SQ_APART void sq_handle_gone(SqHandle *p);
 static inline void sq_handle_drop(SqHandle *p) {
-    if (p && sq_release(&p->h)) sq_free_deep(p, sq_handle_free, 0);
+    if (p && sq_release(&p->h)) sq_handle_gone(p);
 }
 void *sq_handle_new(size_t size, void (*drop)(SqHandle *));
 

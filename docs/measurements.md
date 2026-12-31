@@ -9,10 +9,10 @@ web pages, and work with time zones and threads.
 
 | | |
 |---|---|
-| Building from nothing, as a release | 0.73 s |
-| Binary, with the libcurl and SQLite of the system | 0.95 MB |
+| Building from nothing, as a release | 0.61 s |
+| Binary, with the libcurl and SQLite of the system | 0.63 MB |
 | Replaying recorded traffic | 0.02 s |
-| Memory while serving | 26 MB |
+| Memory while serving | 16 MB |
 
 Requests a second on 31 December 2026, medians of five rounds of a second, asked by [`evals/load.c`](../evals/load.c):
 
@@ -30,8 +30,11 @@ Requests a second on 31 December 2026, medians of five rounds of a second, asked
 
 The MacBook was in use, with a browser that took one core. An earlier version of this page had 240,000, 117,000 and 53,000 at 16 connections, from another load program
 and with another page from the database. So the compiler of that day built the service once more, and the two ran in turns: the health and the
-list page came out the same, and the one from the database was 11 % faster with the new one. The binary was 0.44 MB then, and the memory 17 MB: the web server has learned
-TLS, HTTP/2 and HTTP/3 since.
+list page came out the same, and the one from the database was 11 % faster with the new one. The binary was 0.44 MB then, and the memory 17 MB.
+
+In between, they were 0.95 MB and 26 MB, and this page blamed TLS, HTTP/2 and HTTP/3 for it. That was a guess, and mostly wrong: the new protocols are 0.08 MB. The rest was code for
+freeing memory that had been copied into every place that needs it, and freed blocks that no thread used again. Both are repaired; round 33 of [the log](duck-log.md) has the
+bytes by module. What remains of the difference are those protocols and other things that the library has learned.
 
 The SQLite that comes with macOS makes two system calls for each row that is looked up, which nothing turns
 off. A Mac that reads a lot can be given another one: `SQUID_CFLAGS="-I…/include -L…/lib"`.

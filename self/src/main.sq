@@ -382,6 +382,17 @@ fn App.compile(mut self, mut f: Program, options: codegen.Options) !alloc !env !
     self.by_c(f, out, opts)
 }
 
+fn own_flags() !alloc !env -> Vec(str) { (env.get("SQUID_CFLAGS") ?? "").split(" ").filter(|v| v != "") }
+
+/// What the C compiler defines by itself, or nothing if it does not know one of the flags.
+fn defines(cc: str, flags: Vec(str)) !alloc !env !proc -> Option(str) {
+    let argv = [cc, "-Werror", "-Wno-unused-command-line-argument"]
+    argv.extend(flags)
+    argv.extend(own_flags()) // They may name another system.
+    argv.extend(["-dM", "-E", "-x", "c", "/dev/null"])
+    if let .ok(r) = proc.run(argv) && r.code == 0 { .some(r.text()) } else { .none }
+}
+
 /// The program, made by a C compiler.
 fn App.by_c(mut self, f: Program, out: codegen.Output, options: codegen.Options) !alloc !env !fs !io !panic !proc -> str {
     let opts = options
@@ -389,6 +400,7 @@ fn App.by_c(mut self, f: Program, out: codegen.Output, options: codegen.Options)
     self.names = c.names
     let cc = ""
     let flags: Vec(str) = []
+    let lean: Vec(str) = []
     if self.target.is_wasm() {
         let wcc = wasm.compiler_flags(self.target, self.release, self.sanitize)
         cc = wcc.name
@@ -398,9 +410,19 @@ fn App.by_c(mut self, f: Program, out: codegen.Output, options: codegen.Options)
         cc = env.get("SQUID_CC") ?? env.get("CC") ?? (if alone { own_cc() } else { .none }) ?? "cc"
         flags = [cc, "-std=gnu17", if self.release { "-O3" } else { "-O1" }, "-fno-strict-aliasing", "-fno-finite-loops", "-ffp-contract=off", "-w", "-pthread", "-fno-omit-frame-pointer"]
         if !self.release { flags.extend(["-DSQ_DEV", "-fno-optimize-sibling-calls"]) }
-        if !macos() {
-            if let .ok(probe) = proc.run([cc, "-Werror", "-fstack-clash-protection", "-x", "c", "-c", "/dev/null", "-o", "/dev/null"]) && probe.code == 0 {
-                flags.push("-fstack-clash-protection")
+        // On a Mac, Apple's Clang makes a function of its own of each path that ends in a trap, and the linker keeps one of those that are alike.
+        // A trace then names a function that never ran.
+        let wanted = if macos() { ["-Xclang", "-fno-split-cold-code"] } else { ["-fstack-clash-protection"] }
+        // It also says what it builds for, which need not be this system.
+        let known = defines(cc, wanted)
+        if known.is_some() { flags.extend(wanted) } else { known = defines(cc, []) }
+        // What nobody calls stays out of the program. The tools below bring code of their own, which only they know the use of.
+        if self.release && !self.sanitize && !self.thread_sanitize && !options.lines && let .some(m) = known {
+            // `-Wl,--no-gc-sections` in SQUID_CFLAGS keeps it, for C that finds its own sections.
+            if m.contains("#define __APPLE__ ") { lean.push("-Wl,-dead_strip") }
+            if m.contains("#define __ELF__ ") && !(env.get("SQUID_CFLAGS") ?? "").contains("gc-sections") {
+                flags.extend(["-ffunction-sections", "-fdata-sections"])
+                lean.push("-Wl,--gc-sections") // Only when linking: `zig cc -c` would leave out everything.
             }
         }
         if self.thread_sanitize { flags.extend(["-g", "-DSQ_TSAN", "-fsanitize=thread"]) }
@@ -411,8 +433,9 @@ fn App.by_c(mut self, f: Program, out: codegen.Output, options: codegen.Options)
         if self.unconfined || options.lines || self.sanitize || self.thread_sanitize { flags.push("-DSQ_UNCONFINED") }
         if self.confined { flags.push("-DSQ_CONFINED") }
     }
-    if let .some(x) = env.get("SQUID_CFLAGS") { flags.extend(x.split(" ").filter(|v| v != "")) }
+    flags.extend(own_flags())
     let link = link_flags(c.libs)
+    link.extend(lean)
     if cc == "" { fatal("cannot run the C compiler ``: AccessDenied; set SQUID_CC to another one") }
     if options.lines && !macos() { link.extend(["-ldl", "-lrt"]) }
     if !self.target.is_wasm() {

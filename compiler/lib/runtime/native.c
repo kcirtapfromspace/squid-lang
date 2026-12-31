@@ -210,7 +210,9 @@ static bool nb_split(NbBuild *b, NbPlan *plan, const char *code, bool release) {
         }
         while (NB_IS(end, "#line ") || *end == '\n') end = nb_next(end);
         f->end = end;
-        f->small = f->lines <= inline_limit && !NB_IS(p + 7, "SQ_ENTRY ") && !NB_IS(f->name, "init_");
+        // What frees, compares or hashes a value with many fields is called from everywhere, and a call costs little next to what it does.
+        bool of_type = NB_IS(f->name, "drop_T") || NB_IS(f->name, "retain_T") || NB_IS(f->name, "eq_T") || NB_IS(f->name, "hash_T");
+        f->small = f->lines <= (of_type ? 6 : inline_limit) && !NB_IS(p + 7, "SQ_ENTRY ") && !NB_IS(f->name, "init_");
         if (!f->small) lines += f->lines;
         p = end;
     }

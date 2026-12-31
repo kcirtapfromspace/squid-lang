@@ -266,7 +266,9 @@ pub const Profile = struct {
         const words = [_]struct { []const u8, []const u8 }{
             .{ "sq_alloc", "malloc and free" },     .{ "sq_realloc", "malloc and free" },  .{ "sq_profile_note", "malloc and free" },
             .{ "sq_free_deep", "malloc and free" }, .{ "sq_vec_free", "malloc and free" }, .{ "sq_map_free", "malloc and free" },
-            .{ "to_B", "malloc and free" },
+            .{ "to_B", "malloc and free" },         .{ "sq_block_", "malloc and free" },   .{ "sq_str_gone", "malloc and free" },
+            .{ "sq_vec_gone", "malloc and free" },  .{ "sq_map_gone", "malloc and free" }, .{ "sq_fn_gone", "malloc and free" },
+            .{ "sq_handle_gone", "malloc and free" },
             .{ "sq_str_drop", "malloc and free" },  .{ "sq_vec_copy", "copying a Vec" },   .{ "sq_map_room", "growing a HashMap" },
             .{ "sq_map_", "HashMap" },              .{ "sq_hash_", "hashing" },            .{ "sq_show", "turning values to text" },
             .{ "sq_str_", "building text" },

@@ -20539,3 +20539,52 @@ the visitors; the test of the clock passed if nobody was told; and the browser t
 - `ws`, both ways at once: the server gave up on a client that takes nothing for three seconds. **Why it took three seconds is not known.** Here it takes 0.05, and some 560 runs on Linux, with half a core, with the buffers of GitHub's machines and with a
   window that shrinks, never came near. The test is about `receive`, which must not wait for a `send`, and needs no such limit: if the server stood still, the client would give up after ten seconds. So the server is patient there now, and the test says which message was
   not sent, and when. If it fails again, there is something to go by.
+
+## Round 33: where the size and the memory came from, 2026-12-31
+
+`spotter` had grown from 0.44 to 0.95 MB in two days, and from 17 to 26 MB of memory. I had written that TLS, HTTP/2 and HTTP/3 were the reason. **That was a guess, and mostly wrong.** This time each function of the three binaries (29 December, 0.2.1, now) was put
+down to the module that it comes from:
+
+| kB of machine code | 29 December | 0.2.1 | before | after |
+|---|---|---|---|---|
+| Runtime in C | 87 | 147 | 170 | 121 |
+| The service itself | 116 | 155 | 155 | 116 |
+| Generated for types (free, compare, hash) | 46 | 104 | 136 | 69 |
+| HTTP/2 and HTTP/3 | 0 | 0 | 78 | 63 |
+| Other library | 27 | 72 | 74 | 55 |
+| Core library | 9 | 57 | 58 | 29 |
+
+What was done, in the order of what it brought:
+
+1. **Freeing is a call.** The thread's store of blocks (30 December, for speed) had put its whole path into every place that lets go of a text. Now only the count is looked at in place. 129 kB, and 1.00 of the time over 28 programs. Boxes keep the path: trees took 8 % longer without it.
+2. **What nobody calls is left out** by the linker, and `sort_by` brings only the one of its two sorts that the type needs. Half of the core library.
+3. **What frees, compares or hashes a large value exists once**, not in each of the parts that a large program is compiled in.
+4. **Places in the source have no symbol** any more; no trace needs them.
+5. `-O2` instead of `-O3` was tried and left: 4 % less code, and `matmul` takes twice as long.
+
+**Two faults came to light on the way.**
+
+- Apple's Clang makes a function of its own of each path that ends in a trap, and the linker keeps one of those that are alike. A trace of a release build then said `in pick, from beta, from alpha`, and `beta` had not run. Turned off, which also saves 42 kB. `tests/cli.py` has the case.
+- With that turned off, `binary-trees` took 2.17 times as long, with the same instructions. The constant that stands for an empty branch had come to lie across two pages of memory, and each leaf reads it. It could have happened to any program at any time. Such constants start at a multiple of 64 now.
+
+**The memory was something else.** Each thread keeps freed blocks, by size, for the next one. A text that grew went through `realloc`: taken from one size, given back to another. Under load, 40,960 finished answers of 112 bytes waited in 16 threads for somebody to want one.
+A small block that grows now comes from the store as well, and the old one goes back to where it came from. 48 threads with growing texts: 18.4 MB before, 2.9 after (`tests/threads.py`). `spotter` under load: 25.6 before, 16.1 after, with as many answers a second.
+
+**Codex read the change: five points, all taken.**
+
+1. The reader of our own machine code did not know the two new marks (`SQ_WHOLE`, `SQ_NAMELESS`), so `squidc run` would have gone back to the C compiler for every program with a constant, without a word. `tests/debug.py` found the same at the same time.
+2. `_plain(make_list())` would not have made the list. Only the library may call it, one should think. **It was open to everybody**, and so were six more free functions of the core, `_from_bytes` among them, which believes that its bytes are UTF-8.
+   0.2.1 had closed the methods and said "all functions that start with `_`". A broken text made this way did not get past the sanitizers, but it should not exist. Closed, `tests/errors/hidden.sq`.
+3. The switches for the linker followed the system that `squidc` runs on, and not the one that it builds for. The C compiler is asked now. A try with `zig cc` showed one more: with `-c` it takes `--gc-sections` at its word and leaves out everything, so the switch
+   goes to the linking alone.
+4. C code that finds its own sections can keep them: `SQUID_CFLAGS=-Wl,--no-gc-sections`.
+5. The test of the traces also let a trace through that had lost its caller. LLVM may put the caller into `main`, so two answers are right, and no third.
+
+**On Linux there is more to it.** The new test held 96 MB there instead of 3: 48 threads with 2 MB each. That is glibc 2.43 on ARM, which asks for large pages by itself, and it was so before this round. A web server with 16 threads: 39 MB, and 11 with
+`GLIBC_TUNABLES=glibc.malloc.hugetlb=0`. Fewer areas of `malloc` (`arena_max`) would also save, but as many as there are cores cost some 6 % where answers allocate much, and fewer cost up to half. We leave both to whoever runs the program; chapter 9 says how.
+The test turns the large pages off, as it is about our store: 16 MB before, 2.2 after.
+
+**At the end**: 28 programs take 0.986 of the time and 0.73 of the room; `spotter` 0.63 MB instead of 0.95, built from nothing in 0.61 s instead of 0.73, 16 MB under load instead of 26; the WebAssembly files of the site 2 to 12 % less. All 32 suites with both compilers.
+
+**A second look by Codex** at what came after the first: three points, all taken. The question what the C compiler builds for left out `SQUID_CFLAGS`, where a `--target` may stand. `docs/internals.md` said "never through `realloc`", which is not so with `--sanitize`.
+And I had put the pages of 2 MB down to glibc 2.43 on ARM as such, while its manual gives 0 as the default. What is known: on Ubuntu 26.04 for ARM the setting reads 0, and setting it to 0 takes 48 threads from 96 MB to 2. Why unset is not the same as 0 there, we have not found out.

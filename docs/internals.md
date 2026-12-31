@@ -55,6 +55,18 @@ A body edit that leaves the common header and boundaries alone normally changes 
 Function, type and site numbers still follow discovery order. Adding a declaration, changing
 a small inline body or moving source locations can invalidate every program part.
 
+`squidc build` leaves out what nobody calls (`-dead_strip` or `--gc-sections`, by what the C compiler says it builds for).
+A place in the source has no symbol (`SQ_NAMELESS`), and a constant that is read as a whole begins at a multiple of 64 (`SQ_WHOLE`),
+as one that lies across two pages can halve the speed of a loop.
+
+## Memory
+
+A shared block begins with its count. Generated code looks at the count in place and calls `sq_str_gone`, `sq_vec_gone` and
+their like only for the last owner; a copy of that path in each place made programs a quarter larger and none faster. Boxes keep it in place.
+Blocks of up to 128 bytes wait, by size, in a store of each thread for the next of their size. Whoever frees one must know the size it was made with,
+and a small block that grows goes through `sq_block_grow`, not through `realloc`: that would take from one size and give to another.
+With `--sanitize` there is no store, and the tools see every block.
+
 ## Our own machine code
 
 `squidc run` and `squidc test` do not start a C compiler for each program (`App.machine` in `self/src/main.sq`; only the

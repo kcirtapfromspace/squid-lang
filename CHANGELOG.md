@@ -17,7 +17,12 @@
   It holds C code too. If the kernel cannot hold a program to them, it does not start. `docs/book/15-packages.md` and `docs/confinement.md` say more, also about what a Mac cannot do.
 - **The web server speaks TLS, HTTP/2 and HTTP/3.** `http.Server { certificate: .some(http.certificate(chain, key)?) }` is a server with TLS, and the certificate can be replaced while it runs. HTTP/2 comes by itself, with TLS and without;
   `http2: false` turns it off. HTTP/3 comes with `http3: true` and needs OpenSSL 3.5; it is slow with many connections, so a busy site wants a proxy in front. The handler stays as it is. `docs/book/11-web.md` has it all.
+- **Smaller programs.** A service of 1,800 lines takes 0.63 MB instead of 0.95, the smallest programs a quarter less, and the compiler itself 6.4 MB instead of 9.1. They run as fast as before.
+- **Servers hold less memory.** Each thread keeps freed blocks for the next of their size, but a text that grew gave without taking, until there were thousands in every thread. The same service holds 16 MB under load instead of 26.
 - **Terminal programs in a browser.** `std/term` and `std/tui` build for WebAssembly: their tables and screens are text, and work without a terminal.
+- Fixed: on a Mac, the stack trace of a program made by `squidc build` could name functions that had not been called.
+- Fixed: seven functions that the core library keeps to itself, such as `_from_bytes`, could be called from outside, although the notes of 0.2.1 said that all of those are closed.
+- Fixed: a program that goes through a tree could run at half its speed, depending on where the linker had put the constant for an empty branch.
 - Fixed: a module that needs one that WebAssembly does not have, such as `std/png`, is refused with the reason. It ended in errors of the C compiler or the linker before.
 - Fixed: generic code calls the method of the trait, also where the type has one of the same name by itself. Such a program may print something else now.
 - Fixed: an answer of `http.stream` with the status 205 could have a body.

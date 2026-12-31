@@ -260,6 +260,19 @@ const App = struct {
         return if (p.exists(cc)) cc else null;
     }
 
+    /// What the C compiler defines by itself, or nothing if it does not know one of the flags.
+    fn defines(app: *App, cc: []const u8, extra: []const []const u8) ?[]const u8 {
+        var argv: std.ArrayList([]const u8) = .empty;
+        argv.appendSlice(app.a, &.{ cc, "-Werror", "-Wno-unused-command-line-argument" }) catch return null;
+        argv.appendSlice(app.a, extra) catch return null;
+        // Its own flags may name another system.
+        var it = std.mem.tokenizeScalar(u8, app.env.get("SQUID_CFLAGS") orelse "", ' ');
+        while (it.next()) |f| argv.append(app.a, f) catch return null;
+        argv.appendSlice(app.a, &.{ "-dM", "-E", "-x", "c", "/dev/null" }) catch return null;
+        const r = std.process.run(app.a, app.io, .{ .argv = argv.items }) catch return null;
+        return if (r.term == .exited and r.term.exited == 0) r.stdout else null;
+    }
+
     /// Runs the C compiler unless the same code was built before. Gives the program's path.
     fn compile(app: *App, p: *project.Project, s: *sema.Sema, options: codegen.Options) ![]const u8 {
         var opts = options;
@@ -268,6 +281,7 @@ const App = struct {
         var argv: std.ArrayList([]const u8) = .empty;
         // C may assume that every loop ends. A `while true` that only computes would become a trap.
         var cc_name: []const u8 = undefined;
+        var link: std.ArrayList([]const u8) = .empty;
         if (app.target.isWasm()) {
             const wcc = try app.wasmCompiler(&argv);
             cc_name = wcc.name;
@@ -285,11 +299,21 @@ const App = struct {
             cc_name = app.env.get("SQUID_CC") orelse app.env.get("CC") orelse (if (alone) app.ownCc(p) else null) orelse "cc";
             try argv.appendSlice(app.a, &.{ cc_name, "-std=gnu17", if (app.release) "-O3" else "-O1", "-fno-strict-aliasing", "-fno-finite-loops", "-ffp-contract=off", "-w", "-pthread", "-fno-omit-frame-pointer" });
             if (!app.release) try argv.appendSlice(app.a, &.{ "-DSQ_DEV", "-fno-optimize-sibling-calls" });
-            if (@import("builtin").os.tag == .linux) {
-                if (std.process.run(app.a, app.io, .{ .argv = &.{ cc_name, "-Werror", "-fstack-clash-protection", "-x", "c", "-c", "/dev/null", "-o", "/dev/null" } })) |probe| {
-                    if (probe.term == .exited and probe.term.exited == 0) try argv.append(app.a, "-fstack-clash-protection");
-                } else |_| {}
-            }
+            // On a Mac, Apple's Clang makes a function of its own of each path that ends in a trap, and the linker keeps one of those that are alike.
+            // A trace then names a function that never ran.
+            const wanted: []const []const u8 = if (@import("builtin").os.tag == .macos) &.{ "-Xclang", "-fno-split-cold-code" } else &.{"-fstack-clash-protection"};
+            // It also says what it builds for, which need not be this system.
+            var known = app.defines(cc_name, wanted);
+            if (known != null) try argv.appendSlice(app.a, wanted) else known = app.defines(cc_name, &.{});
+            // What nobody calls stays out of the program. The tools below bring code of their own, which only they know the use of.
+            // `-Wl,--no-gc-sections` in SQUID_CFLAGS keeps it, for C that finds its own sections.
+            if (app.release and !app.sanitize and !app.thread_sanitize and !options.lines) if (known) |m| {
+                if (std.mem.indexOf(u8, m, "#define __APPLE__ ") != null) try link.append(app.a, "-Wl,-dead_strip");
+                if (std.mem.indexOf(u8, m, "#define __ELF__ ") != null and std.mem.indexOf(u8, app.env.get("SQUID_CFLAGS") orelse "", "gc-sections") == null) {
+                    try argv.appendSlice(app.a, &.{ "-ffunction-sections", "-fdata-sections" });
+                    try link.append(app.a, "-Wl,--gc-sections"); // Only here: `zig cc -c` would leave out everything.
+                }
+            };
             if (app.thread_sanitize) try argv.appendSlice(app.a, &.{ "-g", "-DSQ_TSAN", "-fsanitize=thread" });
             if (app.sanitize) try argv.appendSlice(app.a, &.{ "-g", "-DSQ_LEAKS", "-fsanitize=address,undefined", "-fno-sanitize-recover=all" });
             if (options.lines) try argv.appendSlice(app.a, &.{ "-g", "-DSQ_PROFILE", "-fno-optimize-sibling-calls" });
@@ -301,7 +325,6 @@ const App = struct {
             var it = std.mem.tokenizeScalar(u8, x, ' ');
             while (it.next()) |f| try argv.append(app.a, f);
         }
-        var link: std.ArrayList([]const u8) = .empty;
         for (c.libs) |l| {
             if (std.mem.eql(u8, l, "pq")) if (app.pqLibDir(p)) |lib_dir| {
                 try link.append(app.a, p.diags.print("-L{s}", .{lib_dir}));

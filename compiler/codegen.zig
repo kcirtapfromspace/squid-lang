@@ -291,7 +291,7 @@ const Gen = struct {
         g.put(&g.decls, "static inline struct B{d} *to_B{d}({s} v) {{\n", .{ id, id, c });
         if (g.s.hollow(p)) |v| g.put(&g.decls, "    if (v.tag == {d}) return 0;\n", .{v});
         g.put(&g.decls, "    struct B{d} *b = sq_block(sizeof *b);\n    b->h.rc = 1; b->v = v;\n    return b;\n}}\n", .{id});
-        if (g.s.hollow(p)) |v| g.put(&g.decls, "static const {s} N{d} = {{ .tag = {d} }};\nstatic inline {s} *in_B{d}(const struct B{d} *b) {{ return ({s} *)(b ? &b->v : &N{d}); }}\n", .{ c, id, v, c, id, id, c, id });
+        if (g.s.hollow(p)) |v| g.put(&g.decls, "static const {s} N{d} SQ_WHOLE = {{ .tag = {d} }};\nstatic inline {s} *in_B{d}(const struct B{d} *b) {{ return ({s} *)(b ? &b->v : &N{d}); }}\n", .{ c, id, v, c, id, id, c, id });
         g.put(&g.bodies, "static void free_B{d}(void *p, const SqType *t SQ_UNUSED) {{ struct B{d} *b = p; {s} sq_block_free(b, sizeof *b); }}\n", .{ id, id, g.dropText(p, "b->v") });
     }
 
@@ -668,7 +668,7 @@ const Gen = struct {
     fn site(g: *Gen, span: ast.Span, fn_name: []const u8) []const u8 {
         const p = g.s.diags.pos(span.file, span.start);
         const name = g.fmt("&S{d}", .{g.n_sites});
-        g.put(&g.sites, "static const SqSite S{d} = {{{s}, {s}}};\n", .{ g.n_sites, g.cString(g.fmt("{s}:{d}:{d}", .{ g.s.diags.files.items[span.file].path, p.line, p.col })), g.cString(fn_name) });
+        g.put(&g.sites, "static const SqSite S{d} SQ_NAMELESS(\"S{d}\") = {{{s}, {s}}};\n", .{ g.n_sites, g.n_sites, g.cString(g.fmt("{s}:{d}:{d}", .{ g.s.diags.files.items[span.file].path, p.line, p.col })), g.cString(fn_name) });
         g.n_sites += 1;
         return name;
     }
@@ -796,7 +796,7 @@ const Gen = struct {
         const name = g.fmt("c{d}", .{id});
         if ((g.consts.getOrPut(g.a, id) catch oom()).found_existing) return name;
         const k = g.s.consts.items[id];
-        g.put(&g.decls, "static {s} c{d}; // {s}\n", .{ g.cType(k.ty), id, k.name });
+        g.put(&g.decls, "static {s} c{d} SQ_WHOLE; // {s}\n", .{ g.cType(k.ty), id, k.name });
         return name;
     }
 
@@ -2919,6 +2919,8 @@ const Fun = struct {
         if (std.mem.eql(u8, lib, "squid:network")) g.narrows |= 512;
         if (std.mem.eql(u8, lib, "squid:tls")) g.libs.put(g.a, "curl", {}) catch oom();
         if (std.mem.eql(u8, lib, "squid:ssl")) g.libs.put(g.a, "ssl", {}) catch oom();
+        // Which of two sorts to take is known here, and the C compiler leaves out the other.
+        if (info.module == 0 and std.mem.eql(u8, info.full_name, "_plain")) return f.result(n, if (g.managed(in.args[0])) "false" else g.fmt("(sizeof({s}) <= 64)", .{g.cType(in.args[0])}));
         // The runtime: a value of type `T` goes as a pointer, and types follow the arguments.
         const moves = std.mem.indexOf(u8, lib, ":move") != null;
         const site_ = std.mem.indexOf(u8, lib, ":site") != null;

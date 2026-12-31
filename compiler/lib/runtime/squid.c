@@ -191,6 +191,16 @@ void *sq_block_new(SqPool *p, size_t k) {
     p->spilled[k] = 0;
     return sq_alloc((k + 1) * 16);
 }
+/// A small one goes back to where it came from, and the larger one comes from where it will go. With `realloc`, texts that grow
+/// would take from one size and give to another, until as many wait there as there is room for, in every thread.
+void *sq_block_grow(void *p, size_t had, size_t n) {
+    if (had > SQ_SMALL) return sq_realloc(p, n <= SQ_SMALL ? (n + 15) / 16 * 16 : n);
+    if (n <= (had + 15) / 16 * 16) return p;
+    void *q = sq_block(n);
+    memcpy(q, p, had);
+    sq_block_free(p, had);
+    return q;
+}
 #else
 #if defined(SQ_LEAKS) && !defined(__wasm__) && !defined(SQ_RUNNER)
 size_t __sanitizer_get_allocated_size(const volatile void *);
@@ -200,6 +210,12 @@ void sq_block_free(void *p, size_t n SQ_UNUSED) {
     if (__sanitizer_get_allocated_size(p) != n) sq_trap(0, "a block is freed with another size than it was made with; this is a fault in Squid");
 #endif
     free(p);
+}
+void *sq_block_grow(void *p, size_t had SQ_UNUSED, size_t n) {
+#if defined(SQ_LEAKS) && !defined(__wasm__) && !defined(SQ_RUNNER)
+    if (__sanitizer_get_allocated_size(p) != had) sq_trap(0, "a block grows from another size than it was made with; this is a fault in Squid");
+#endif
+    return sq_realloc(p, n);
 }
 #endif
 
@@ -236,6 +252,9 @@ void *sq_handle_new(size_t size, void (*drop)(SqHandle *)) {
     return h;
 }
 void sq_handle_free(void *p, const SqType *t SQ_UNUSED) { ((SqHandle *)p)->drop(p); }
+void sq_handle_gone(SqHandle *p) { sq_free_deep(p, sq_handle_free, 0); }
+void sq_fn_gone(SqEnv *e) { sq_free_deep(e, e->drop, 0); }
+void sq_str_gone(SqHdr *b) { sq_block_free(b, sizeof(SqStrBuf) + (size_t)((SqStrBuf *)b)->cap); }
 
 // ---- hashing: wyhash's mixing, seeded anew for each run
 
@@ -352,7 +371,7 @@ char *sq_str_grow(SqStr *s, int64_t n) {
     if (cap < s->len * 2) cap = s->len * 2;
     if ((uint64_t)cap > max) cap = (int64_t)max;
     if (b && sq_unique(&b->h) && s->ptr == sq_str_data(b)) {
-        b = sq_block_grow(b, sizeof(SqStrBuf) + (size_t)cap);
+        b = sq_block_grow(b, sizeof(SqStrBuf) + (size_t)b->cap, sizeof(SqStrBuf) + (size_t)cap);
         b->cap = cap;
         s->buf = &b->h;
         s->ptr = sq_str_data(b);
@@ -1056,6 +1075,7 @@ void sq_vec_free(void *p, const SqType *t) {
         for (int64_t i = 0; i < v->len; i++) t->drop(v->data + i * t->size);
     sq_block_free(v, sizeof(SqVec) + (size_t)v->cap * t->size);
 }
+void sq_vec_gone(SqVec *v, const SqType *t) { sq_free_deep(v, sq_vec_free, t); }
 __attribute__((noinline)) void sq_vec_make(SqVec **v, int64_t extra, const SqType *t) {
     SqVec *x = *v;
     if (!x) {
@@ -1072,7 +1092,7 @@ __attribute__((noinline)) void sq_vec_make(SqVec **v, int64_t extra, const SqTyp
     }
     int64_t cap = x->cap * 2 < need ? need : x->cap * 2;
     if ((uint64_t)cap > max) cap = (int64_t)max;
-    x = sq_block_grow(x, sizeof(SqVec) + (size_t)cap * t->size);
+    x = sq_block_grow(x, sizeof(SqVec) + (size_t)x->cap * t->size, sizeof(SqVec) + (size_t)cap * t->size);
     sq_vec_capacity(x, cap);
     *v = x;
 }
@@ -1386,6 +1406,7 @@ void sq_map_free(void *p, const SqType *k) {
     free(m->index);
     free(m);
 }
+void sq_map_gone(SqMap *m, const SqType *k) { sq_free_deep(m, sq_map_free, k); }
 static inline __attribute__((always_inline)) uint32_t sq_map_hash(const void *key, const SqType *k) {
     if (k->kind == SQ_STR) return (uint32_t)sq_hash_text(((const SqStr *)key)->ptr, (size_t)((const SqStr *)key)->len, sq_seed);
     if (k->kind == SQ_I64 || k->kind == SQ_U64) return (uint32_t)sq_hash_u64(*(const uint64_t *)key, sq_seed);

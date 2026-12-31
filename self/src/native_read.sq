@@ -370,7 +370,7 @@ const WORDS = [
     "SQ_DEF", "SQ_MINE", "SQ_ENTRY", "SQ_BY_VALUE", "SQ_UNUSED", "__asm__", "SQ_SYMBOL",
     "if", "else", "for", "switch", "case", "break", "continue", "return", "goto",
     "sizeof", "offsetof", "SQ_UNLIKELY", "__builtin_unreachable", "memset", "sqx_Vec_push",
-    "void", "main", "init_constants", "sq_trace_names", "sq_may", "sq_limits", "?"
+    "void", "main", "init_constants", "sq_trace_names", "sq_may", "sq_limits", "SQ_WHOLE", "SQ_NAMELESS", "?"
 ]
 const W_STRUCT = 256
 const W_UNION = 257
@@ -410,8 +410,10 @@ const W_INIT = 290
 const W_TRACE_NAMES = 291
 const W_MAY = 292
 const W_LIMITS = 293
+const W_WHOLE = 294
+const W_NAMELESS = 295
 /// No word at all: what stands in for one where none was found.
-const W_NONE = 294
+const W_NONE = 296
 
 struct Token { kind: i64, from: i64, to: i64 }
 
@@ -880,6 +882,12 @@ fn Reader.top(mut self) !alloc !panic {
     }
     self.f.name = name
     let ty = self.maybe_array(t)
+    let whole = self.skip(W_WHOLE)
+    if self.skip(W_NAMELESS) {
+        self.want('(')
+        self.want(TEXT)
+        self.want(')')
+    }
     let bytes: Vec(u8) = []
     let fixes: Vec(Fix) = []
     let given = false
@@ -916,7 +924,7 @@ fn Reader.top(mut self) !alloc !panic {
     }
     self.types_of_data[d] = ty
     self.u.data[d].size = self.u.sizes[ty]
-    self.u.data[d].align = self.u.aligns[ty]
+    self.u.data[d].align = if whole { 64 } else { self.u.aligns[ty] }
     if given {
         self.u.data[d].bytes = bytes
         self.u.data[d].fixes = fixes

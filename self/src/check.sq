@@ -1381,6 +1381,11 @@ fn Ctx.find(self, name: str) -> Option(sema.Sym) {
     if let .some(sym) = self.s.modules[self.module].names.get(name) { .some(sym) } else { self.s.modules[0].names.get(name) }
 }
 
+/// The core is in every file, but what it keeps to itself is not. `_from_bytes` believes that the bytes are UTF-8.
+fn Ctx.closed(mut self, name: tree.Name, sym: sema.Sym) !alloc {
+    if self.module != 0 && name.text.starts_with("_") && !self.s.modules[self.module].names.contains(name.text) && !self.s.is_pub(sym) { self.private(name, 0) }
+}
+
 fn Ctx.private(mut self, name: tree.Name, module: i64) !alloc { self.err("NAM_PRIVATE", name.span, "`${name.text}` is private to `${self.s.modules[module].name}`; put `pub` before it there") }
 
 fn Ctx.symbol(mut self, sym: sema.Sym, span: tree.Span) !alloc !panic -> tir.Node {
@@ -1511,7 +1516,10 @@ fn Ctx.expr_kind(mut self, e: tree.Expr, want: i64) !alloc !panic -> tir.Node {
                 self.s.use(e.span, .some(self.f.locals[id].span), .value(name, self.f.locals[id].ty))
                 return node(self.f.locals[id].ty, e.span, .local(id))
             }
-            if let .some(sym) = self.find(name) { return self.symbol(sym, e.span) }
+            if let .some(sym) = self.find(name) {
+                self.closed(tree.Name { text: name, span: e.span }, sym)
+                return self.symbol(sym, e.span)
+            }
             if self.s.modules[self.module].imports.contains(name) {
                 self.s.modules[self.module].imports[name].used = true
                 return self.fail("NAM_MODULE_AS_VALUE", e.span, "`${name}` is a module; use something in it: `${name}.name`")
@@ -2139,6 +2147,7 @@ fn Ctx.call(mut self, callee: tree.Expr, args: Vec(tree.Arg), want: i64, span: t
     if let .ident(name) = callee.kind && !self.has_local(name) {
         match self.find(name) {
             .some(.func(f)) => {
+                self.closed(tree.Name { text: name, span: callee.span }, .func(f))
                 self.s.use_sym(callee.span, .func(f))
                 return self.call_fn(f, .none, args, want, callee.span, span)
             }

@@ -386,7 +386,9 @@ fn Profile.below_name(self, s: Vec(Frame)) -> str {
     for f in s {
         if f.text.starts_with("sq_alloc") || f.text.starts_with("sq_realloc") || f.text.starts_with("sq_profile_note")
             || f.text.starts_with("sq_free_deep") || f.text.starts_with("sq_vec_free") || f.text.starts_with("sq_map_free")
-            || f.text.starts_with("to_B") || f.text.starts_with("sq_str_drop") { return "malloc and free" }
+            || f.text.starts_with("to_B") || f.text.starts_with("sq_str_drop") || f.text.starts_with("sq_block_")
+            || f.text.starts_with("sq_str_gone") || f.text.starts_with("sq_vec_gone") || f.text.starts_with("sq_map_gone")
+            || f.text.starts_with("sq_fn_gone") || f.text.starts_with("sq_handle_gone") { return "malloc and free" }
         if f.text.starts_with("sq_vec_copy") { return "copying a Vec" }
         if f.text.starts_with("sq_map_room") { return "growing a HashMap" }
         if f.text.starts_with("sq_map_") { return "HashMap" }
