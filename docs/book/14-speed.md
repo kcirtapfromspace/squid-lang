@@ -182,7 +182,7 @@ fn main() !io !alloc {
 9 2
 ```
 
-A tree like this one, with a million and a half nodes, took 0.67 s with `next: [i64; 2]` and 2.4 s with
+A tree like this one, with a million and a half nodes, took 0.20 s with `next: [i64; 2]` and 0.61 s with
 `next: Vec(i64)`. A copy of an array copies its elements, though. For hundreds of them that are handed around and
 rarely written, a `Vec` is the better choice.
 

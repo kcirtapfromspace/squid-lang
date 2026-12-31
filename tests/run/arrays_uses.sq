@@ -19,7 +19,7 @@ trait Sized { fn size(self) -> i64 }
 impl Sized for [i64; 2] { fn size(self) -> i64 { 2 } }
 impl Sized for [i64; 3] { fn size(self) -> i64 { 3 } }
 
-struct Slot<T> {
+struct Slot < T > {
     items: [T; 2]
     used: i64 = 0
 }

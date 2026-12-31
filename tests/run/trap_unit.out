@@ -1,0 +1,3 @@
+tests/run/trap_unit.sq:7:9: trap: index 0 is out of range; the length is 0
+  in main
+exit 134

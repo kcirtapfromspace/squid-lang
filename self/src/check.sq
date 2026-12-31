@@ -160,6 +160,10 @@ fn constant_body(mut s: sema.Sema, id: i64, want: i64, first: Option(tree.Span))
 
 fn defaults(mut s: sema.Sema, id: i64) !alloc !panic {
     let a = s.adts[id]
+    if a.looked_at { return }
+    s.adts[id].looked_at = true
+    let open = s.open_defaults
+    s.open_defaults = []
     let args = s.own_args(a.type_params)
     for f in a.fields {
         let .some(e) = f.default else { continue }
@@ -169,6 +173,7 @@ fn defaults(mut s: sema.Sema, id: i64) !alloc !panic {
         c.only_alloc("a default")
         s = c.s
     }
+    s.open_defaults = open
 }
 
 /// A field's default for one use of its struct, for decoders.
@@ -2013,6 +2018,8 @@ fn Ctx.record(mut self, p: tree.Expr, inits: Vec(tree.FieldInit), want: i64, spa
             lacking.push(f.name)
             continue
         }
+        // What a trait's method means in there does not depend on who uses it.
+        if !slots.is_empty() { defaults(mut self.s, id) }
         // Defaults see the names of the struct's own file.
         if self.s.open_defaults.contains(e.span) { return self.fail("TYP_ENDLESS", e.span, "the default of `${d.name}.${f.name}` needs itself") }
         self.s.open_defaults.push(e.span)
@@ -2194,8 +2201,11 @@ fn Ctx.method(self, ty: i64, name: str) !alloc -> Option(Method) {
 }
 
 /// What generic code asks of a trait is what the trait has, also where the type has a method of that name by itself.
-fn Ctx.trait_method(self, ty: i64, name: tree.Name) -> Option(Method) {
+fn Ctx.trait_method(self, ty: i64, name: tree.Name) !alloc -> Option(Method) {
     let from = self.s.by_trait.get(sema.spot(name.span))?
+    if let .param(_, _, _) = self.s.types.kind(ty) {
+        for t in self.s.traits { if let .some(m) = t.methods.find(|m| sema.spot(m.decl.name.span) == from) { return .some(.of_trait(m)) } }
+    }
     for im in self.s.impls {
         if im.target != ty { continue }
         for i, m in self.s.traits[im.of].methods { if im.methods[i] != 0 && sema.spot(m.decl.name.span) == from { return .some(.func(im.methods[i])) } }
@@ -2227,7 +2237,7 @@ fn Ctx.method_call(mut self, obj: tir.Node, from: Option(tree.Expr), name: tree.
         .of_trait(t) => {
             // Only while generic code is checked by itself: with real types it is a plain function.
             self.s.use(name.span, .some(t.decl.name.span), .symbol(.traits(0)))
-            self.s.by_trait[sema.spot(name.span)] = sema.spot(t.decl.name.span)
+            if self.s.open_defaults.is_empty() { self.s.by_trait[sema.spot(name.span)] = sema.spot(t.decl.name.span) }
             if args.len() + 1 != t.params.len() { return self.fail("TYP_ARITY", span, "`${name.text}` takes ${sema.count(t.params.len() - 1, "argument")}, not ${args.len()}") }
             if t.params[0].is_mut && let .some(o) = from { let _ = self.place(o) }
             for i, a in args {

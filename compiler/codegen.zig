@@ -2239,6 +2239,14 @@ const Fun = struct {
     }
 
     fn expr(f: *Fun, n: *const Node) Val {
+        const v = f.exprOf(n);
+        if (n.ty != .unit or n.kind != .index and n.kind != .field) return v;
+        // Nobody takes a value that is nothing, but looking for it may stop the program.
+        f.line("(void){s};", .{v.code});
+        return .{ .code = "0", .ty = .unit, .cheap = true };
+    }
+
+    fn exprOf(f: *Fun, n: *const Node) Val {
         const g = f.g;
         const at = f.at;
         f.at = n.span;

@@ -115,6 +115,11 @@ fn constant(s: *Sema, id: u32, from: ?Span) void {
 
 fn defaults(s: *Sema, id: u32) void {
     const a = s.adts.items[id];
+    if (a.looked_at) return;
+    s.adts.items[id].looked_at = true;
+    const open = s.open_defaults;
+    s.open_defaults = .empty;
+    defer s.open_defaults = open;
     const args = s.ownArgs(a.type_params);
     for (a.fields) |f| if (f.default) |e| {
         var c: Ctx = .{ .s = s, .module = a.module, .ret = .hole, .tparams = a.type_params, .targs = args, .is_const = true };
@@ -1950,6 +1955,8 @@ const Ctx = struct {
             } else false;
             if (given) continue;
             if (f.default) |e| {
+                // What a trait's method means in there does not depend on who uses it.
+                if (n > 0) defaults(s, id);
                 // Defaults see the names of the struct's own file.
                 for (s.open_defaults.items) |o| if (o == e) return c.fail("TYP_ENDLESS", e.span, "the default of `{s}.{s}` needs itself", .{ d.name, f.name });
                 s.open_defaults.append(s.arena, e) catch @panic("out of memory");
@@ -2156,6 +2163,7 @@ const Ctx = struct {
     fn traitMethod(c: *Ctx, ty: Type, name: ast.Name) ?Method {
         const s = c.s;
         const from = s.by_trait.get(Sema.spot(name.span)) orelse return null;
+        if (s.types.kind(ty) == .param) for (s.traits.items) |t| for (t.methods) |*m| if (Sema.spot(m.decl.name.span) == from) return .{ .trait = m };
         for (s.impls.items) |im| if (im.target == ty) for (s.traits.items[im.trait].methods, im.methods) |m, id| {
             if (id != 0 and Sema.spot(m.decl.name.span) == from) return .{ .fn_ = id };
         };
@@ -2186,7 +2194,7 @@ const Ctx = struct {
             .trait => |t| {
                 // Only while generic code is checked by itself: with real types it is a plain function.
                 s.use(.{ .span = name.span, .def = t.decl.name.span, .what = .{ .trait_ = 0 } });
-                s.by_trait.put(s.arena, Sema.spot(name.span), Sema.spot(t.decl.name.span)) catch @panic("out of memory");
+                if (s.open_defaults.items.len == 0) s.by_trait.put(s.arena, Sema.spot(name.span), Sema.spot(t.decl.name.span)) catch @panic("out of memory");
                 if (args.len + 1 != t.params.len) return c.fail("TYP_ARITY", span, "`{s}` takes {d} argument{s}, not {d}", .{ name.text, t.params.len - 1, if (t.params.len == 2) "" else "s", args.len });
                 if (t.params[0].is_mut) {
                     if (obj_ast) |o| _ = c.place(o);

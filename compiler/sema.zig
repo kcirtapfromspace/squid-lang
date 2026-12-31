@@ -62,6 +62,8 @@ pub const Adt = struct {
     fields: []const Field = &.{},
     variants: []const Variant = &.{},
     methods: std.StringArrayHashMapUnmanaged(u32) = .empty,
+    /// Its defaults were checked by themselves, or that is going on.
+    looked_at: bool = false,
 
     pub fn variant(a: *const Adt, name: []const u8) ?u32 {
         for (a.variants, 0..) |v, i| if (std.mem.eql(u8, v.name, name)) return @intCast(i);

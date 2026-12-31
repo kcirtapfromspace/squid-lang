@@ -57,6 +57,8 @@ pub struct Adt {
     fields: Vec(Field) = []
     variants: Vec(Variant) = []
     methods: HashMap(str, i64) = HashMap.new()
+    /// Its defaults were checked by themselves, or that is going on.
+    looked_at: bool = false
 }
 
 pub fn Adt.variant(self, name: str) -> Option(i64) {

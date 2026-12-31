@@ -2817,6 +2817,18 @@ fn plain(ty: i64, code: str) -> Val {
 }
 
 fn Fun.expr(mut self, mut g: Gen, n: tir.Node) !alloc !panic -> Val {
+    let v = self.expr_of(mut g, n)
+    let part = match n.kind {
+        .index(_, _) | .field(_, _) => true
+        _ => false
+    }
+    if n.ty != types.UNIT || !part { return v }
+    // Nobody takes a value that is nothing, but looking for it may stop the program.
+    self.line(g, "(void)${v.code};")
+    Val { code: "0", ty: types.UNIT, cheap: true }
+}
+
+fn Fun.expr_of(mut self, mut g: Gen, n: tir.Node) !alloc !panic -> Val {
     let saved_at = self.at
     self.at = n.span
     defer self.at = saved_at

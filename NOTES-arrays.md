@@ -44,9 +44,10 @@ No array moves to the heap by itself.
 
 ## What the review of the code found
 
-Twice the service that Codex runs on stopped a request as a possible security matter: once for the design, once for the
-code, after it had read for a while. The question was then put in other words, about programs that print the wrong thing,
-and in three parts, and all three were answered.
+Three times the service that Codex runs on stopped a request as a possible security matter: for the design, for the code,
+and for the repairs, after it had read for a while. Its message asks to put the question in other words. That was done,
+in smaller parts, about programs that print the wrong thing, and all of them were answered: the design, the code in three
+parts, and the repairs in two.
 
 **Older than arrays, and fixed here:**
 
@@ -61,18 +62,24 @@ and in three parts, and all three were answered.
 4. In `put(mut a[i], b[i])` and `a[i] += b[i]` with texts the program stopped at `a[i]` when both indexes were wrong. It
    is `b[i]` now. `tests/run/trap_order4.sq` to `6`.
 
+5. An element that is nothing was not looked for: `xs[5]` on an empty `Vec(unit)`, as a statement, went on.
+   `tests/run/trap_unit.sq`.
+
 **Mistakes of this branch, fixed:**
 
-5. `let [a, .., b] = [1; 2]` was refused: a `..` that stands for nothing lost the elements after it.
-6. Types that are too wide only for what a generic function is called with were not refused: `[Option(T); 5000]` with
+6. `let [a, .., b] = [1; 2]` was refused: a `..` that stands for nothing lost the elements after it.
+7. Types that are too wide only for what a generic function is called with were not refused: `[Option(T); 5000]` with
    `T = i64`, `Vec([T; 9000])` in a struct.
-7. `a[1 + 2]` and `a[-N]` were left to the running program.
-8. An empty struct was counted with no bytes, and has one.
-9. `0 << 63` was no length, `[0; 9223372036854775808]` was reported with another number, and two hints led nowhere
+8. `a[1 + 2]` and `a[-N]` were left to the running program.
+9. An empty struct was counted with no bytes, and has one.
+10. `0 << 63` was no length, `[0; 9223372036854775808]` was reported with another number, and two hints led nowhere
    (`.filled`, `.append`).
-10. Weak tests: `flow.py` never got to a write into an array in its first 200 programs, the test of floats in `prove.py`
+11. Weak tests: `flow.py` never got to a write into an array in its first 200 programs, the test of floats in `prove.py`
     could not fail, the property tests at the end of the random programs never ran, and nobody checked that what has no
     value as a constant really stops the program.
+12. The first repair of point 3 remembered the trait by the place in the source, and a default of a generic struct
+    (`f: fn(T) -> i64 = |a| a.len()`) could be looked at by somebody else before, or for other bounds after. Now each
+    struct's defaults are checked by themselves before anybody uses them. `tests/run/trait_defaults.sq`.
 
 **Not taken:**
 
@@ -80,6 +87,7 @@ and in three parts, and all three were answered.
   numbers. Say the type.
 - `struct Stop { children: [Stop; 0] }` is endless. Rust says the same.
 - The tag of an enum does not count (see above; the book says it now).
+- `struct Box<T> { f: fn([T; 9000]) -> i64 }` may be named with `T = i64`. The function that would go in there is refused.
 - What happens if the library has no `Vec._from_array`: the library is part of the compiler.
 
 ## What was found on the way
@@ -89,13 +97,31 @@ and in three parts, and all three were answered.
   `tests/run/arrays_late.sq` and `x_late` in `fuzz.py` exist. The other one, the order of two traps, only the written
   tests see: the model does not know which of two traps comes first.
 
-@NUMBERS@
+## Speed
+
+Three programs of our own, each in Squid and in Rust with the same algorithm, none of them from `evals/`. `squidc build`
+against `rustc -O -C overflow-checks=on -C codegen-units=1`, five rounds, alternating, user time, on an M-series Mac that
+had other work to do as well (a load of about 5). Best round of each, and the median of the five ratios; two runs.
+
+| | Squid | Rust | best / best | median |
+|---|---:|---:|---:|---:|
+| `bits`: a trie, two links in the node, `[i64; 2]` | 0.220 / 0.202 s | 0.212 / 0.194 s | 1.04 / 1.04 | 1.07 / 1.04 |
+| `nibbles`: a trie, 16 links, `[i64; 16]` | 0.271 / 0.209 s | 0.249 / 0.193 s | 1.09 / 1.08 | 1.07 / 1.09 |
+| `turns`: products of 4×4 matrices by value | 0.212 / 0.210 s | 0.212 / 0.210 s | 1.00 / 1.00 | 1.00 / 1.00 |
+| `bits` with a `Vec` for the two links | 0.861 / 0.613 s | | | |
+
+The goal was 1.10. In `nibbles` the loop over the array is the same as Rust's, instruction for instruction; what is left
+is in filling a `Vec(u8)`. With a `Vec` for the links the same trie takes three to four times as long. An earlier run
+under a load of 40 gave the same ratios (1.00, 1.11, 1.02) and times three times as long.
+
+`evals/heldout2/prefixes.sq` was not touched and not measured again. It has its links in a `Vec`, so nothing changes for
+it until somebody writes it with an array, and then it is no blind trial any more.
 
 ## Sentences for other files
 
 - `CHANGELOG.md`, next: **Arrays of fixed size.** `[i64; 4]` is a type: four numbers that lie in the value itself, in a
   struct for instance, with no memory of their own. `[0; 4]` makes one. A trie with two links in each node is as fast as
-  the same in Rust, and 3.5 times as fast as with a `Vec` for the links.
+  the same in Rust within 5%, and three times as fast as with a `Vec` for the links.
 - `CHANGELOG.md`, next, fixed: `f(mut a, a?)` could read memory that the call had already given back. Generic code calls
   the method of the trait also where the type has one of the same name. Functions of the library that start with `_` can
   no longer be called by their full name.
