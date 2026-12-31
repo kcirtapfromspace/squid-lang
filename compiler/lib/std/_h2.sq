@@ -385,7 +385,8 @@ fn Conn._take(mut self: Conn, kind: i64, flags: i64, id: i64, data: Vec(u8), fro
             self.spend(1, mut out)
             if id != 0 { return self.fail(PROTOCOL_ERROR, mut out) }
             if length != 8 { return self.fail(SIZE_ERROR, mut out) }
-            if flags & ACK != 0 { return }
+            // After the goodbye there is no answer.
+            if flags & ACK != 0 || self.dead { return }
             frame(mut out, 8, PING, ACK, 0)
             out.extend(data[from..to])
         }
@@ -419,6 +420,7 @@ fn Conn._take(mut self: Conn, kind: i64, flags: i64, id: i64, data: Vec(u8), fro
 fn Conn._settings(mut self: Conn, flags: i64, id: i64, data: Vec(u8), from: i64, to: i64, mut out: Vec(u8)) !alloc {
     let length = to - from
     self.spend(1 + length / 60, mut out)
+    if self.dead { return }
     if id != 0 { return self.fail(PROTOCOL_ERROR, mut out) }
     if length % 6 != 0 || (flags & ACK != 0 && length != 0) { return self.fail(SIZE_ERROR, mut out) }
     if flags & ACK != 0 { return if !self.set { self.fail(PROTOCOL_ERROR, mut out) } }
@@ -730,6 +732,8 @@ fn _private(line: str) !alloc -> bool {
 /// this can only be done over HTTP/1.
 pub fn reply(mut c: Conn, id: i64, status: i64, date: str, lines: str, body: Vec(u8), writer: bool, now: i64, mut out: Vec(u8)) !alloc -> bool {
     let .some(i) = c.find(id) else { return false }
+    // Perhaps nobody could look at the time while the handler ran, and it took longer than a connection may have nothing to do.
+    c.busy_at = now
     c.streams[i].asked = false
     if c.streams[i].gone || c.dead || status == 0 {
         if status == 0 && !c.streams[i].gone { c.refuse_stream(id, HTTP_1_1_REQUIRED, mut out) } else { c.settle(i, mut out) }
@@ -789,6 +793,7 @@ fn Conn._piece(mut self: Conn, i: i64, now: i64, mut out: Vec(u8)) !alloc -> boo
 /// Puts frames into `out` until it has `most` bytes or nothing can go. Each stream has its turn.
 pub fn pull(mut c: Conn, most: i64, now: i64, mut out: Vec(u8)) !alloc {
     let waiting = 0
+    if !c.streams.is_empty() { c.busy_at = now }
     while c.busy > 0 && c.room > 0 && out.len() < most && waiting < c.streams.len() && !c.dead {
         c.turn = if c.turn + 1 < c.streams.len() { c.turn + 1 } else { 0 }
         if c._piece(c.turn, now, mut out) { waiting = 0 } else { waiting += 1 }
@@ -799,6 +804,7 @@ pub fn pull(mut c: Conn, most: i64, now: i64, mut out: Vec(u8)) !alloc {
 /// With nothing in it, it only asks. `ends`: there will be no more.
 pub fn write(mut c: Conn, id: i64, piece: Vec(u8), ends: bool, now: i64, mut out: Vec(u8)) !alloc -> i64 {
     let .some(i) = c.find(id) else { return 2 }
+    c.busy_at = now
     if c.dead || c.streams[i].gone {
         if ends {
             c.streams[i].writer = false
@@ -923,6 +929,25 @@ test "a request, its answer, and the time after it" {
     out = []
     assert_eq(tick(mut c, false, 1100, mut out), -1)
     assert_eq(_frames(out), "7.0 0:8")
+}
+
+test "after a long handler there is time for the next request" {
+    let c = Conn {}
+    let out: Vec(u8) = []
+    _open(mut c, mut out)
+    let data: Vec(u8) = []
+    let asks = 0
+    let method = ""
+    let target = ""
+    let got: Vec(http.Header) = []
+    let body: Vec(u8) = []
+    _asks(true, 1, GET, mut data)
+    let _ = feed(mut c, data, 1, mut asks, mut out)
+    assert_eq(next(mut c, mut method, mut target, mut got, mut body), 1)
+    // The only thread was in the handler, so nobody called `tick`.
+    assert(!reply(mut c, 1, 200, "Date: today", "", "hello".bytes(), false, 5000, mut out))
+    assert_eq(tick(mut c, false, 5001, mut out), 0)
+    assert_eq(tick(mut c, false, 6000, mut out), -1)
 }
 
 test "a body waits for its windows, and not for ever" {

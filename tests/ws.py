@@ -1578,6 +1578,8 @@ def test_close_behind_a_blocked_message(client_bin: str):
             key = head.split("Sec-WebSocket-Key: ")[1].split("\r\n")[0]
             conn.sendall(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                           f"Sec-WebSocket-Accept: {ws_accept_value(key)}\r\n\r\n").encode())
+            # On a busy machine it takes a while until the message is made. One that has not begun would not be sent at all.
+            conn.recv(1, socket.MSG_PEEK)
             time.sleep(0.5)
             conn.sendall(build_frame(8, b"\x03\xe8"))
             r, sent, took = p.communicate(timeout=30)[0].split()

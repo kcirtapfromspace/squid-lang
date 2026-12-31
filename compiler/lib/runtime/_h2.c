@@ -24,7 +24,8 @@ struct HttpMux {
     HttpTls *tls;
     /// Where it is waited for, or below zero while it moves.
     int queue;
-    bool writing;
+    /// It waits for room. It does not listen any more. The client has broken the rules.
+    bool writing, deaf, wrong;
     void *state;
     /// The start of a frame whose rest has not come, and what has not gone out.
     SqVec *in, *out;
@@ -82,14 +83,16 @@ static void mux_drop(SqHandle *h) {
 // ---- waiting
 
 /// Called under the lock.
+/// Once it is over, nobody reads what still comes. To be told of it all the same would never end while the farewell waits for room.
 static void mux_wants(HttpMux *m) {
+    m->deaf = m->over;
     if (m->queue < 0) return;
 #ifdef __linux__
-    struct epoll_event e = {.events = EPOLLIN | (m->writing ? EPOLLOUT : 0), .data.ptr = m->c};
+    struct epoll_event e = {.events = (m->deaf ? 0 : EPOLLIN) | (m->writing ? EPOLLOUT : 0), .data.ptr = m->c};
     if (epoll_ctl(m->queue, EPOLL_CTL_MOD, m->fd, &e) < 0 && errno == ENOENT) epoll_ctl(m->queue, EPOLL_CTL_ADD, m->fd, &e);
 #else
     struct kevent e[2];
-    EV_SET(&e[0], m->fd, EVFILT_READ, EV_ADD, 0, 0, m->c);
+    EV_SET(&e[0], m->fd, EVFILT_READ, EV_ADD | (m->deaf ? EV_DISABLE : EV_ENABLE), 0, 0, m->c);
     EV_SET(&e[1], m->fd, EVFILT_WRITE, m->writing ? EV_ADD : EV_DELETE, 0, 0, m->c);
     kevent(m->queue, e, 2, NULL, 0, NULL);
 #endif
@@ -198,7 +201,8 @@ static bool mux_flush(HttpMux *m) {
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) {
             good = n < 0 && errno == EAGAIN;
-            m->unsent = net_unsent(m->fd);
+            // Only what goes out changes this, or it would never be less when somebody looks.
+            if (gone || !m->writing) m->unsent = net_unsent(m->fd);
             break;
         }
         m->sent += n;
@@ -214,8 +218,8 @@ static bool mux_flush(HttpMux *m) {
         }
     }
     bool writing = good && (left || (m->tls && m->tls->want_write));
-    if (writing != m->writing) {
-        if (writing) m->moved = http_now();
+    if (writing != m->writing || m->over != m->deaf) {
+        if (writing && !m->writing) m->moved = http_now();
         m->writing = writing;
         mux_wants(m);
     }
@@ -251,7 +255,7 @@ static bool mux_read(HttpWorker *w, HttpMux *m) {
         (*into)->len += n;
         int64_t used = mux_feed(m, *into, now, &asks), left = (*into)->len - used;
         if (used < 0) {
-            m->over = true;
+            m->over = m->wrong = true;
             left = 0;
         }
         if (!rest) {
@@ -304,7 +308,8 @@ static bool mux_step(HttpWorker *w, HttpConn *c, bool ready, bool own) {
     }
     if (good) good = mux_flush(m);
     bool unsent = m->writing;
-    if (own && good && unsent && now - m->moved >= s->idle) {
+    // Whoever has broken the rules and does not even take the farewell need not be waited for as long as others.
+    if (own && good && unsent && now - m->moved >= (m->wrong && s->idle > 2000 ? 2000 : s->idle)) {
         // As for HTTP/1: the system takes a megabyte at once, and then has no room for a long time.
         int left = net_unsent(m->fd);
         good = left < m->unsent;
@@ -356,12 +361,14 @@ static bool mux_begin(HttpWorker *w, HttpConn *c) {
     sq_str_drop(c->in);
     c->in = SQ_LIT("");
     mux_start(m, m->moved);
+    // It is looked at from now on, and not only when a request of HTTP/1 would be late.
+    c->deadline = m->moved;
     http_unwatch(w->queue, c);
     c->mux = m;
     mux_watch(w->queue, c);
     if (m->in) {
         int64_t asks = 0, used = mux_feed(m, m->in, m->moved, &asks);
-        if (used < 0) m->over = true;
+        if (used < 0) m->over = m->wrong = true;
         else {
             m->in->len -= used;
             memmove(m->in->data, m->in->data + used, (size_t)m->in->len);

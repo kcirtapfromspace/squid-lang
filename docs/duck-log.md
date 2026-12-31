@@ -20354,3 +20354,28 @@ Plain HTTP/1 before and after, in turns on a quiet machine (`h2load --h1`, six r
 | --- | --- | --- |
 | 32 | 180, 190, 193, 193, 193, 194 | 192, 192, 192, 193, 193, 194 |
 | 200 | 162, 164, 164, 164, 165, 165 | 164, 165, 166, 167, 170, 179 |
+
+## Round 25 - 2026-12-31: what the first day on another system found
+
+`ubuntu-latest` at GitHub has become Ubuntu 26.04 for some of the machines, with OpenSSL 3.5.5 instead of 3.0. One job never ended there. Behind it were four mistakes in the HTTP server and one in the runner of the tests, all of them only on
+this branch and in no release.
+
+1. **One request could end a server with HTTP/3.** OpenSSL 3.5.5 frees the buffer of a stream when all of it has arrived, and `SSL_get_stream_write_state` still reads it (3.5.10 asks a flag). We ask that as long as the client uploads. So: an
+   upload that is refused early, and a client that goes on sending. The server does not ask any more once the whole answer has arrived. The client of the tests did the same, which is how it was found.
+2. **An HTTP/2 connection that was over could keep a thread busy.** The client breaks the rules, never reads and goes on sending: the goodbye does not get out, nobody reads any more, and epoll reports that there is something to read, for ever.
+   Four such clients: 11.8 s of work in 6 s, now 0.01. The server stops listening then, and such a client has two seconds without progress. Whoever takes it slowly gets all of it.
+3. **The first look at the clock came after `idle`, not after half a second**, as the connection kept the deadline that it had for HTTP/1. With that put right, a test failed that had passed by luck: after a handler longer than `idle`, on
+   the only thread, the connection seemed to have had nothing to do, and the goodbye came with the answer. The end of a request counts now.
+4. **An HTTP/3 stream that waits for its client kept the thread busy, and waited for ever.** `quic_write` said that it had done something when nothing had gone out. And if all that the client had room for had arrived, the server thought that it
+   was not the client's fault. A client could hold a thread of `http.stream` for each stream that way. It goes after `idle` now, as with HTTP/2. A damaged network did it once by accident, in a test that used to pass.
+5. **`tests/all.py` waited for a pipe that a server of a crashed suite held open.** Each suite has a group of its own now, which ends with it, and an hour at most. The jobs at GitHub end after 90 minutes.
+
+Codex read the first three and found five more: the limit of 2 s compared a number with itself, so a slow client that did take its goodbye would have been cut off (this was in the old code too, with `idle`); three ways in which the new runner could
+leave something behind; and a client of the tests that thought it was done too early. All five are fixed, and each server mistake has a test that fails without its fix.
+
+Its second look, at what was fixed after that, found two more: the runner missed what a suite had started in a group of its own when it was ended during the suites that run alone, and the end of a stream that nobody takes could wait 50 ms
+before it was sent. The test with the slow client found the last one: a server that had said goodbye to a client for sending too many PINGs still answered that PING.
+
+One test was wrong and not the server: `ws.py` sent its Close half a second after the start and took it that the client was in the middle of its message by then. On a busy machine that had not begun. It waits for the first byte now.
+
+What it says about us: everything had passed on Debian with 3.5.10 and on Ubuntu 24.04 without HTTP/3. "Works with OpenSSL 3.5" had been tried with one 3.5.

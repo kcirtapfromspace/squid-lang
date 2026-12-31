@@ -32,7 +32,7 @@ def _library():
             ("SSL_new", p, p), ("SSL_free", None, p), ("SSL_set_fd", i, p, i), ("SSL_set1_initial_peer_addr", i, p, p), ("SSL_ctrl", ctypes.c_long, p, i, ctypes.c_long, p), ("SSL_set1_host", i, p, ctypes.c_char_p),
             ("SSL_set_alpn_protos", i, p, ctypes.c_char_p, i), ("SSL_set_blocking_mode", i, p, i), ("SSL_set_default_stream_mode", i, p, u), ("SSL_set_incoming_stream_policy", i, p, i, q),
             ("SSL_connect", i, p), ("SSL_get_error", i, p, i), ("SSL_new_stream", p, p, q), ("SSL_accept_stream", p, p, q), ("SSL_get_stream_id", q, p),
-            ("SSL_write_ex2", i, p, ctypes.c_char_p, z, q, ctypes.POINTER(z)), ("SSL_read_ex", i, p, p, z, ctypes.POINTER(z)), ("SSL_get_stream_write_state", i, p),
+            ("SSL_write_ex2", i, p, ctypes.c_char_p, z, q, ctypes.POINTER(z)), ("SSL_read_ex", i, p, p, z, ctypes.POINTER(z)), ("SSL_get_stream_write_state", i, p), ("SSL_get_value_uint", i, p, u, u, ctypes.POINTER(q)),
             ("SSL_get_stream_read_error_code", i, p, ctypes.POINTER(q)), ("SSL_get_stream_write_error_code", i, p, ctypes.POINTER(q)), ("SSL_stream_conclude", i, p, q), ("SSL_stream_reset", i, p, ctypes.POINTER(Code), z),
             ("SSL_handle_events", i, p), ("SSL_get_event_timeout", i, p, ctypes.POINTER(Time), ctypes.POINTER(i)), ("SSL_get_conn_close_info", i, p, ctypes.POINTER(Closed), z),
             ("SSL_shutdown_ex", i, p, q, ctypes.POINTER(Code), z), ("SSL_get1_peer_certificate", p, p), ("X509_get_subject_name", p, p), ("X509_NAME_oneline", ctypes.c_char_p, p, p, i), ("X509_free", None, p), ("SSL_get_shutdown", i, p),
@@ -56,6 +56,8 @@ class Quic:
         self.timeout, self.streams, self.fresh = timeout, {}, True
         # What came for each stream, how it ended ("end", or the code of the reset), and with what code the server does not want ours.
         self.data, self.ends, self.stopped, self.waiting = {}, {}, {}, {}
+        self.said = set()  # What we have sent to the end.
+        self.unread = set()  # What we leave where it is, so that the server gets no more room for it.
         self.ctx = lib.SSL_CTX_new(lib.OSSL_QUIC_client_method())
         assert lib.SSL_CTX_load_verify_locations(self.ctx, str(ca).encode(), None)
         lib.SSL_CTX_set_verify(self.ctx, 1, None)
@@ -139,12 +141,13 @@ class Quic:
         """Everything, once there is room."""
         data = self.waiting.pop(id, (b"", False))[0] + data
         n = ctypes.c_size_t()
-        if end and not data and id in self.streams: lib.SSL_stream_conclude(self.streams[id], 0)
+        if end and not data and id in self.streams and lib.SSL_stream_conclude(self.streams[id], 0): self.said.add(id)
         while data and id in self.streams:
             lib.ERR_clear_error()
             piece = data[:65536]
             if lib.SSL_write_ex2(self.streams[id], piece, len(piece), 1 if end and len(piece) == len(data) else 0, ctypes.byref(n)):
                 data = data[n.value:]
+                if not data and end: self.said.add(id)
                 if not data: break
             elif lib.SSL_get_error(self.streams[id], 0) != WANT_WRITE: break
             else: self.step()
@@ -160,13 +163,19 @@ class Quic:
         lib.SSL_free(self.streams.pop(id))
         lib.SSL_handle_events(self.ssl)
 
+    def arrived(self, id, s):
+        """Whether the server has all of it. Then OpenSSL 3.5.5 must not be asked how that half is doing: it reads what it has freed."""
+        used = ctypes.c_uint64()
+        lib.SSL_get_value_uint(s, 0, 8, ctypes.byref(used))
+        return id in self.said and not used.value
+
     def step(self, most=0.05):
         """Takes what there is, and waits a little if that is nothing."""
         lib.SSL_handle_events(self.ssl)
         while s := lib.SSL_accept_stream(self.ssl, 1): self.streams[lib.SSL_get_stream_id(s)] = s
         any, n = False, ctypes.c_size_t()
         for id, s in list(self.streams.items()):
-            if id not in self.ends and id & 3 != 2:
+            if id not in self.ends and id & 3 != 2 and id not in self.unread:
                 while True:
                     lib.ERR_clear_error()
                     if lib.SSL_read_ex(s, self.buffer, 65536, ctypes.byref(n)):
@@ -182,7 +191,7 @@ class Quic:
                     any = True
                     break
             # OpenSSL says that we have reset it, which it has done for us, with the code of the other side.
-            if id not in self.stopped and id & 3 != 3 and lib.SSL_get_stream_write_state(s) == 4:
+            if id not in self.stopped and id & 3 != 3 and not self.arrived(id, s) and lib.SSL_get_stream_write_state(s) == 4:
                 code = ctypes.c_uint64()
                 lib.SSL_get_stream_write_error_code(s, ctypes.byref(code))
                 self.stopped[id] = code.value

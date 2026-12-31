@@ -21,6 +21,7 @@ jobs:
         # `self`: the second compiler, in Squid, gives the same messages and the same C as the first, and builds itself.
         part: [all, self]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     env:
       SQUID_CC: clang
       SQUID_SLOW: 4
@@ -51,6 +52,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     env:
       SQUID_CC: clang
     steps:
