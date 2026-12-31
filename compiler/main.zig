@@ -130,10 +130,18 @@ const App = struct {
         var d = Io.Dir.cwd().openDir(app.io, dir, .{ .iterate = true }) catch return;
         defer d.close(app.io);
         var w = try d.walk(app.a);
-        while (try w.next(app.io)) |e| if (e.kind == .file and std.mem.endsWith(u8, e.basename, ".sq")) {
-            const file = p.join(&.{ dir, e.path });
+        var names: std.ArrayList([]const u8) = .empty;
+        while (try w.next(app.io)) |e| if (e.kind == .file and std.mem.endsWith(u8, e.basename, ".sq")) try names.append(app.a, try app.a.dupe(u8, e.path));
+        // A folder has them in an order of its own, on Linux another one on each machine.
+        std.mem.sort([]const u8, names.items, {}, byName);
+        for (names.items) |name| {
+            const file = p.join(&.{ dir, name });
             if (!std.mem.eql(u8, file, but)) _ = try p.load(file, pkg);
-        };
+        }
+    }
+
+    fn byName(_: void, x: []const u8, y: []const u8) bool {
+        return std.mem.lessThan(u8, x, y);
     }
 
     fn writeJson(app: *App, w: *Io.Writer) !void {
@@ -721,11 +729,7 @@ const App = struct {
                 if (e.kind == .file and std.mem.endsWith(u8, e.basename, ".sq") and std.mem.indexOf(u8, e.path, "/.") == null) try out.append(app.a, try std.fs.path.join(app.a, &.{ g, e.path }));
             }
         }
-        std.mem.sort([]const u8, out.items, {}, struct {
-            fn f(_: void, x: []const u8, y: []const u8) bool {
-                return std.mem.lessThan(u8, x, y);
-            }
-        }.f);
+        std.mem.sort([]const u8, out.items, {}, byName);
         return out.items;
     }
 

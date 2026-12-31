@@ -19515,3 +19515,33 @@ The 24 held-out programs, finished with `squidc build`, against Rust, geometric 
 | Zig's LLVM, now | 1.10 | 0.92 |
 
 Zig hands clang `-O2` whether one asks for `-O1` or `-O3`. A guess that it was the processor (Zig builds for any ARM, Apple for the M1) was tried first, and wrong: no difference. The `cc` that the installer writes now repeats the level in a way that clang hears.
+
+### What GitHub's machines found
+
+- *The two compilers wrote different C on one machine of four.* For the tests of a project, the one in Zig loaded the files that only tests use in the order in which the folder lists them. ext4 has another order on each machine. The one in Squid sorts, so the released compiler never did this. It could not show while there was only one such file; `native_check.sq` and `native_print.sq` are two. `tests/cli.py` now has 24.
+- *Homebrew has nothing ready for Intel Macs any more*, and built libpq from its source for more than a quarter of an hour. The job there leaves out `std/postgres` and `std/sql`, and says so.
+
+## Round 24 - 2026-12-30: the roadmap, several at once
+
+The user asked for agents to work on the roadmap. Its five items touch each other little enough to be built side by side. What is settled before anyone starts:
+
+**Arrays of fixed size** (item 2)
+- `[T; N]` is a type, `N` a literal or a `const` from 0 to 65,536. An array is a value like any other, lies inside the struct or the list that has it, and has no header, no count and no pointer.
+- `[a, b]` becomes an array where the context wants one, otherwise a `Vec` as before. `[x; N]` repeats, and is always an array.
+- Index, assignment, `mut a[i]`, `len`, `for`, list patterns, `==`, hashing, showing and `to_vec()`. A write needs no `!alloc`. An index known to be out of range does not compile.
+- No type parameter for a length. Generic code sees an array as one type `T`.
+
+**Folders and hosts** (item 1)
+- Two ways, and both only take away: `[limits]` in `squid.toml` for what is known when the program is built, and a call in `std` for what the arguments say. After that nothing gets it back, C code included.
+- Folders for reading and for writing, ports for listening, hosts with ports for connecting.
+- No promise beyond what the kernel holds. Where only our own code checks, the documents say so in the same table. Landlock and Apple's sandbox know folders and ports, and no hosts: that part needs an idea.
+
+**A debugger** (item 4)
+- Installing Squid has to be enough: no lldb, no gdb, no signing, no developer mode.
+- So the program helps: `squidc debug` builds it with a stop at each statement and a table of the names in scope. The same C goes both ways, to our own machine code and to the C compiler.
+- A prompt in the terminal, and the Debug Adapter Protocol for editors. Values are shown as `print` shows them.
+
+**Compatibility** (item 3)
+- Every program of the guide, the examples and the tests, as it was in each published version, is kept and compiled by the one at hand, or repaired by `squidc fix`. What broke before that is listed.
+
+**HTTP/2 and tasks that end together** (item 5) come after that.

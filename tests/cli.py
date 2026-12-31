@@ -35,6 +35,13 @@ with tempfile.TemporaryDirectory() as tmp:
         (folder / file).write_text(f'import "{name}"\nfn main() !io {{ print(_lz.log2(8)) }}\n')
         error = squidc("check", file, cwd=folder, want=1)
         check("internal module stays private", "IMP_NOT_FOUND" in error and "squidc fix" not in error, error)
+    # A folder lists its files in an order of its own, on Linux another one on each machine. The tests run by name.
+    many = package(tmp, "many", "")
+    names = [f"m{i:02}" for i in range(24)]
+    for name in names[1::2] + names[-2::-2]:
+        (many / f"src/{name}.sq").write_text(f'test "{name}" {{ }}\n')
+    ran = [line.split()[1] for line in squidc("test", cwd=many).splitlines() if line.startswith("ok ")]
+    check("test files run in the order of their names", ran == names, ran)
     squidc("new", "app", cwd=tmp)
     app = tmp / "app"
     main = app / "src/main.sq"

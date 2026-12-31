@@ -55,7 +55,8 @@ jobs:
           version: 0.16.0
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y clang libcurl4-openssl-dev libsqlite3-dev zlib1g-dev libpq-dev
-      - if: runner.os == 'macOS'
+      # Homebrew has nothing ready for an Intel Mac. It would build libpq and all below it for more than a quarter of an hour.
+      - if: matrix.os == 'macos-latest'
         run: brew install libpq
       - run: zig build && zig-out/bin/squidc run self/pack.sq && zig-out/bin/squidc build self -o zig-out/bin/squidc-self
       - run: python3 tools/native_symbols.py --check && python3 tools/native_protos.py --check
@@ -63,5 +64,7 @@ jobs:
         env:
           SQUIDC_SELF: zig-out/bin/squidc-self
       - run: python3 tests/native.py 1000
+        env:
+          SQUID_SKIP: ${{ matrix.os == 'macos-15-intel' && 'postgres sql' || '' }}
   pack:
     uses: ./.github/workflows/pack.yml

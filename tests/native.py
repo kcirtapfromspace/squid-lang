@@ -13,6 +13,7 @@ WORKERS = int(os.environ.get("SQUID_TEST_JOBS", 4))
 env = dict(os.environ, SQUID_NATIVE="only", SQUIDC=SQUIDC)
 # `env.program` gives a file to start again, and a program in memory has none. Their tests go by way of C.
 BY_C = ("config", "env", "term", "tui")
+SKIP = os.environ.get("SQUID_SKIP", "").split()  # Modules whose library this machine does not have.
 
 
 def program(path):
@@ -98,7 +99,8 @@ def many(what, jobs, one):
 
 
 good = many("programs", sorted(Path("tests/run").glob("*.sq")), program)
-good &= many("modules of the library", sorted(p for p in Path("compiler/lib/std").resolve().glob("*.sq") if p.stem != "core"), module)
+good &= many("modules of the library", sorted(p for p in Path("compiler/lib/std").resolve().glob("*.sq") if p.stem not in ("core", *SKIP)), module)
+if SKIP: print("left out:", *SKIP)
 good &= many("squidc writes the same C", ["self"], lambda _: itself())
 good &= many("the same as by C at the edges", ["edges"], lambda _: edges())
 for name in ("fuzz", "flow"):
