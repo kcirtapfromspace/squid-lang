@@ -19503,3 +19503,15 @@ The two goals for building, 0.02 s and 0.25 s, are met. The one for running was 
 - *A crash that says nothing counted as passed, and a missing line of a trace did too.* Two holes in `tests/native.py`, the kind that costs most.
 
 The surroundings of these findings became a test that compares both ways in fourteen odd situations. Its first version compared two equal error messages, since its program did not compile. Now it begins by making sure that the program runs.
+
+### As fast as Rust with the LLVM that comes along?
+
+The 24 held-out programs, finished with `squidc build`, against Rust, geometric means of five rounds on an M5 Mac:
+
+| C compiler | second set (12) | first set (12) |
+|---|---|---|
+| Apple's | 1.11 | 0.92 |
+| Zig's LLVM, first try | 1.11 | 1.01 |
+| Zig's LLVM, now | 1.10 | 0.92 |
+
+Zig hands clang `-O2` whether one asks for `-O1` or `-O3`. A guess that it was the processor (Zig builds for any ARM, Apple for the M1) was tried first, and wrong: no difference. The `cc` that the installer writes now repeats the level in a way that clang hears.

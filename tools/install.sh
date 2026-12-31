@@ -116,12 +116,15 @@ works() {
     cat > "$new/cc" <<EOF || return 1
 #!/bin/sh
 # The C compiler that squidc uses for programs that need no library of the system. tools/install.sh writes this file.
+level=
 folder=$1
 here=\${0%/*}
 here=\${here%/new.??????}/\$folder
 cache=\${SQUID_CACHE:-$caches/squid}/llvm
 export ZIG_LIB_DIR="\$here/lib" ZIG_GLOBAL_CACHE_DIR="\$cache" ZIG_LOCAL_CACHE_DIR="\$cache"
-exec "\$here/zig" cc -target $target -fno-sanitize=undefined "\$@"
+# Zig makes -O2 of -O1 and -O3. What clang hears last counts.
+for x; do case "\$x" in -O[0-3]) level=\$x ;; esac; done
+exec "\$here/zig" cc -target $target -fno-sanitize=undefined "\$@" \${level:+-Xclang "\$level"}
 EOF
     printf '#include <stdio.h>\nint main(void) { puts("works"); return 0; }\n' > "$new/try.c" &&
         chmod 755 "$new/cc" &&
