@@ -20354,3 +20354,19 @@ Plain HTTP/1 before and after, in turns on a quiet machine (`h2load --h1`, six r
 | --- | --- | --- |
 | 32 | 180, 190, 193, 193, 193, 194 | 192, 192, 192, 193, 193, 194 |
 | 200 | 162, 164, 164, 164, 165, 165 | 164, 165, 166, 167, 170, 179 |
+
+## Round 25: the sea in front, without a script (2026-12-31)
+
+A draft of the home page had its sea calculated by a Squid program in WebAssembly, with JavaScript between that and WebGL. It was fast and beautiful, and it broke the one rule of this site: everything here is made by Squid, and
+no page runs a script. So the sea is a picture now, written by `site/src/sea.sq` when the site is built.
+
+- **The waves are real, only the time is not.** Seven waves with the speed that deep water gives them bend the light; the cells are what is left between the bright lines. All of them come around in 16 seconds, so 16 moments are a loop
+  without a seam. The browser goes from one to the next (SMIL on `d`).
+- **Steps instead of places** in the paths: 457 KB instead of 669, 186 KB instead of 291 packed, and not one pixel differs.
+- **What answers the visitor is CSS.** The water has 60 fields. The one under the pointer starts its rings small and at once (`transition: none`), and when the pointer leaves, they grow and fade. The squid looks there, and the ink
+  drifts away from there. A click is a link to `#sea`; the keyboard reaches it as well.
+- What it costs: 60 pictures a second, with the main thread busy for 42 % of the time, against 39 % for the page before. The sea by itself takes 7 %; the rest is the squid, as before.
+- The long page lives on as `/tour/`. The home page is short: what it is, try it, follow a call, how fast, install.
+
+Codex reviewed it and found seven things, all right: two pictures that kept moving for people who asked for less motion, a focus ring behind the squid, focus colours that could not be seen on every ground, a colour with too little
+contrast, a sentence about `std/regex` that was not quite true (it may look for a needed word first), a comment, and a rule in CSS without effect.

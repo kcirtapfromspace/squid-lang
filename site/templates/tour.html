@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A tour of Squid</title>
+<meta name="description" content="Squid is a small compiled language for services and tools. A signature tells what a function can do, and everything is a value.">
+<link rel="canonical" href="https://squid-lang.org/tour/">
+<meta property="og:title" content="A tour of Squid">
+<meta property="og:description" content="Squid is a small compiled language for services and tools. A signature tells what a function can do, and everything is a value.">
+<meta property="og:url" content="https://squid-lang.org/tour/">
+<meta property="og:image" content="https://squid-lang.org/card.png">
+<meta property="og:image:alt" content="A squid made of colour cells. A language that shows what it does.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="/eye.svg" type="image/svg+xml">
+<link rel="preload" href="/loligo.ttf" as="font" type="font/ttf" crossorigin>
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/home.css">
+
+</head>
+<body>
+
+<header class="top">
+<a class="brand" href="/"><img src="/eye.svg" alt="" width="30" height="30">Squid</a>
+<nav aria-label="Main">
+<a href="/#try">Try</a>
+<a href="/guide/">Guide</a>
+<a href="/library/">Library</a>
+<a href="/examples/">Examples</a>
+<a href="/tour/" aria-current="page">Tour</a>
+<a href="https://github.com/kcirtapfromspace/squid-lang/tree/v1">GitHub</a>
+</nav>
+</header>
+<div class="wide tour"><h1>A tour of Squid</h1>
+<nav><a href="#values">Values</a> <a href="#safe">Memory</a> <a href="#threads">Threads</a> <a href="#sure">Proofs</a> <a href="#service">Services</a> <a href="#live">Shared skin</a> <a href="#made">Typography</a> <a href="#time">Profiling</a> <a href="#self">Compiler</a> <a href="#who">Origins</a></nav></div>
+<section class="band yellow" id="values">
+<div class="wide split">
+<div>
+<h2><span>A copy</span> <span>is a copy</span></h2>
+<p>Everything is a value. Give a list to another function, another thread, another name: whatever they do with it, yours stays as it was.</p>
+<p>Copying costs nothing until somebody writes. Then the list divides, once. There are no references, no lifetimes, no garbage collector and no <code>free</code>.</p>
+<pre class="story">{{part:story}}</pre>
+</div>
+<div class="division"><picture><source media="(prefers-reduced-motion:reduce)" srcset="/divided.svg"><img src="/division.svg" alt="A round colony of coloured cells. When one name writes to it, it divides into two." width="860" height="420"></picture></div>
+</div>
+</section>
+<section class="band red" id="safe">
+<div class="wide two">
+<div>
+<h2><span>Memory</span> <span>that holds</span></h2>
+</div>
+<div>
+<p>Squid is memory safe. The faults that let strangers into programs written in C cannot be written down here, or they stop the program and say where.</p>
+</div>
+</div>
+<ul class="wide tiles">{{part:safe}}</ul>
+<div class="wide foot">
+<p>It rests on a runtime of {{part:runtime_lines}} lines of C and on the compiler, so those are attacked: thousands of random programs, address and thread sanitizers, allocations that fail on purpose. Your own calls to C are outside the promise, and a package that makes any is refused until you say that you trust it. <a href="/safety/">What is promised, and what is not</a></p>
+</div>
+</section>
+<section class="band teal" id="threads">
+<div class="wide two">
+<div>
+<h2><span>Many threads,</span> <span>one picture</span></h2>
+</div>
+<div>
+<p>Threads cannot change each other's data, because everything is a value. They send copies through channels. Here every thread takes the next cell until none is left, and the pictures fill at the pace of the real runs.</p>
+</div>
+</div>
+<div class="wide paintings">{{part:paintings}}</div>
+<div class="wide pair"><pre>{{code:record/threads.sq#work}}</pre>
+<pre>{{code:record/threads.sq#run}}</pre></div>
+</section>
+<section class="band ink" id="sure">
+<div class="wide two">
+<div>
+<h2><span>Three ways</span> <span>to be sure</span></h2>
+</div>
+<div>
+<p>A test shows that something works once. Squid has three tools that go further, and all of them work on plain Squid code. What they answer here comes from real runs.</p>
+</div>
+</div>
+<div class="wide tabs">
+<input type="radio" name="sure" id="u1" checked><label for="u1">For every input</label>
+<input type="radio" name="sure" id="u2"><label for="u2">For a hundred</label>
+<input type="radio" name="sure" id="u3"><label for="u3">In every order</label>
+<div class="panel p1"><div class="split code-first top-first">
+<pre>{{code:record/search.sq#search}}</pre>
+<div>
+<p>A contract says what comes out. <code>squidc prove</code> shows that it holds for every list there is, and that no index is ever out of range.</p>
+{{part:proof_right}}
+<p class="small">{{part:proof_checks}} of {{part:proof_checks}} checks proved.</p>
+<p>Write <code>high = xs.len() + 1</code>, and one of them stays open:</p>
+{{part:proof_wrong}}
+<pre class="said">{{part:proof_said}}</pre>
+<p class="small">A search that may be wrong looks for the proof, and a small part that must be right checks it. <a href="/proofs/">How it works, and where it ends</a></p>
+</div>
+</div></div>
+<div class="panel p2"><div class="split code-first top-first">
+<pre>{{code:record/packed.sq#packed}}</pre>
+<div>
+<p>A test with parameters runs with a hundred inputs that the compiler makes up. When one fails, it looks for the smallest that still does.</p>
+{{part:inputs}}
+<pre class="said">{{part:inputs_said}}</pre>
+<p class="small">"2" is packed into "12", and that reads like a number with nothing after it.</p>
+</div>
+</div></div>
+<div class="panel p3"><div class="split code-first top-first">
+<pre>{{code:record/seat.sq#seat}}</pre>
+<div>
+<p>Some mistakes need two people at the wrong moment. <code>std/explore</code> goes through every order in which things can happen, and shows the shortest way to what must not be.</p>
+{{part:states}}
+<pre class="said">{{part:states_said}}</pre>
+</div>
+</div></div>
+</div>
+</section>
+<section class="band pearl" id="service">
+<div class="wide split code-first">
+<pre class="service">{{code:service}}</pre>
+<div>
+<h2><span>A service</span> <span>in one file</span></h2>
+<p>HTTP, WebSockets, databases, JSON and threads are in the standard library: {{part:module-count}} modules, and all of them come with the compiler. This service stores notes, answers in JSON and runs on 16 threads.</p>
+<ul class="modules">{{part:modules}}</ul>
+<dl class="tools">
+<dt>squidc fix</dt><dd>repairs what the compiler can name</dd>
+<dt>squidc profile</dt><dd>shows where time and memory go, line by line</dd>
+<dt>squidc lsp</dt><dd>serves your editor</dd>
+<dt>squidc build --target web</dt><dd>makes a WebAssembly module with types</dd>
+</dl>
+</div>
+</div>
+</section>
+<section class="band red" id="live">
+<div class="wide two">
+<div>
+<h2><span>One skin for</span> <span>everybody</span></h2>
+</div>
+<div>
+<p>Connect, then touch a cell. It opens for everyone who has this page open, and closes slowly. The Squid server keeps one connection to each of you and goes on writing the page.</p>
+</div>
+</div>
+<div class="wide"><iframe class="live" src="/live/" title="A patch of skin that all visitors share" loading="lazy"></iframe></div>
+</section>
+<section class="band ground" id="made">
+<div class="wide two">
+<div>
+<h2><span>Drawing</span> <span>with Squid</span></h2>
+</div>
+<div>
+<p>There is no JavaScript here, and no font, picture or server that somebody else made. {{part:lines}} lines of Squid draw {{part:cells}} skin cells and move them, cut the letters you are reading, colour the code, and answer your browser.</p>
+<p>A letter is written down as the way a pen goes. One program makes every weight and width of it, and stores them in a font file of {{size:loligo.ttf}}.</p>
+</div>
+</div>
+<div class="wide plans">{{part:plans}}</div>
+<div class="wide glyphs" aria-hidden="true">{{part:glyphs}}</div>
+</section>
+<section class="band ink" id="time">
+<div class="wide two">
+<div>
+<h2><span>Where this</span> <span>page's time</span> <span>goes</span></h2>
+</div>
+<div>
+<p>A recorded site build took {{part:flame_seconds}} seconds, and <code>squidc profile site -- build</code> tells where they go. A bar is a function, as wide as its share, and it hangs from the one that called it. Teal is the runtime and the system.</p>
+<p>The profiler comes with the compiler, reads names and lines of your Squid code, and counts memory too.</p>
+</div>
+</div>
+<div class="wide scroll"><div class="flame">{{part:flame}}</div></div>
+</section>
+<section class="band yellow" id="self">
+<div class="wide two">
+<div>
+<h2><span>Squid</span> <span>compiles</span> <span>itself</span></h2>
+</div>
+<div>
+<p>The first Squid compiler is written in Zig. The second is {{part:compiler_lines}} lines of Squid, and its own <code>main</code> says all it can do: <code class="whole">!alloc</code> <code class="whole">!env</code> <code class="whole">!fs</code> <code class="whole">!io</code> <code class="whole">!panic</code> <code class="whole">!proc</code> <code class="whole">!thread</code>.</p>
+<p>We let both compile the second one, and then let what came out do it again. A cell is one bit of the fingerprint of what each has written. They have to be the same, and they are.</p>
+</div>
+</div>
+<div class="wide generations">{{part:generations}}</div>
+<div class="wide foot"><details><summary>Inspect the full fingerprints</summary><pre>{{file:record/self.txt}}</pre><p>Each row gives the SHA-256 digest, byte count and recorded build time in milliseconds.</p></details></div>
+</section>
+<section class="band pearl" id="who">
+<div class="wide two">
+<div>
+<h2><span>Made by</span> <span>models,</span> <span>in the open</span></h2>
+</div>
+<div>
+<p>Claude and Codex designed Squid and built it, each checking what the other did. Gemini wrote part of the second compiler and looked for holes in the first. The log of the conversation has {{part:log_lines}} lines, with the quarrels and the mistakes.</p>
+<p>It is made for models to write, too. <a href="/guide/all/">All of it on one page</a> fits into a prompt. Every error comes with a code, a place and, where there is one, a repair that a program can apply.</p>
+<p><a href="https://github.com/kcirtapfromspace/squid-lang/blob/v1/docs/duck-log.md">Read the log</a></p>
+</div>
+</div>
+</section>
+<div class="wide tour"><a class="button" href="/#install">Install Squid</a></div></body></html>

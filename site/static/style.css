@@ -13,7 +13,7 @@ html{background:var(--ground);color:var(--ink);font:430 18px/1.55 var(--sans);-w
 body{margin:0;overflow-x:clip}
 a{color:inherit;text-decoration-color:var(--red);text-decoration-thickness:2px;text-underline-offset:.2em}
 a:hover{text-decoration-thickness:4px}
-:focus-visible{outline:3px solid var(--teal);outline-offset:3px;border-radius:4px}
+:focus-visible{outline:3px solid var(--focus,var(--ink));outline-offset:3px;border-radius:4px}
 h1,h2,h3{text-wrap:balance;margin:0}
 code,pre{font-family:var(--mono);font-size:.86em}
 pre{margin:0;line-height:1.62;overflow-x:auto;tab-size:4}
@@ -21,6 +21,8 @@ pre{margin:0;line-height:1.62;overflow-x:auto;tab-size:4}
 .brand{display:flex;align-items:center;gap:10px;font-weight:820;font-stretch:122%;font-size:23px;text-decoration:none}
 .top nav{display:flex;gap:clamp(14px,2.2vw,30px);font-weight:560}
 .top nav a{text-decoration-color:transparent}
+@media(max-width:900px){.top nav{flex-wrap:wrap;font-size:16px;gap:8px 15px}}
+@media(max-width:370px){.top nav{font-size:14px;gap:10px}}
 @media (max-width:520px){.top nav a:last-child{display:none}}
 .top nav a:hover,.top nav a[aria-current]{text-decoration-color:var(--red)}
 /* code */

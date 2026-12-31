@@ -31,21 +31,34 @@ pub fn hero() !alloc -> str {
         for i in 0..10 {
             let x = i * 320
             let y = j * 334
-            zones += "<rect id=\"z${j}${i}\" x=\"${x}\" y=\"${y}\" width=\"320\" height=\"334\"/>"
+            // Rings start where the pointer leaves a field, and larger ones where it lets go of the button.
+            let ring = |class: str, r: i64| "<circle class=\"${class}\" cx=\"${x + 160}\" cy=\"${y + 167}\" r=\"${r}\"/>"
+            zones += "<rect id=\"z${j}${i}\" x=\"${x}\" y=\"${y}\" width=\"320\" height=\"334\"/>${ring("o", 330)}${ring("o in", 268)}${ring("o big", 900)}${ring("o big in", 760)}"
             let to = space.V { x: (x + 160).to_f64() - eye.x, y: (y + 167).to_f64() - eye.y }
             let far = to.unit().times(22.0 * space.smooth(0.0, 500.0, to.length()))
             let lean = space.clamp(to.y * -0.003, -2.6, 2.6)
+            // The water that is pushed away takes the ink along, but not far over the text.
+            let push = to.unit().times(-150.0 * (1.0 - space.smooth(200.0, 1600.0, to.length())))
+            rules += "#z${j}${i}:hover~#cloud{transform:translate(${max(push.x, -40.0).to_fixed(0)}px,${push.y.to_fixed(0)}px)}"
             rules += "#z${j}${i}:hover~.lean{transform:rotate(${lean.to_fixed(1)}deg)}#z${j}${i}:hover~.lean .look{transform:translate(${far.x.to_fixed(0)}px,${far.y.to_fixed(0)}px)}"
         }
     }
     """
     ${HEAD} viewBox="0 0 3200 2000" preserveAspectRatio="xMaxYMid slice"><title>A squid made of colour cells</title><style>${SKIN}
-    rect{fill:transparent}.lean,.ink{pointer-events:none}.lean{transform-origin:${eye.x.to_fixed(0)}px ${eye.y.to_fixed(0)}px}.lean,.look{transition:transform .7s cubic-bezier(.2,.8,.3,1)}
+    rect{fill:transparent;cursor:pointer}.lean,.ink,.o,a{pointer-events:none}
+    .o{fill:none;stroke:#fff;stroke-width:3;vector-effect:non-scaling-stroke;opacity:0;transform-box:fill-box;transform-origin:center;transition:transform 2.8s cubic-bezier(.12,.6,.35,1),opacity 2.8s cubic-bezier(.2,.5,.5,1)}
+    .in{stroke:#1d8f95;stroke-width:2}.big{stroke-width:5;transition-duration:4.4s}.big.in{stroke-width:3}
+    rect:hover+.o,rect:hover+.o+.o{opacity:.85;transform:scale(0);transition:none}
+    rect:active+.o+.o+.o,rect:active+.o+.o+.o+.o{opacity:.95;transform:scale(0);transition:none}
+    #cloud{transition:transform 1.8s cubic-bezier(.2,.7,.3,1)}
+    a{outline:none}a:focus-visible circle{stroke:#24123a;stroke-width:9;stroke-dasharray:26 20}
+    @media(prefers-reduced-motion:reduce){.o{display:none}}
+    .lean{transform-origin:${eye.x.to_fixed(0)}px ${eye.y.to_fixed(0)}px}.lean,.look{transition:transform .7s cubic-bezier(.2,.8,.3,1)}
     .r,.y,.p{animation:var(--w) 8s linear infinite}
     .away .r,.away .y,.away .p{animation:fright ${AWAY}s linear}
     @keyframes fright{1%{stroke-width:20}4%,45%{stroke-width:4}}
     ${rules}</style>
-    <g id="sea">${zones}${picture.moving(calm, squid.flee(WATER, times, AWAY), times, AWAY)}</g></svg>
+    <g id="sea">${zones}${picture.moving(calm, squid.flee(WATER, times, AWAY), times, AWAY)}<a href="#sea" aria-label="Startle the squid"><circle cx="${eye.x.to_fixed(0)}" cy="${eye.y.to_fixed(0)}" r="250" fill="none"/></a></g></svg>
     """
 }
 
@@ -79,12 +92,12 @@ pub fn border(colour: str) !alloc -> str {
 
 // ---- everything is a value
 
-/// Two names for one colony of cells. When one of them is written to, the colony divides.
-pub fn division() !alloc -> str {
+/// Two names for one colony of cells. When one of them is written to, the colony divides. If it does not move, it has divided.
+pub fn division(moves: bool) !alloc -> str {
     let n = 620
     let size = 176.0
     let loop = 14.0
-    let times = [0.0, 0.37, 0.384, 0.398, 0.412, 0.426, 0.44, 0.454, 0.468, 0.482, 0.5, 0.52, 0.56, 0.86, 0.88, 0.9, 0.92, 0.94, 0.96, 0.98, 1.0]
+    let times = if !moves { [0.7] } else { [0.0, 0.37, 0.384, 0.398, 0.412, 0.426, 0.44, 0.454, 0.468, 0.482, 0.5, 0.52, 0.56, 0.86, 0.88, 0.9, 0.92, 0.94, 0.96, 0.98, 1.0] }
     let keys = times.map(|t| t.to_fixed(3)).join(";")
     let paths = ""
     for side in [-1.0, 1.0] {
@@ -110,7 +123,8 @@ pub fn division() !alloc -> str {
                 shapes.push(shape)
             }
             let name = match colour { 0 => "r", 1 => "y", _ => "p" }
-            paths += "<path class=\"${name} ${if side > 0.0 { "b" } else { "a" }}\" style=\"--d:${(group / 3).to_f64() * -0.9}s\" d=\"${shapes[0]}\"><animate attributeName=\"d\" dur=\"${loop}s\" repeatCount=\"indefinite\" keyTimes=\"${keys}\" values=\"${shapes.join(";")}\"/></path>\n"
+            paths += "<path class=\"${name} ${if side > 0.0 { "b" } else { "a" }}\" style=\"--d:${(group / 3).to_f64() * -0.9}s\" d=\"${shapes[0]}\""
+            paths += if moves { "><animate attributeName=\"d\" dur=\"${loop}s\" repeatCount=\"indefinite\" keyTimes=\"${keys}\" values=\"${shapes.join(";")}\"/></path>\n" } else { "/>\n" }
         }
     }
     """
@@ -120,6 +134,7 @@ pub fn division() !alloc -> str {
     .b{animation:breathe 3.5s var(--d) ease-in-out infinite alternate,late ${loop}s infinite}
     @keyframes late{0%,36%{visibility:hidden}36.5%,97%{visibility:visible}97.5%,to{visibility:hidden}}
     .new{fill:#1fa59a;stroke:#24123a;stroke-width:5;animation:new ${loop}s infinite}@keyframes new{0%,37%{r:0;stroke-width:0;transform:translateX(0)}42%{r:24px;stroke-width:5;transform:translateX(0)}56%,84%{r:19px;stroke-width:5;transform:translateX(214px)}90%,to{r:0;stroke-width:0;transform:translateX(214px)}}
+    ${if moves { "" } else { "path,.b{animation:none;stroke-width:9}.new{animation:none;r:19px;transform:translateX(214px)}" }}
     </style>${paths}<circle class="new" cx="560" cy="150" r="0"/></svg>
     """
 }
@@ -252,7 +267,8 @@ pub fn shoal() !alloc -> str {
     """
     ${HEAD} viewBox="0 0 1000 860" preserveAspectRatio="xMidYMid slice"><style>
     use{animation:${seconds}s linear infinite}path{fill:none;stroke-linecap:round}.f{fill:#27307a}.g{stroke:#8ffcf2;stroke-width:3.4;animation:glow 2.6s var(--l) ease-in-out infinite alternate}.h{stroke:#74f0e6;stroke-opacity:.2;stroke-width:15}.k{stroke:#9fb0ff;stroke-width:2.6}
-    @keyframes glow{from{stroke-width:2}to{stroke-width:6}}${rules}</style>
+    @keyframes glow{from{stroke-width:2}to{stroke-width:6}}${rules}
+    @media(prefers-reduced-motion:reduce){use,.g{animation-play-state:paused}}</style>
     <defs><g id="q">${firefly()}</g></defs>${bodies}</svg>
     """
 }

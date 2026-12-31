@@ -341,7 +341,7 @@ pub fn moving(calm: Vec(squid.Squid), flight: Vec(squid.Squid), times: Vec(f64),
         }
         paths += if t.stiff { "/>\n" } else { ">${always("animate attributeName=\"d\"", t.shapes)}${once("animate attributeName=\"d\"", away, keys, flights[i].shapes)}</path>\n" }
     }
-    "<style>${rules}</style><g class=\"lean\"><g><set id=\"away\" attributeName=\"class\" to=\"away\" begin=\"sea.click\" dur=\"${away}s\" restart=\"whenNotActive\"/>\n${paths}</g></g>${ink(calm[0], times, away)}"
+    "<style>${rules}</style><g class=\"lean\"><g><set id=\"away\" attributeName=\"class\" to=\"away\" begin=\"sea.click\" dur=\"${away}s\" restart=\"whenNotActive\"/>\n${paths}</g></g><g id=\"cloud\">${ink(calm[0], times, away)}</g>"
 }
 
 /// When each moment comes, as shares of the whole. Two moments less than 0.05 s apart are a jump to another place.

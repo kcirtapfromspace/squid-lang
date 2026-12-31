@@ -35,7 +35,7 @@ html:has(.checker){background:var(--ink)}
 .checker nav a:hover{border-color:var(--pearl)}
 .checker nav a[aria-current]{background:var(--yellow);border-color:var(--yellow);color:var(--ink)}
 .checker form{margin:0}
-.checker textarea{display:block;width:100%;height:470px;margin:0 0 16px;padding:20px 22px;resize:vertical;border:0;border-radius:18px;background:var(--pearl);color:var(--ink);font:14.5px/1.6 var(--mono);tab-size:4;white-space:pre;overflow:auto}
+.checker textarea{display:block;width:100%;height:300px;margin:0 0 16px;padding:20px 22px;resize:vertical;border:0;border-radius:18px;background:var(--pearl);color:var(--ink);font:14.5px/1.6 var(--mono);tab-size:4;white-space:pre;overflow:auto}
 .result{max-height:540px;overflow:auto;scrollbar-color:#6b5a86 transparent}
 .result>p{font-weight:640;font-size:20px;color:var(--yellow)}
 .result pre{white-space:pre-wrap;background:#371f52;border-radius:14px;padding:16px 20px;margin-bottom:12px;font-size:14.5px}
@@ -48,4 +48,4 @@ html:has(.checker){background:var(--ink)}
 .signature>span{display:flex;gap:4px;margin-top:8px}
 .signature .cell{width:20px;height:20px}
 .checker{--alloc:#a9b6bf;--panic:#f6f8f6;--net:#2bc0b1;--db:#a67be0;--time:#6f95ff;--fs:#f0437c;--proc:#9cc43a;--env:#c99a63;--ffi:#93a0aa;--thread:#dd6fc3}
-@media (max-width:760px){.checker{grid-template-columns:minmax(0,1fr)}.checker textarea{height:350px}.result{max-height:none}}
+@media (max-width:760px){.checker{grid-template-columns:minmax(0,1fr)}.checker textarea{height:255px}.result{max-height:none}}

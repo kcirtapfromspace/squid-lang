@@ -4,6 +4,7 @@ import "./paint"
 import "./pen"
 import "./pictures"
 import "./runs"
+import "./sea"
 import "./sure"
 import "./truetype"
 
@@ -42,9 +43,12 @@ pub fn write(root: str, out: str) !fs !alloc !panic -> Result(unit) {
     fs.write(out + "/loligo-mono.ttf", truetype.font(mono))?
     fs.write_text(out + "/squid.svg", pictures.hero())?
     fs.write_text(out + "/still.svg", pictures.still())?
+    fs.write_text(out + "/sea.svg", sea.moving())?
+    fs.write_text(out + "/calm.svg", sea.calm())?
     fs.write_text(out + "/eye.svg", pictures.eye())?
     fs.write(out + "/card.png", paint.card())?
-    fs.write_text(out + "/division.svg", pictures.division())?
+    fs.write_text(out + "/division.svg", pictures.division(true))?
+    fs.write_text(out + "/divided.svg", pictures.division(false))?
     fs.write_text(out + "/shoal.svg", pictures.shoal())?
     for p in runs.paintings(fs.read_text(root + "/record/threads.txt")?) { fs.write_text("${out}/threads-${p.workers}.svg", p.svg)? }
     sure.write(root, out)?

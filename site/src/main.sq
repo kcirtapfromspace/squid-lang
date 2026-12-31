@@ -127,6 +127,8 @@ fn links(root: str, out: str) !alloc !fs -> Result(unit) {
                 root + "/../" + link[source.len() + 8..]
             } else if link.starts_with("/") && !link.starts_with("/live/") && !link.starts_with("/try/") {
                 out + link
+            } else if link == source + "/issues" {
+                continue
             } else if link.starts_with(source) {
                 ""
             } else {
@@ -153,6 +155,8 @@ fn build(root: str) !alloc !io !fs !env !proc !panic -> Result(unit) {
     parts["modules"] = library.names(modules)
     parts["module-count"] = "${modules.len()}"
     site.write("index.html", home.render(root, template, version, parts)?)?
+    site.write("tour/index.html", home.render(root, fs.read_text(root + "/templates/tour.html")?, version, parts)?)?
+    site.urls.push("/tour/")
     let guide = fs.read_text(root + "/../docs/guide.md")?
     site.guide()?
     site.page("/guide/all/", markdown.render(guide), "All of Squid on one page.")?
