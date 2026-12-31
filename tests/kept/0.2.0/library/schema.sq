@@ -1,0 +1,19 @@
+import "std/json"
+
+test "pointer, sibling and escaped paths" {
+    let s = json.parse("""
+        {"$defs":{"n":{"type":"integer"}},"properties":{"a/b":{"$ref":"#/$defs/n","minimum":5}},"required":["~"]}
+        """)?
+    let issues = validate(s, json.parse("{\"a/b\":2}")?)?
+    assert_eq(issues.len(), 2)
+    assert_eq(issues[0].path, "/a~1b")
+    assert_eq(issues[1].path, "/~0")
+}
+
+test "cycles" {
+    if let .ok(_) = validate(json.parse("{\"$ref\":\"#\"}")?, .null) { assert(false) }
+}
+
+test "invalid schemas" (s: str) {
+    if let .ok(v) = json.parse(s) { let _ = validate(v, v) }
+}

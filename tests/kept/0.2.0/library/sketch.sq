@@ -1,0 +1,63 @@
+
+test "merge independent summaries" {
+    let a = Bloom.new(10000, 0.005)?
+    let b = a
+    let c = Counts.new(0)
+    let d = c
+    let e = Distinct.new(0)
+    let f = e
+    let g = Sample.new(42)
+    let h = Sample.new(1000000)
+    for i in 0..10000 {
+        if i % 2 == 0 {
+            a.add(i)
+            c.add(i)?
+            e.add(i)
+            g.add(i)?
+        } else {
+            b.add(i)
+            d.add(i)?
+            f.add(i)
+            h.add(i)?
+        }
+    }
+    a.join(Bloom.load(b.save())?)?
+    c.join(Counts.load(d.save())?)?
+    e.join(Distinct.load(f.save())?)?
+    g.join(Sample.load(h.save())?)?
+    let fp = 0
+    let over = 0
+    for i in 0..10000 {
+        assert(a.contains(i))
+        if a.contains(i + 10000) { fp += 1 }
+        let f = c.frequency(i)
+        assert(f >= 1)
+        if f > 14 { over += 1 }
+    }
+    assert(fp < 100 && over < 68)
+    assert((e.estimate() - 10000.0).abs() < 1000.0)
+    let below = g.items().filter(|x| x < 5000).len()
+    assert((below - 1024).abs() < 90)
+    assert(((g.quantile(0.5) ?? 0) - 5000).abs() < 310)
+}
+
+test "reject mismatches" {
+    let a = Bloom.new(100, 0.01)?
+    a.add(key("hello"))
+    assert(a.contains(key("hello")))
+    if let .ok(_) = a.join(Bloom.new(200, 0.01)?) { assert(false) }
+    if let .ok(_) = a.join(Bloom.seeded(100, 0.01, 1)?) { assert(false) }
+    if let .ok(_) = Bloom.new(100000000, 0.001) { assert(false) }
+    if let .ok(_) = Bloom.load(a.save()[1..]) { assert(false) }
+    let c = Counts.new(0)
+    if let .ok(_) = c.join(Counts.new(1)) { assert(false) }
+    let d = Distinct.new(0)
+    if let .ok(_) = d.join(Distinct.new(1)) { assert(false) }
+}
+
+test "invalid snapshots" (data: Vec(u8)) {
+    let _ = Bloom.load(data)
+    let _ = Distinct.load(data)
+    let _ = Counts.load(data)
+    let _ = Sample.load(data)
+}

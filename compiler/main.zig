@@ -11,12 +11,13 @@ const doc = @import("doc.zig");
 const lsp = @import("lsp.zig");
 const profile = @import("profile.zig");
 const types = @import("types.zig");
+const topics = @import("topics.zig");
 const web = @import("web.zig");
 const Allocator = std.mem.Allocator;
 
 extern fn sq_native(dir: [*:0]const u8, code: [*:0]const u8, flags: [*]const [*:0]const u8, nf: c_int, libs: [*]const [*:0]const u8, nl: c_int) [*:0]u8;
 
-pub const version = "0.3.0-dev";
+pub const version = "0.0.3-dev";
 
 const usage =
     \\squidc {s}: the Squid compiler
@@ -34,7 +35,7 @@ const usage =
     \\  squidc fmt [PATHS]            lay the code out           --check only says which files differ
     \\  squidc fix [PATH]             apply the fixes that `check` suggests
     \\  squidc doc std/NAME [ITEM]    what a module offers       also ./file.sq; alone it lists the modules
-    \\  squidc guide                  the language on one page
+    \\  squidc guide [TOPIC]          the language on one page  a topic is a chapter: types, errors, threads, web ...
     \\  squidc lsp                    the language server for editors
     \\  squidc add NAME --path DIR    use a package              or --git URL --rev TAG
     \\  squidc fetch                  download the git packages
@@ -826,6 +827,23 @@ const App = struct {
         try app.report();
     }
 
+    /// Without a topic the language on one page, with one the chapter of the book.
+    fn cmdGuide(app: *App) !void {
+        var text: std.ArrayList(u8) = .empty;
+        if (app.paths.items.len == 0) try text.appendSlice(app.a, @embedFile("guide"));
+        next: for (app.paths.items) |topic| {
+            inline for (topics.all) |chapter| if (std.mem.eql(u8, topic, chapter[3..])) {
+                if (text.items.len > 0) try text.append(app.a, '\n');
+                try text.appendSlice(app.a, @embedFile("guide/" ++ chapter));
+                continue :next;
+            };
+            comptime var names: []const u8 = topics.all[0][3..];
+            inline for (topics.all[1..]) |chapter| names = names ++ ", " ++ comptime chapter[3..];
+            fatal("the guide has no topic {s}. There are {s}", .{ topic, names });
+        }
+        try Io.File.stdout().writeStreamingAll(app.io, text.items);
+    }
+
     fn cmdNew(app: *App) !void {
         const path = app.path orelse fatal("name the project: `squidc new NAME`", .{});
         const name = std.fs.path.basename(path);
@@ -836,7 +854,7 @@ const App = struct {
         for ([_][2][]const u8{
             .{ "squid.toml", app.diags.print("[package]\nname = \"{s}\"\nversion = \"0.1.0\"\n", .{name}) },
             .{ ".gitignore", "/build/\n" },
-            .{ "AGENTS.md", "This project is written in Squid. `squidc guide` prints the language on one page, `squidc doc std/NAME`\na module of its library. After a change: `squidc fix`, `squidc fmt`, `squidc test`.\n" },
+            .{ "AGENTS.md", "This project is written in Squid. `squidc guide` prints the language on one page, `squidc guide TOPIC`\nmore about one thing, `squidc doc std/NAME` a module of its library. After a change: `squidc fix`, `squidc fmt`, `squidc test`.\n" },
             .{
                 "src/main.sq",
                 \\fn greeting(name: str) !alloc -> str { "hello, ${name}" }
@@ -1096,7 +1114,7 @@ fn run(init: std.process.Init) !void {
     }.f;
     if (is(cmd, "fmt")) return app.cmdFmt();
     if (is(cmd, "doc")) return app.cmdDoc();
-    if (is(cmd, "guide")) return Io.File.stdout().writeStreamingAll(init.io, @embedFile("guide"));
+    if (is(cmd, "guide")) return app.cmdGuide();
     if (is(cmd, "lsp")) return lsp.run(init.gpa, init.io, app.cacheDir());
     if (app.paths.items.len > 1) App.fatal("one path at most; the program's own arguments go after `--`", .{});
     if (app.paths.items.len == 1) app.path = app.paths.items[0];

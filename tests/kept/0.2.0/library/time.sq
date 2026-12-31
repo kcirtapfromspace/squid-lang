@@ -1,0 +1,18 @@
+
+test "formats without padding" {
+    let t = DateTime { date: Date { year: 2026, month: 3, day: 5 }, hour: 0, minute: 7 }
+    assert_eq(t.format("%-d %B %Y, %-H:%M %-j %q %-"), "5 March 2026, 0:07 64 %q %-")
+}
+
+test "clocks and dates that do not exist" {
+    let a = monotonic()
+    sleep(0.02)
+    let b = monotonic()
+    assert(b - a >= 0.019 && b - a < 5.0)
+    assert(now() > 1700000000.0)
+    assert((now() * 1000.0 - now_ms().to_f64()).abs() < 5000.0)
+    assert(Date { year: 2024, month: 2, day: 29 }.valid() && !Date { year: 2023, month: 2, day: 29 }.valid())
+    assert(!Date { year: 2024, month: 13, day: 1 }.valid() && !Date { year: 2024, month: 4, day: 31 }.valid() && !Date { year: 2024, month: 1, day: 0 }.valid())
+}
+
+test "now in UTC" { assert(DateTime.parse("${utc_now()}").unwrap().to_unix() > 1700000000) }

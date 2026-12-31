@@ -1,0 +1,12 @@
+import "std/task"
+
+test "shared observations" {
+    let h = histogram("size", [1.0, 2.0])?
+    let jobs = [1, 2].map(|n| task.spawn(|| {
+        for _ in 0..500 { h.observe(n.to_f64()).unwrap() }
+    }))
+    for job in jobs { job.join() }
+    assert(h.text().contains("size_count 1000\n"))
+    assert(counter("9bad").is_err())
+    assert(counter("hits_total")?.add(-1.0).is_err())
+}

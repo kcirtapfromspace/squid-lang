@@ -52,7 +52,7 @@ zig build --release -p ~/.local      # puts squidc in ~/.local/bin
 The compiler also exists in Squid, in `self/`: `squidc run self/pack.sq && squidc build self -o squidc2`. The two give
 the same C for every program. The release has the one in Squid; only that one has `squidc prove` and `squidc debug`.
 
-`squidc` itself needs only a C compiler: the one that the installer brings along from 0.3.0 on, `cc`, or `$SQUID_CC`. Programs that use `std/http`, `std/sqlite`
+`squidc` itself needs only a C compiler: the one that the installer brings along from 0.0.3 on, `cc`, or `$SQUID_CC`. Programs that use `std/http`, `std/sqlite`
 or `std/gzip` link libcurl, libsqlite3 or zlib; macOS has them, on Debian they are
 `libcurl4-openssl-dev libsqlite3-dev zlib1g-dev`. `std/postgres` needs libpq (`brew install libpq`,
 `libpq-dev`), and WebAssembly a C compiler that makes it: Zig or a WASI SDK.
@@ -63,6 +63,7 @@ or `std/gzip` link libcurl, libsqlite3 or zlib; macOS has them, on Debian they a
 squidc new hello && cd hello
 squidc run
 squidc guide              # the language in one page; also docs/guide.md
+squidc guide threads      # a chapter of the book; also docs/book
 squidc doc std/http       # what a module offers
 ```
 

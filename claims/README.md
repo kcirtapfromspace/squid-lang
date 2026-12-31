@@ -16,7 +16,7 @@ Anybody can write "safe" and "fast". On a bottle of whiskey stand two numbers th
 | Claim | Holds | Proof | |
 |---|---|---|---|
 | `closed`: what was asked for is held, or the program does not start | in 17 cases, on Linux in 16 | 11 of 11 | The faults are by the author of the check, so this is the upper end. |
-| `kept`: what was saved from a release compiles, runs and prints the same with the next one | in 3,116 cases | **6 of 17** | **0 of 8** of the faults by somebody who had not seen the check. It sees changes of the language and of signatures, and hardly any of what the library does. The tests that were in the library at the last release find 5 of those 8, and are the next to be saved. |
+| `kept`: what was saved from a release compiles, runs and says the same with the next one | in 3,570 cases | **11 of 17** | **5 of 8** of the faults by somebody who had not seen the check. In its first form, with programs and signatures alone, it found 6 of 17 and none of those 8: it hardly saw what the library does. So the tests that the library had at each release are saved now too, and run in the library of today. The eight were known by then, so they say how much better it has become, and not how good it is. That takes new ones. |
 
 Nine more things that our documents say are in [`claims.toml`](claims.toml), and not on the label, each with what is missing. One of them, `fast`, does not hold.
 

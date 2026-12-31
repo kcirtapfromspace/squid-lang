@@ -1,0 +1,12 @@
+
+test "pax link and time" {
+    let s = "é".repeat(105)
+    let entries = [Entry { name: s, kind: .link(s), mtime: "-1.0001" }, Entry { name: "b", data: [2] }]
+    let b = write_gzip(entries)?
+    assert_eq(read(b)?, entries)
+    assert(read_with(b, Limits { size: 1024 }).is_err())
+    assert(unpack(entries, "").is_err())
+    let raw = write(entries)?
+    raw[3] = 0
+    assert(read(raw).is_err())
+}

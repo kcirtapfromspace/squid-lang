@@ -1,0 +1,8 @@
+
+test "empty files, Unicode and final newline" {
+    for a in ["", "a", "🐟\na\n", "a\nb\na"] {
+        for b in ["", "b", "a\n", "a\na\n"] { assert_eq(apply(a, unified(a, b)?)?, b) }
+    }
+    assert_eq(chars("é", "a")?.len(), 2)
+    assert(apply("", "bad").is_err())
+}

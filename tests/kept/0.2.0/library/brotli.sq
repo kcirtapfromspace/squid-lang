@@ -1,0 +1,12 @@
+import "std/bytes"
+
+test "RFC 7932 dictionary, uncompressed and error cases" {
+    assert_eq(decompress([0x06])?, [])
+    assert_eq(decompress(compress([]))?, [])
+    let sample = bytes.from_hex("1f5600a08cd44e777328cab7302a3b5baa27142548d9609310fc3be580bd2c0df2809b5ff11e63ebc130142ece8618893507091900fcf57f50ce0b6c305848dbcaeae2182302")?
+    assert_eq(decompress(sample)?, "The quick brown fox jumps over the lazy dog. Compression with Brotli static dictionary!".bytes())
+    let msg = "hello brotli world!".repeat(50).bytes()
+    assert_eq(decompress(compress(msg))?, msg)
+    assert(decompress([]).is_err() && decompress([0x06, 0x00]).is_err() && decompress([0xFF]).is_err())
+    assert(decompress_with(compress(msg), Options { max_size: 10 }).is_err() && decompress_with(compress(msg), Options { max_window: 1024 }).is_err())
+}

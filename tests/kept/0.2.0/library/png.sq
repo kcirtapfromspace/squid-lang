@@ -1,0 +1,15 @@
+
+test "round trip" {
+    let im = Image { width: 2, height: 2, pixels: [0, 255, 127, 42] }
+    let encoded = write(im)?
+    assert_eq(read(encoded)?, im)
+    for i in 0..encoded.len() { assert(read(encoded[..i]).is_err()) }
+}
+
+test "odd width palette rows preserve alpha and padding" {
+    let im = Image { width: 3, height: 2, channels: 4, pixels: [1, 2, 3, 0, 1, 2, 3, 255, 1, 2, 3, 0, 1, 2, 3, 255, 1, 2, 3, 255, 1, 2, 3, 0] }
+    let data = write(im)?
+    assert_eq(data[24], 1)
+    assert_eq(data[25], 3)
+    assert_eq(read(data)?, im)
+}

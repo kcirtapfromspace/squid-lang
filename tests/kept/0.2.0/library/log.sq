@@ -1,0 +1,5 @@
+import "std/time"
+
+test "UTC timestamp" {
+    assert_eq(time.Zone.utc().at(0).show(), "1970-01-01T00:00:00Z")
+}

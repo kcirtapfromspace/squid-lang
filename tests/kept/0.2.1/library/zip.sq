@@ -1,0 +1,28 @@
+import "std/fs"
+
+test "stored and compressed, CRC and budget" {
+    let files = [Entry { name: "é", data: [1] }, Entry { name: "b", data: "abc".repeat(100).bytes() }]
+    let b = write(files)?
+    assert_eq(read(b)?, files)
+    assert(read_with(b, Limits { size: 300 }).is_err())
+    b[32] = 2
+    assert(read(b).is_err())
+}
+
+test "unsafe names" {
+    for s in ["../a", "/a", "a/../b", "C:a", "a\\b"] { assert(unpack([Entry { name: s }], "").is_err()) }
+}
+
+test "a fresh directory only" {
+    let root = fs.temp_dir()?
+    defer let _ = fs.remove_all(root)
+    let dest = root + "/new"
+    let files = [Entry { name: "a/b", data: [1, 2] }]
+    for name in ["/a", "C:/a", "../a", "a/../../b", "a\\b"] {
+        assert(unpack([Entry { name }], dest).is_err())
+        assert(!fs.exists(dest))
+    }
+    unpack(files, dest)?
+    assert_eq(fs.read(dest + "/a/b")?, files[0].data)
+    assert(unpack(files, dest).is_err())
+}

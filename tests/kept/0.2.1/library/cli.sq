@@ -1,0 +1,15 @@
+
+test "switches and end of options" {
+    let parser = Parser { usage: "serve [options]", options: [Arg { name: "port", short: "p", value: "PORT" }, Arg { name: "quiet" }] }
+    let args = parser.parse(["a", "--quiet", "-p", "80", "--", "--help"])?
+    assert_eq(args.positionals, ["a", "--help"])
+    assert_eq(args.options["port"], "80")
+    assert_eq(args.options["quiet"], "true")
+    assert_eq(parser.parse(["--port=80"])?.options["port"], "80")
+    assert(parser.help().contains("-p, --port PORT"))
+    assert(parser.parse(["--help"])?.help)
+    assert(parser.parse(["--port"]).is_err())
+    assert(parser.parse(["--quiet=x"]).is_err())
+    assert(parser.parse(["--quiet", "--quiet"]).is_err())
+    assert(parser.parse(["--bad"]).is_err())
+}

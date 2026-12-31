@@ -1,0 +1,23 @@
+import "std/time"
+
+test "steps, lists, names and Sunday" {
+    let z = time.Zone.utc()
+    assert_eq(parse("5,10-40/5 0 * JAN thu")?.next(300, z)?, 600)
+    assert_eq(parse("0 0 1 * 7")?.next(0, z)?, 259200)
+    assert_eq(parse("@daily")?.next(-1, z)?, 0)
+    assert(parse("0 0 31 feb *")?.next(0, z).is_err())
+}
+
+test "Denver spring gap and autumn fold" {
+    let zone = time.Zone.load("America/Denver")?
+    let spring = time.DateTime.parse("2024-03-10T08:00:00Z").unwrap().to_unix()
+    assert_eq(parse("30 2 * * *")?.next(spring, zone)?, spring + 88200)
+    let fold = time.DateTime.parse("2024-11-03T07:30:00Z").unwrap().to_unix()
+    assert_eq(parse("30 1 * * *")?.next(fold, zone)?, fold + 3600)
+}
+
+test "bad schedules" {
+    for s in ["", "@reboot", "* * * *", "0 24 * * *", "*/0 * * * *", "1-0 * * * *", "* * * * 8"] { assert(parse(s).is_err()) }
+}
+
+test "arbitrary schedule" (s: str) { let _ = parse(s) }

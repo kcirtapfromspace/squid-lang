@@ -1,0 +1,32 @@
+import "std/bytes"
+
+test "published BLAKE2b, BLAKE2s, BLAKE3 and xxHash64 vectors" {
+    // RFC 7693 Appendix A & B
+    assert_eq(bytes.hex(blake2b("abc".bytes())), "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923")
+    assert_eq(bytes.hex(blake2b([])), "786a02f742015903c6c6fd852552d272912f4740e15847618a86e217f71f5419d25e1031afee585313896444934eb04b903a685b1448b755d56f701afe9be2ce")
+    assert_eq(bytes.hex(blake2s("abc".bytes())), "508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982")
+    assert_eq(bytes.hex(blake2s([])), "69217a3079908094e11121d042354a7c1f55b6482ca1a51e1b250dfd1ed0eef9")
+    assert(blake2b_with([], [], 0).is_err() && blake2b_with([], [], 65).is_err())
+    assert(blake2s_with([], [], 0).is_err() && blake2s_with([], [], 33).is_err())
+    // Official BLAKE3 test_vectors.json (input[i] = i % 251, key = "whats the Elvish word for friend")
+    let b3k = "whats the Elvish word for friend".bytes()
+    assert_eq(bytes.hex(blake3([])), "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262")
+    assert_eq(bytes.hex(blake3([0])), "2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213")
+    assert_eq(
+        bytes.hex(blake3_keyed_xof(b3k, [], 131)?),
+        "92b2b75604ed3c761f9d6f62392c8a9227ad0ea3f09573e783f1498a4ed60d26b18171a2f22a4b94822c701f107153dba24918c4bae4d2945c20ece13387627d3b73cbf97b797d5e59948c7ef788f54372df45e45e4293c7dc18c1d41144a9758be58960856be1eabbe22c2653190de560ca3b2ac4aa692a9210694254c371e851bc8f"
+    )
+    assert_eq(
+        bytes.hex(blake3_derive_key("BLAKE3 2019-12-27 16:29:52 test vectors context", [], 131)?),
+        "2cc39783c223154fea8dfb7c1b1660f2ac2dcbd1c1de8277b0b0dd39b7e50d7d905630c8be290dfcf3e6842f13bddd573c098c3f17361f1f206b8cad9d088aa4a3f746752c6b0ce6a83b0da81d59649257cdf8eb3e9f7d4998e41021fac119deefb896224ac99f860011f73609e6e0e4540f93b273e56547dfd3aa1a035ba6689d89a0"
+    )
+    let pat: Vec(u8) = []
+    for i in 0..1025 { pat.push((i % 251).to_u8()) }
+    assert_eq(bytes.hex(blake3(pat[0..1024])), "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7")
+    assert(blake3_keyed([1, 2], []).is_err() && blake3_xof([], -1).is_err())
+    // Official xxHash64 sanity vectors
+    assert_eq(xxh64([], 0), 0xEF46DB3751D8E999)
+    assert_eq(xxh64([], 0x9E3779B1), 0xAC75FDA2929B17EF)
+    assert_eq(xxh64([0], 0), 0xE934A84ADB052768)
+    assert_eq(xxh64([0], 0x9E3779B1), 0x5014607643A9B4C3)
+}

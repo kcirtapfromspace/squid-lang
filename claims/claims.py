@@ -22,7 +22,7 @@ def cases(name, root, squidc):
     env = dict(os.environ, SQUIDC=str(squidc), SQUID_TEST_JOBS="4")
     p = subprocess.run([sys.executable, root / CLAIMS[name]["check"]], cwd=root, env=env, capture_output=True, text=True, timeout=900)
     if name == "kept":
-        found = [{"case": f"{v}, {kind}", "outcome": "held", "count": int(n)} for v, a, b, _ in re.findall(r"^([\d.]+): (\d+) programs, (\d+) signatures, (\d+) exceptions", p.stdout, re.M) for kind, n in (("programs", a), ("signatures", b))]
+        found = [{"case": f"{v}, {kind}", "outcome": "held", "count": int(n)} for v, a, b, c, _ in re.findall(r"^([\d.]+): (\d+) of \d+ programs, (\d+) of \d+ signatures, (-?\d+) of \d+ tests of the library, (\d+) exceptions", p.stdout, re.M) for kind, n in (("programs", a), ("signatures", b), ("tests of the library", c))]
         # Whoever writes an exception down has a reason. It is a break all the same.
         found += [{"case": f"{v}, exceptions", "outcome": "broken", "said": n} for v, n in re.findall(r"^([\d.]+): .* (\d+) exceptions", p.stdout, re.M) if int(n)]
         found += [{"case": x, "outcome": "broken"} for x in re.findall(r"^FAIL (.*)", p.stdout, re.M)]

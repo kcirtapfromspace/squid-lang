@@ -1,0 +1,18 @@
+
+test "all layers and redaction" {
+    let fields = [Field { name: "X", kind: .integer, fallback: .some("1") }]
+    let m: HashMap(str, str) = HashMap.new()
+    m["X"] = "4"
+    let c = resolve(fields, "X=2", "X='3'", m)?
+    assert_eq(c.integer("X"), .some(4))
+    assert_eq("${c}", "[redacted settings]")
+    m["X"] = "SECRET"
+    let .err(e) = resolve(fields, "X='SECRET'", "X=SECRET\nSECRET", m) else { assert(false)
+        return }
+    assert_eq(e.messages.len(), 4)
+    assert(!e.show().contains("SECRET"))
+}
+
+test "arbitrary input" (text: str) {
+    let _ = resolve([], text, text, HashMap.new())
+}

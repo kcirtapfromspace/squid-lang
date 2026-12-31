@@ -1,0 +1,74 @@
+import "std/net"
+
+test "local server can stop from a handler" {
+    let s = listen(Server { host: "127.0.0.1", port: 0, threads: 2 })?
+    let c = net.connect("127.0.0.1", s.port(), 1.0)?
+    c.write_text("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")?
+    s.run(|req| {
+        s.stop()
+        text(200, req.header("HOST") ?? "")
+    })?
+    assert_eq(c.read_line()?, .some("HTTP/1.1 200 OK"))
+}
+
+test "client rejects file URLs and injection" {
+    assert(get("file:///etc/passwd").is_err())
+    assert(send(Request { url: "http://localhost", method: "GET\r\n" }).is_err())
+}
+
+test "curl follows redirects, keeps binary data and enforces limits" {
+    let s = listen(Server { host: "127.0.0.1", port: 0, threads: 3 })?
+    let base = "http://127.0.0.1:${s.port()}"
+    let c = net.connect("127.0.0.1", s.port(), 1.0)?
+    c.write_text("GET /start HTTP/1.1\r\nHost: localhost\r\n\r\n")?
+    s.run(|req| {
+        if req.path == "/file" { return redirect(302, "file:///etc/passwd") }
+        if req.path == "/gzip" {
+            let gzip: Vec(u8) = [31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 43, 205, 75, 206, 207, 45, 40, 74, 45, 46, 78, 77, 1, 0, 221, 174, 66, 177, 12, 0, 0, 0]
+            return Reply { status: 200, body: gzip }.with_header("Content-Encoding", "gzip")
+        }
+        if req.path == "/next" { return redirect(302, "/data") }
+        if req.path == "/data" { return text(404, "missing") }
+        if req.path == "/post" { return Reply { status: 200, body: req.body } }
+        assert(get(base + "/file").is_err())
+        assert_eq(get(base + "/gzip").unwrap().text(), "uncompressed")
+        let res = get(base + "/next").unwrap()
+        assert_eq(res.status, 404)
+        assert_eq(res.header("Content-Type"), .some("text/plain; charset=utf-8"))
+        assert_eq(res.text(), "missing")
+        assert(res.ok_status().is_err())
+        let upload = send(Request { method: "POST", url: base + "/post", body: [0, 255] }).unwrap()
+        assert_eq(upload.body, [0, 255])
+        assert(send(Request { url: base + "/data", max_bytes: 6 }).is_err())
+        s.stop()
+        empty(204)
+    })?
+}
+
+test "redirects keep the method and body or ask for a GET" {
+    let s = listen(Server { host: "127.0.0.1", port: 0, threads: 3 })?
+    let base = "http://127.0.0.1:${s.port()}"
+    let c = net.connect("127.0.0.1", s.port(), 1.0)?
+    c.write_text("GET /start HTTP/1.1\r\nHost: localhost\r\n\r\n")?
+    s.run(|req| {
+        if req.path == "/seen" {
+            let empty_field = req.header("X-Empty").is_some()
+            return text(200, "${req.method} ${req.body.len()} ${empty_field}")
+        }
+        if let .some(code) = req.param("code") { return redirect(code.to_i64() ?? 0, "/seen") }
+        for line in ["PUT 301 PUT 4", "PUT 303 GET 0", "PATCH 302 PATCH 4", "DELETE 303 GET 0", "POST 302 GET 0", "POST 307 POST 4"] {
+            let parts = line.split(" ")
+            let headers = [Header { name: "X-Empty", value: "" }]
+            let res = send(Request { method: parts[0], url: "${base}/?code=${parts[1]}", body: "data".bytes(), headers: headers }).unwrap()
+            assert_eq("${parts[0]} ${parts[1]} ${res.text()}", line + " true")
+        }
+        s.stop()
+        empty(204)
+    })?
+}
+
+test "kinds of replies" {
+    assert_eq(html(200, "<p>").headers, [Header { name: "Content-Type", value: "text/html; charset=utf-8" }])
+    assert_eq(json_text(201, "{}").headers, [Header { name: "Content-Type", value: "application/json" }])
+    assert_eq([json_text(201, "{}").status, empty(204).status, redirect(303, "/x").status], [201, 204, 303])
+}

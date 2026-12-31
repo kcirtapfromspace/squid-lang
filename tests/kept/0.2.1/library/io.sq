@@ -1,0 +1,5 @@
+
+test "empty write" {
+    assert(write_bytes([]))
+    assert(flush())
+}

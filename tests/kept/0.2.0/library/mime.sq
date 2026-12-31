@@ -1,0 +1,8 @@
+
+test "binary and quality" {
+    let xs = [Part { name: "upload", file: .some("a b.jpg"), data: [0, 255, 13, 10] }]
+    let data = write(xs, "abc", Limits {})?
+    assert_eq(read(data, "abc", Limits {})?, xs)
+    assert_eq(negotiate("text/*;q=0.8, text/plain;q=0, */*;q=0.1", ["text/plain", "text/html"])?, .some("text/html"))
+    for i in 0..data.len() { let _ = read(data[..i], "abc", Limits {}) }
+}

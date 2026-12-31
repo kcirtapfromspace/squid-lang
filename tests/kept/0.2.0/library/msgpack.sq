@@ -1,0 +1,11 @@
+import "std/bytes"
+
+test "extension and timestamps" {
+    for s in ["d401ff", "c70302010203", "d6ff00000001", "d7ff0000000400000001", "c70cff00000000ffffffffffffffff", "c402aabb", "cfffffffffffffffff"] {
+        let b = bytes.from_hex(s)?
+        assert_eq(encode_value(decode_value(b)?)?, b)
+    }
+    assert_eq(decode_value(bytes.from_hex("d7ff0000000400000001")?)?, Value.time(1, 1))
+    assert_eq(decode_value(bytes.from_hex("ca3fc00000")?)?, Value.float(1.5))
+    for s in ["c1", "d4ff00", "d7ffffffffffffffffff", "dbffffffff", "a1ff", "91".repeat(66) + "00"] { assert(decode_value(bytes.from_hex(s)?).is_err()) }
+}

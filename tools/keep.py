@@ -6,7 +6,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
-from kept import KEPT, JOBS, api, inventory
+from kept import KEPT, JOBS, api, inventory, outside
 
 
 def programs(src, out):
@@ -50,6 +50,10 @@ def keep(tag):
         modules = sorted("std/" + p.stem for p in (src / "compiler/lib/std").glob("*.sq") if p.stem[0] != "_" and p.stem != "native")
         entries = api(src / "zig-out/bin/squidc", pool, modules, freezing=True)
         (out / "api.txt").write_text("".join(f"{k} {v}\n" for k, v in sorted(entries.items())))
+        (out / "library").mkdir()
+        for path in sorted((src / "compiler/lib/std").glob("*.sq")):
+            # Nobody can import those with `_`.
+            if path.stem[0] != "_" and (text := outside(path.read_text())): (out / "library" / path.name).write_text(text)
         (out / "files.txt").write_text(inventory(out))
         if (dest / "broken.md").exists(): shutil.copyfile(dest / "broken.md", out / "broken.md")
         if dest.exists(): dest.rename(Path(tmp) / "previous")

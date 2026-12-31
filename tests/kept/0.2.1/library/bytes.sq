@@ -1,0 +1,84 @@
+
+test "binary encodings" {
+    let b = from_hex("fbFF")?
+    assert_eq(base64(b), "+/8=")
+    assert_eq(from_base64("-_8")?, b)
+    for bad in ["A", "AB==", "AA=", "A=A=", "é"] { assert(from_base64(bad).is_err()) }
+    assert(from_hex("0é0").is_err())
+    let data: Vec(u8) = []
+    put_u64_be(mut data, 0xff01020304050607)
+    assert_eq(hex(data), "ff01020304050607")
+    assert_eq(read_u16_le(data, 1), .some(513))
+    assert(read_u32_be(data, 9223372036854775807).is_none())
+    assert_eq(find(data, from_hex("0607")?), .some(6))
+}
+
+test "all byte values and final quanta" {
+    let data: Vec(u8) = []
+    for i in 0..256 {
+        data.push(i.to_u8())
+        assert_eq(from_base64(base64(data))?, data)
+        assert_eq(from_base64(base64_url(data))?, data)
+    }
+    assert_eq(from_hex(hex(data))?, data)
+    assert(read_u64_le(data, -1).is_none())
+    assert_eq(read_u64_be(data, 248), .some(0xf8f9fafbfcfdfeff))
+    assert_eq(read_u32_le(data, 252), .some(0xfffefdfc))
+}
+
+test "every width in both orders, and joining" {
+    let d: Vec(u8) = []
+    put_u16_le(mut d, 0x0102)
+    put_u16_be(mut d, 0x0102)
+    put_u32_le(mut d, 0x01020304)
+    put_u32_be(mut d, 0x01020304)
+    put_u64_le(mut d, 0x0102030405060708)
+    put_u64_be(mut d, 0xFFFFFFFFFFFFFFFE)
+    assert_eq(hex(d), "02010102" + "0403020101020304" + "0807060504030201" + "fffffffffffffffe")
+    assert_eq([read_u16_le(d, 0), read_u16_be(d, 2), read_u16_be(d, 27), read_u16_le(d, -1)], [.some(0x0102), .some(0x0102), .none, .none])
+    assert_eq([read_u32_le(d, 4), read_u32_be(d, 8), read_u32_be(d, 25)], [.some(0x01020304), .some(0x01020304), .none])
+    assert_eq([read_u64_le(d, 12), read_u64_be(d, 20), read_u64_be(d, 21)], [.some(0x0102030405060708), .some(0xFFFFFFFFFFFFFFFE), .none])
+    assert_eq(concat([1], [2, 3]), [1, 2, 3])
+    assert_eq(concat([], []), [])
+    assert(starts_with(d, [2, 1]) && starts_with(d, []) && !starts_with(d, [1]) && !starts_with([1], [1, 2]))
+}
+
+test "copies of what was there" {
+    let out = [1.to_u8(), 2, 3]
+    copy_back(mut out, 3, 2)
+    copy_back(mut out, 1, 4)
+    copy_back(mut out, 9, 0)
+    assert_eq(out, [1, 2, 3, 1, 2, 2, 2, 2, 2])
+    for distance in 1..20 {
+        for n in 0..70 {
+            let ours: Vec(u8) = []
+            for i in 0..20 { ours.push(i.to_u8()) }
+            let plain = ours
+            copy_back(mut ours, distance, n)
+            for _ in 0..n {
+                let b = plain[plain.len() - distance]
+                plain.push(b)
+            }
+            assert_eq(ours, plain)
+        }
+    }
+}
+
+test "same" (a: Vec(u8), n: i64) {
+    let b = a
+    let cut = (n % (a.len() + 1)).abs()
+    if cut < a.len() { b[cut] = b[cut] ^ 1 }
+    for i in 0..a.len() + 1 {
+        assert_eq(same(a, i, b, i, 1000000), if i > cut { a.len() - i } else { cut - i })
+        assert_eq(same(a, i, a, i, 3), min(3, a.len() - i))
+        assert_eq(same(a, 0, a, i, -1), 0)
+    }
+}
+
+test "words" {
+    let data = from_hex("0001020304050607f8ff")?
+    assert_eq(u32_le(data, 0), 0x03020100)
+    assert_eq(u32_le(data, 6), 0xfff80706)
+    assert_eq(u64_le(data, 2), 0xfff8070605040302)
+    for at in 0..7 { assert_eq(.some(u32_le(data, at)), read_u32_le(data, at)) }
+}

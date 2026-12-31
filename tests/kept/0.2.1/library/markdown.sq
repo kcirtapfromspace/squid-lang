@@ -1,0 +1,22 @@
+
+test "headings and fences" {
+    assert_eq(render("Hello\n===\n\n~~~js\n<&\n~~~")?, "<h1>Hello</h1>\n<pre><code class=\"language-js\">&lt;&amp;\n</code></pre>\n")
+}
+
+test "links and HTML" {
+    assert_eq(render("<b>x</b> [a](JaVaScript&#58;x)")?, "<p>&lt;b&gt;x&lt;/b&gt; a</p>\n")
+    assert_eq(render_with("a <b>x</b>", Options { raw_html: true })?, "<p>a <b>x</b></p>\n")
+    assert_eq(render("<https://a.org>")?, "<p><a href=\"https://a.org\">https://a.org</a></p>\n")
+}
+
+test "table" { assert(render("a|b\n---|---:\nx|y")?.contains("<td style=\"text-align:right\">y</td>")) }
+
+test "images, hard breaks, indented code and safe destinations" {
+    assert_eq(render("![alt](a.png)\n\n    a < b")?, "<p><img src=\"a.png\" alt=\"alt\" /></p>\n<pre><code>a &lt; b\n</code></pre>\n")
+    assert_eq(render("[x](javascript:alert(1))  \ny")?, "<p>x<br />\ny</p>\n")
+    assert_eq(render("## a ##")?, "<h2>a</h2>\n")
+}
+
+test "reference links" {
+    assert_eq(render("[A][b] [x]\n\n[b]: /url\n[x]: data:text/html,boom")?, "<p><a href=\"/url\">A</a> x</p>\n")
+}

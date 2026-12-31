@@ -20613,3 +20613,34 @@ Thrown out: the stages, the chain of hashes (git has one), the claims about the 
 
 **What the first two proofs showed.** `closed`, new, finds 11 of 11 faults, all by its own author; Codex would not write faults that weaken a confinement. `kept`, which had looked strong with its 3,116 cases, finds 6 of 17, and **none of the eight that Codex wrote without having seen it**: a variance over n, an extension cut at the
 first dot, a range without its end. It sees the language and the signatures, and not what the library does. The tests that stood in the library at 0.2.1, put under the library of today, find 5 of those 8. They are to be saved with each release from now on.
+
+## Round 35: counted releases, the book in the compiler, and tests that ran five times, 2026-12-31
+
+The owner asked how another young language does its documents and its fast compiler, and what of it would help. After the answer: "yes do all these and switch to their versioning scheme."
+
+**Releases are counted**: 0.0.3 comes after 0.2.0 and 0.2.1. Those two keep their names, as somebody may have installed them. `squidc` compares no versions, the installer takes what GitHub calls the latest, and the tools take the order from the changelog, so nothing minds that the number is smaller.
+What we promise about old programs does not change with it.
+
+**`squidc guide TOPIC`** prints a chapter of the book, in both compilers. The binary grows by 125 kB. This had to come before the trial with models: until now a model had one page, and the 15 chapters only with a network.
+
+**`api-diff.txt`** goes out with each release. Since 0.2.1: nothing removed, four structs with new fields that have defaults, 13 new.
+
+**What took so long in the tests.**
+
+- `http3.py` spent 196 s one after the other, and most of that waiting. It has five parts now that wait at the same time, with servers of their own: 60 s.
+- `std.py` tested each module alone, and a module brings the tests of its neighbours along: **310 tests ran 1,529 times**. Now one program imports every module and runs each test once with the sanitizers; each module alone runs without them. The old way is `--alone`, and runs on GitHub in a job that had time.
+
+**The claim `kept` sees the library now.** Of the 310 tests that each release had, 227 use nothing that the module keeps to itself. Those are saved, and run in the module of today. All of them pass. Against planted faults: 11 of 17 instead of 6, and 5 of the 8 by Codex instead of none.
+
+**Codex read it: ten points, all taken.** The serious ones:
+
+1. Tests on one line were not saved, and today's ran in their place. The reader of tests now stops when it counts fewer than there are.
+2. The list of changes would have failed on the very commit that prepares a release: the changelog names the new version then, and nothing is saved of it yet.
+3. A saved test that nobody runs any more would have passed. Each one now has to say itself that it ran.
+4. A part of `http3.py` that is killed left its server behind, which held the pipe open, and the suite would have waited for an hour.
+5. A known exception could have hidden a second failure, one that shows only when all modules are together.
+6. A failed test counted as held in the number, although the verdict was right.
+
+Tried by hand afterwards: a broken test, a module that nobody imports, a fault in `std/path`, a killed part. Each is reported.
+
+**Not done, and why.** Checking only what changed: `squidc check` takes 0.06 s for 29,000 lines, so there is nothing to win yet. It is in the roadmap with the limit from which it is worth it.

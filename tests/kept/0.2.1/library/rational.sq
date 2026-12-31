@@ -1,0 +1,19 @@
+import "std/bigint"
+
+test "rounded ratios" {
+    assert_eq(from(-7).to_f64(), -7.0)
+    assert_eq(parse("9007199254740993/9007199254740992")?.to_f64(), 1.0)
+    let x = bigint.from(1).shift(1075)?
+    assert_eq(new(bigint.from(3), x)?.to_f64().to_bits(), 2)
+    assert_eq(new(x.add(bigint.from(1)), x)?.to_f64(), 1.0)
+}
+
+test "normalize" {
+    assert_eq(parse("-4/-6")?.show(), "2/3")
+    assert_eq(parse("0/-4")?.show(), "0")
+    if let .ok(_) = parse("1/0") { assert(false) }
+}
+
+test "round trip" (text: str) {
+    if let .ok(x) = parse(text) { assert_eq(parse(x.show())?, x) }
+}

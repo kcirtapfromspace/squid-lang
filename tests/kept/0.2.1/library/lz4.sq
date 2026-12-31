@@ -1,0 +1,40 @@
+import "std/bytes"
+
+test "block and frame round trips" {
+    let rep = "abcd1234".repeat(400).bytes()
+    let b = compress_block(rep)
+    assert(b.len() < 100)
+    assert_eq(decompress_block(b, 4000)?, rep)
+    assert_eq(decompress_block(compress_block([]), 0)?, [])
+    let frame = compress(rep)
+    assert(frame.len() < 100)
+    assert_eq(decompress(frame)?, rep)
+    assert_eq(decompress(compress([]))?, [])
+    let opts = Options { block_size: 65536, content_checksum: true, block_checksum: true, content_size: true }
+    let big = "the quick brown fox jumps over the lazy dog\n".repeat(3000).bytes()
+    let packed = compress_with(big, opts)?
+    assert_eq(decompress(packed)?, big)
+}
+
+test "skippable, concatenated and malformed frames" {
+    let f1 = compress("one".bytes())
+    let f2 = compress("two".bytes())
+    let skip: Vec(u8) = [0x50, 0x2A, 0x4D, 0x18, 3, 0, 0, 0, 9, 8, 7]
+    let all = bytes.concat(bytes.concat(f1, skip), f2)
+    assert_eq(decompress(all)?, "onetwo".bytes())
+    assert(decompress([]).is_err())
+    assert(decompress([0, 0, 0, 0]).is_err())
+    assert(decompress_with(compress("aaaaaa".repeat(20).bytes()), Options { max_size: 10 }).is_err())
+    let bad_hc = f1
+    bad_hc[6] = bad_hc[6] ^ 1
+    assert(decompress(bad_hc).is_err())
+    let bad_cc = f1
+    bad_cc[bad_cc.len() - 1] = bad_cc[bad_cc.len() - 1] ^ 1
+    assert(decompress(bad_cc).is_err())
+    assert(compress_with([], Options { block_size: 123 }).is_err())
+}
+
+test "empty raw block still has a token" {
+    assert_eq(compress_block([]), [0])
+    assert(decompress_block([], 0).is_err())
+}

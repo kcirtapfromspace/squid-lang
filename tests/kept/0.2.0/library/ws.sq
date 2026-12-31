@@ -1,0 +1,38 @@
+import "std/http"
+import "std/net"
+
+test "loopback echo, binary, ping, subprotocol and clean close" {
+    let server = http.listen(http.Server { host: "127.0.0.1", port: 0, threads: 2 })?
+    let port = server.port()
+    let c = net.connect("127.0.0.1", port, 2.0)?
+    c.write_text("GET /trigger HTTP/1.1\r\nHost: localhost\r\n\r\n")?
+    server.run(|req| match req.segments() {
+        ["ws"] => accept_with(req, Accept { subprotocols: ["echo"] }, |socket| {
+            assert_eq(socket.subprotocol(), .some("echo"))
+            while let .some(msg) = socket.receive()? {
+                match msg {
+                    .text(t) => socket.send(t)?
+                    .binary(b) => socket.send_bytes(b)?
+                }
+            }
+            .ok
+        })
+        ["trigger"] => {
+            let client = connect_with("ws://127.0.0.1:${port}/ws", Connect { subprotocols: ["echo", "other"], timeout: 5.0 }).unwrap()
+            assert_eq(client.subprotocol(), .some("echo"))
+            client.send("hello world").unwrap()
+            assert_eq(client.receive().unwrap(), .some(.text("hello world")))
+            let bin: Vec(u8) = [0, 1, 2, 254, 255]
+            client.send_bytes(bin).unwrap()
+            assert_eq(client.receive().unwrap(), .some(.binary(bin)))
+            client.ping("ok".bytes()).unwrap()
+            client.send("after ping").unwrap()
+            assert_eq(client.receive().unwrap(), .some(.text("after ping")))
+            client.close(1000, "done").unwrap()
+            assert_eq(client.receive().unwrap(), .none)
+            server.stop()
+            http.empty(204)
+        }
+        _ => http.empty(404)
+    })?
+}

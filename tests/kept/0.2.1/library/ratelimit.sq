@@ -1,0 +1,15 @@
+
+test "edge, denial, expiry" {
+    for mode in [Mode.bucket, Mode.sliding] {
+        let l = new(Options { limit: 1, keys: 1, seconds: 1, mode })?
+        assert(l.at("a", 0)?.allowed)
+        assert_eq(l.at("a", 999)?.headers()["Retry-After"], "1")
+        assert(l.at("b", 1999)?.allowed)
+    }
+}
+
+test "timestamps" (ms: i64, key: str) {
+    let l = new(Options {})?
+    let _ = l.at(key, ms)
+    let _ = l.at(key, 9223372036854775807)
+}

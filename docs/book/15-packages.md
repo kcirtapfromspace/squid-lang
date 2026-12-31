@@ -213,7 +213,11 @@ exit code back through the runtime.
 
 See [memory safety](../safety.md).
 
-## Moving to the next 0.x release
+## Moving to the next release
+
+Releases are counted: 0.0.3, 0.0.4 and so on. The number says which came later and nothing else. The first two
+were called 0.2.0 and 0.2.1 and keep their names, so 0.0.3 is newer than both. Each release brings `api-diff.txt`, the public functions,
+types and constants that came, went or changed since the one before, and [the changelog](../../CHANGELOG.md) says the rest.
 
 Starting with 0.2.0, we keep the whole programs from each guide and book, the examples,
 the sample packages and the language tests that have expected output. Each new compiler

@@ -1,0 +1,21 @@
+
+test "paths and Unicode classes" {
+    let p = compile("{src,lib}/**/[a-z]?*.{sq,{c,h}}")?
+    assert(p.matches("src/aé.sq"))
+    assert(p.matches("lib/foo/bar/ab.h"))
+    assert(!p.matches("src/.b.sq"))
+    assert(!compile("**/a")?.matches("ba"))
+    assert(compile("**/a")?.matches("a"))
+    assert(!compile("[!a]")?.matches("/"))
+    assert(compile("?.*")?.matches("🌏.txt"))
+}
+
+test "bounded alternatives and stars" {
+    let p = compile("{a,a}".repeat(100) + "*a".repeat(50) + "b")?
+    assert(!p.matches("a".repeat(2000)))
+    for s in ["[", "[]", "[z-a]", "{x}", "{a,b", "{".repeat(40)] { assert(compile(s).is_err()) }
+}
+
+test "arbitrary patterns" (s: str, path: str) {
+    if let .ok(p) = compile(s) { let _ = p.matches(path) }
+}

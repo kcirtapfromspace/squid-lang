@@ -1,0 +1,10 @@
+
+test "a cycle without an exit and a deadlock" {
+    let r = explore_to(0, |s| match s {
+        0 => [Step { name: "loop", to: 1 }, Step { name: "stop", to: 2 }, Step { name: "end", to: 3 }]
+        1 => [Step { name: "spin", to: 1 }]
+        _ => []
+    }, |_| true, 4, |s| s == 3)
+    assert_eq(r.stuck.unwrap()[0].to, 2)
+    assert_eq(r.stranded.unwrap()[0].to, 1)
+}

@@ -1,0 +1,45 @@
+
+test "GGUF v3 read/write round-trip and all 13 metadata types" {
+    let f = File {
+        version: 3,
+        metadata: [
+            Kv { key: "general.architecture", value: .str("llama") },
+            Kv { key: "general.alignment", value: .u32(64) },
+            Kv { key: "m.u8", value: .u8(200) },
+            Kv { key: "m.i8", value: .i8(-42) },
+            Kv { key: "m.u16", value: .u16(50000) },
+            Kv { key: "m.i16", value: .i16(-1234) },
+            Kv { key: "m.i32", value: .i32(-100000) },
+            Kv { key: "m.f32", value: .f32(1.5) },
+            Kv { key: "m.bool", value: .bool(true) },
+            Kv { key: "m.u64", value: .u64(9000000000000) },
+            Kv { key: "m.i64", value: .i64(-9000000000000) },
+            Kv { key: "m.f64", value: .f64(-0.125) },
+            Kv { key: "m.arr", value: .array(8, [.str("a"), .str("bb")]) },
+        ],
+        tensors: [
+            Tensor { name: "blk.0.weight", dims: [4, 2], ggml_type: 0, offset: 0 },
+            Tensor { name: "blk.0.bias", dims: [4], ggml_type: 30, offset: 0 },
+        ],
+    }
+    let raw = write(f, [Vec.filled(32, 1.to_u8()), Vec.filled(8, 2.to_u8())])?
+    let p = read(raw)?
+    assert_eq(p.version, 3)
+    assert_eq(p.alignment, 64)
+    assert_eq(p.data_offset % 64, 0)
+    assert_eq(p.metadata.len(), 13)
+    assert_eq(p.tensors.len(), 2)
+    assert_eq(p.tensors[0].offset, 0)
+    assert_eq(p.tensors[1].offset, 64)
+    assert_eq(raw[p.data_offset + 64], 2)
+    assert_eq(type_name(30), "BF16")
+    assert(read([]).is_err() && read([0x47, 0x47, 0x55, 0x46, 1, 0, 0, 0]).is_err())
+}
+
+test "nondefault alignment travels with the file" {
+    let t = Tensor { name: "x", dims: [1], ggml_type: 0, offset: 0 }
+    let data = write(File { alignment: 256, tensors: [t] }, [[1, 2, 3, 4]])?
+    let parsed = read(data)?
+    assert_eq(parsed.alignment, 256)
+    assert_eq(data[parsed.data_offset], 1)
+}

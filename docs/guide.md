@@ -393,3 +393,8 @@ let socket = ws.connect("wss://example.com/echo")?
 socket.send("hello")?
 let reply = socket.receive()?
 ```
+
+## More about one thing
+
+`squidc guide TOPIC` prints a chapter of the book, with programs that run: `start`, `values`, `types`, `functions`, `effects`, `errors`,
+`contracts`, `tests`, `threads`, `programs`, `web`, `databases`, `browser`, `speed`, `packages`. `squidc doc` lists the library.

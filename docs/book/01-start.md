@@ -12,7 +12,7 @@ curl -fsSL https://squid-lang.org/install.sh | sh
 ```
 
 The script fetches the latest release, compares its checksum and puts `squidc` in `~/.local/bin`. `SQUID_BIN` names another
-folder, `SQUID_VERSION=v0.2.0` another release. Up to 0.2.0 you also need a C compiler; from 0.3.0 on
+folder, `SQUID_VERSION=v0.2.0` another release. Up to 0.2.1 you also need a C compiler; from 0.0.3 on, the release after it,
 the installer fetches one, for all but `--sanitize`, `squidc profile` and programs that link libraries of the system: `xcode-select --install` on a Mac,
 `apt install clang` on Debian.
 
@@ -59,7 +59,7 @@ hello from squid
 squidc run hello.sq
 ```
 
-`squidc run` type-checks the file, makes machine code of it in memory and executes that. Up to 0.2.0, and still for a program that
+`squidc run` type-checks the file, makes machine code of it in memory and executes that. Up to 0.2.1, and still for a program that
 needs C of its own, it goes by way of C instead: it compiles that into a cache directory, and running the same file again
 reuses the binary.
 
@@ -131,8 +131,8 @@ nothing fixable remains, so adding an effect to a helper also updates its caller
 change, without rewriting it.
 
 `squidc doc` lists the standard library modules. Pass a module name such as `squidc doc std/path` to print its types and
-functions, or add an item name to view one entry. `squidc doc ./file.sq` works on your own files, and `squidc guide`
-prints the one-page language reference.
+functions, or add an item name to view one entry. `squidc doc ./file.sq` works on your own files, `squidc guide`
+prints the language on one page, and `squidc guide threads` this book's chapter about threads.
 
 ```squid
 import "std/path"

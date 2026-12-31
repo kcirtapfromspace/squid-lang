@@ -1,0 +1,10 @@
+
+test "ties, scale and overflow" {
+    let a = parse("-2.505")?
+    let b = parse("1")?
+    assert_eq(a.div(b, 2, .half_even)?.show(), "-2.50")
+    assert_eq(a.div(b, 2, .half_up)?.show(), "-2.51")
+    assert(parse("999999999999999999")?.add(b).is_err())
+    assert(b.div(parse("0")?, 2, .truncate).is_err())
+    assert_eq(parse("1.0")?.compare(b), 0)
+}

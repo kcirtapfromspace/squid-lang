@@ -1,0 +1,19 @@
+
+test "CSS Color 4 and WCAG" {
+    assert_eq(parse("rebeccapurple")?.css(), "#663399")
+    assert_eq(parse("hsl(.5turn 100% 50% / 50%)")?.css(), "#00ffff80")
+    assert_eq(parse("rgb(255, 0, 0)")?.css(), "#ff0000")
+    assert_eq(parse("oklab(62.7955% .22486 .12585)")?.css(), "#ff0000")
+    let black = parse("#000")?
+    let white = parse("#fff")?
+    assert_eq(contrast(black, white), 21.0)
+    assert_eq(mix(black, white, 0.5, .linear).css(), "#bcbcbc")
+    assert_eq(gradient([Stop { at: 0.0, color: black }, Stop { at: 1.0, color: white }], 0.5, .srgb)?.css(), "#808080")
+    for s in ["#ggg", "rgb(1, 2 3)", "rgb(1 2 3 /)", "hsl(50,0,0)", "red:blue"] {
+        assert(parse(s).is_err())
+    }
+}
+
+test "CSS round trip" (s: str) {
+    if let .ok(c) = parse(s) { assert_eq(parse(c.css())?.css(), c.css()) }
+}

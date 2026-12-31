@@ -30,7 +30,7 @@ import "./types"
 import "./wasm"
 import "./wyhash"
 
-const VERSION = "0.3.0-dev"
+const VERSION = "0.0.3-dev"
 const USAGE = """
     squidc ${VERSION}: the Squid compiler
 
@@ -47,7 +47,7 @@ const USAGE = """
       squidc fmt [PATHS]            lay the code out           --check only says which files differ
       squidc fix [PATH]             apply the fixes that `check` suggests
       squidc doc std/NAME [ITEM]    what a module offers       also ./file.sq; alone it lists the modules
-      squidc guide                  the language on one page
+      squidc guide [TOPIC]          the language on one page  a topic is a chapter: types, errors, threads, web ...
       squidc lsp                    the language server for editors
       squidc add NAME --path DIR    use a package              or --git URL --rev TAG
       squidc fetch                  download the git packages
@@ -736,6 +736,17 @@ fn App.cmd_fix(self) !alloc !env !fs !io !panic !proc {
     self.report(mut d)
 }
 
+/// Without a topic the language on one page, with one the chapter of the book.
+fn App.cmd_guide(self) !alloc !io !proc {
+    if self.paths.is_empty() { return stdout(library.GUIDE, "BrokenPipe") }
+    let found: Vec(str) = []
+    for topic in self.paths {
+        let .some(text) = library.guide(topic) else { fatal("the guide has no topic ${topic}. There are ${library.TOPICS}") }
+        found.push(text)
+    }
+    stdout(found.join("\n"), "BrokenPipe")
+}
+
 fn App.cmd_new(self) !alloc !fs !io !proc {
     let .some(dir) = self.paths.first() else { fatal("name the project: `squidc new NAME`") }
     let name = path.name(dir)
@@ -743,7 +754,7 @@ fn App.cmd_new(self) !alloc !fs !io !proc {
     make_dir(path.join(dir, "src"))
     ensure(fs.write_text(path.join(dir, "squid.toml"), "[package]\nname = \"${name}\"\nversion = \"0.1.0\"\n"))
     ensure(fs.write_text(path.join(dir, ".gitignore"), "/build/\n"))
-    ensure(fs.write_text(path.join(dir, "AGENTS.md"), "This project is written in Squid. `squidc guide` prints the language on one page, `squidc doc std/NAME`\na module of its library. After a change: `squidc fix`, `squidc fmt`, `squidc test`.\n"))
+    ensure(fs.write_text(path.join(dir, "AGENTS.md"), "This project is written in Squid. `squidc guide` prints the language on one page, `squidc guide TOPIC`\nmore about one thing, `squidc doc std/NAME` a module of its library. After a change: `squidc fix`, `squidc fmt`, `squidc test`.\n"))
     ensure(fs.write_text(path.join(dir, "src/main.sq"), """
         fn greeting(name: str) !alloc -> str { "hello, \${name}" }
 
@@ -964,7 +975,7 @@ fn App.cmd_doc(self) !alloc !env !fs !io !panic !proc {
     stdout(doc.write(s, p.root, item) ?? fatal("${what} has no public `${item ?? "items"}`"), "WriteFailed")
 }
 
-fn App.flags(mut self, args: Vec(str)) !alloc !io !proc {
+fn App.flags(mut self, cmd: str, args: Vec(str)) !alloc !io !proc {
     let i = 0
     while i < args.len() {
         let x = args[i]
@@ -991,8 +1002,8 @@ fn App.flags(mut self, args: Vec(str)) !alloc !io !proc {
                 self.sampling.push(x)
                 self.sampling.push(next_value(args, mut i))
             }
-            "--all" => { self.all = true }
-            "--dap" => { self.dap = true }
+            "--all" if cmd == "prove" => { self.all = true }
+            "--dap" if cmd == "debug" => { self.dap = true }
             "--filter" => { self.filter = .some(next_value(args, mut i)) }
             "--target" => { self.target = wasm.parse_target(next_value(args, mut i)) }
             _ => {
@@ -1010,12 +1021,12 @@ fn main() !alloc !env !fs !io !panic !proc !thread {
         proc.exit(2)
     }
     let app = App {}
-    app.flags(args[1..])
+    app.flags(cmd, args[1..])
     if app.thread_sanitize && app.target.is_wasm() { fatal("--sanitize=thread requires a native target (no threads in WebAssembly)") }
     if app.thread_sanitize && app.sanitize { fatal("choose either --sanitize or --sanitize=thread") }
     if app.confined && (app.unconfined || app.thread_sanitize || app.sanitize) { fatal("--confined does not go with --unconfined or --sanitize") }
     if cmd == "fmt" { return app.cmd_fmt() }
-    if cmd == "guide" { return stdout(library.GUIDE, "BrokenPipe") }
+    if cmd == "guide" { return app.cmd_guide() }
     if cmd == "doc" { return app.cmd_doc() }
     if cmd == "lsp" { return lsp.run(cache_dir()) }
     if app.paths.len() > 1 { fatal("one path at most; the program's own arguments go after `--`") }

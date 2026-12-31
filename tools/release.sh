@@ -30,8 +30,9 @@ for target in aarch64-macos x86_64-macos aarch64-linux-musl x86_64-linux-musl; d
     rm -r "$out/$name"
 done
 rm "$out/squidc.c"
+python3 tools/api_diff.py zig-out/bin/squidc "${TAG:-}" > "$out/api-diff.txt"
 # Where the installer finds the C compiler that goes with it, and its checksum.
 cp tools/llvm.sums "$out/"
 cd "$out"
-{ sha256sum ./*.tar.gz llvm.sums 2>/dev/null || shasum -a 256 ./*.tar.gz llvm.sums; } | sed 's|\./||' > SHA256SUMS
+{ sha256sum ./*.tar.gz llvm.sums api-diff.txt 2>/dev/null || shasum -a 256 ./*.tar.gz llvm.sums api-diff.txt; } | sed 's|\./||' > SHA256SUMS
 cat SHA256SUMS

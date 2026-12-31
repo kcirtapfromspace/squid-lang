@@ -1,0 +1,32 @@
+import "std/bytes"
+
+test "RFC 8439, 7748, 8032, 5869, 6070 and 9106 vectors" {
+    let ck = bytes.from_hex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")?
+    let caad = bytes.from_hex("50515253c0c1c2c3c4c5c6c7")?
+    let cpt = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.".bytes()
+    let cct = chacha20_poly1305_encrypt(ck, bytes.from_hex("070000004041424344454647")?, caad, cpt)?
+    assert_eq(bytes.hex(cct), "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b61161ae10b594f09e26a7e902ecbd0600691")
+    assert_eq(chacha20_poly1305_decrypt(ck, bytes.from_hex("070000004041424344454647")?, caad, cct)?, cpt)
+    let xct = xchacha20_poly1305_encrypt(ck, bytes.from_hex("404142434445464748494a4b4c4d4e4f5051525354555657")?, caad, cpt)?
+    assert_eq(bytes.hex(xct[xct.len() - 16..xct.len()]), "c0875924c1c7987947deafd8780acf49")
+    assert_eq(xchacha20_poly1305_decrypt(ck, bytes.from_hex("404142434445464748494a4b4c4d4e4f5051525354555657")?, caad, xct)?, cpt)
+    assert_eq(bytes.hex(x25519(bytes.from_hex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")?, x25519_public(bytes.from_hex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")?)?)?), "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")
+    let es1 = bytes.from_hex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")?
+    let ep1 = ed25519_public(es1)?
+    let sg1 = ed25519_sign(es1, [])?
+    assert_eq(bytes.hex(ep1) + bytes.hex(sg1), "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511ae5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")
+    assert(ed25519_verify(ep1, [], sg1)? && !ed25519_verify(ep1, [0], sg1)?)
+    assert_eq(bytes.hex(hkdf_sha256(bytes.from_hex("000102030405060708090a0b0c")?, bytes.from_hex("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b")?, bytes.from_hex("f0f1f2f3f4f5f6f7f8f9")?, 42)?), "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865")
+    assert_eq(bytes.hex(pbkdf2_sha256("password".bytes(), "salt".bytes(), 2, 32)?), "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43")
+    assert_eq(bytes.hex(argon2id(Vec.filled(32, 1), Vec.filled(16, 2), Argon2Options { time_cost: 3, memory_kib: 32, parallelism: 4, out_len: 32, secret: Vec.filled(8, 3), ad: Vec.filled(12, 4) })?), "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659")
+    assert(nonce(12)?.len() == 12 && nonce(0).is_err() && chacha20_poly1305_encrypt([1], [1], [], []).is_err() && x25519([1], ep1).is_err())
+}
+
+test "public keys that give no secret are refused" {
+    let secret = Vec.filled(32, 7.to_u8())
+    // 0, 1 and p - 1: points of small order.
+    let near = Vec.filled(32, 255.to_u8())
+    near[0] = 236
+    near[31] = 127
+    for point in [Vec.filled(32, 0.to_u8()), bytes.concat([1], Vec.filled(31, 0.to_u8())), near] { assert(x25519(secret, point).is_err()) }
+}

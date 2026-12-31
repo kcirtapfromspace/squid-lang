@@ -1132,37 +1132,73 @@ def tools(root, port):
     print("ok other programs" + (f"; not here: {', '.join(missing)}" if missing else ""), flush=True)
 
 
+def rest(root):
+    refused(root)
+    held(root)
+    replaced(root)
+    twice(root)
+    release = root / "release"
+    worse(release, root)
+    attacks(release, root)
+    with https.running(release, 4, root) as (_, port):
+        tools(root, port)
+        own_client(root, port)
+
+
+def waits(root, binary):
+    """What mostly waits for time to pass."""
+    with https.running(binary, 4, root, "-") as (_, port): network(port)
+    with https.running(binary, 4, root) as (_, port): stopped(port)
+    slow_handlers(binary, root)
+
+
+def works(root, binary):
+    with https.running(binary, 4, root) as (p, port):
+        ordinary(port)
+        rules(port)
+        beside(root, port)
+        noise(port, SECONDS, p)
+    # With a long `idle`: twelve clients in one Python can leave an answer lying for a second when the machine is busy, and lose it, rightly.
+    with https.running(binary, 4, root, "-") as (_, port): together(port)
+    streams(binary, root)
+
+
+def part(name, root):
+    """One of the parts, in the folder that `main` has made for all."""
+    what, _, build = name.partition(":")
+    if what == "rest": rest(root)
+    else: {"waits": waits, "works": works}[what](root, root / build)
+
+
 def main():
     if not quic.lib: return print("left out: HTTP/3, as this machine has no OpenSSL 3.5 or newer", flush=True)
     soft, hard = http_stress.resource.getrlimit(http_stress.resource.RLIMIT_NOFILE)
     if soft < 4096: http_stress.resource.setrlimit(http_stress.resource.RLIMIT_NOFILE, (min(4096, hard), hard))
-    with tempfile.TemporaryDirectory(dir="tmp") as folder:
+    mine = [a.split("=", 1)[1] for a in sys.argv if a.startswith("--part=")]
+    if mine:
+        root = Path(mine[0])
+        Client.ca = root / "root-only.pem"
+        return part(mine[1], root)
+    builds = {"release": ["--release"], "address": SAN, "thread": ["--sanitize=thread"]}
+    if http_stress.THREAD or "--quick" in sys.argv: del builds["thread"]
+    names = ["rest", *(f"{what}:{build}" for build in builds if build != "release" for what in ("waits", "works"))]
+    with tempfile.TemporaryDirectory(dir="tmp") as folder, concurrent.futures.ThreadPoolExecutor(len(names)) as pool:
         root = Path(folder).resolve()
         https.certificates(root)
-        Client.ca = root / "root-only.pem"
-        refused(root)
-        held(root)
-        replaced(root)
-        twice(root)
-        release = https.build(root, SERVER, "release", "--release")
-        worse(release, root)
-        attacks(release, root)
-        with https.running(release, 4, root) as (_, port):
-            tools(root, port)
-            own_client(root, port)
-        for flags in [SAN, ["--sanitize=thread"]][:1 if http_stress.THREAD or "--quick" in sys.argv else 2]:
-            binary = https.build(root, SERVER, "server", *flags)
-            with https.running(binary, 4, root, "-") as (_, port): network(port)
-            with https.running(binary, 4, root) as (_, port): stopped(port)
-            with https.running(binary, 4, root) as (p, port):
-                ordinary(port)
-                rules(port)
-                beside(root, port)
-                together(port)
-                noise(port, SECONDS, p)
-            slow_handlers(binary, root)
-            streams(binary, root)
-            print("ok the rest", *flags, flush=True)
+        list(pool.map(lambda build: https.build(root, SERVER, build, *builds[build]), builds))
+
+        # Each has servers of its own, and time passes for all of them at once.
+        def run(name):
+            start = time.monotonic()
+            # Into a file: a server that a killed part leaves behind would hold a pipe open.
+            with (root / f"{name}.txt").open("w+") as out:
+                p = subprocess.run([sys.executable, __file__, *sys.argv[1:], f"--part={root}", f"--part={name}"], stdout=out, stderr=subprocess.STDOUT)
+                out.seek(0)
+                said = out.read()
+            print(said + f"{'FAIL' if p.returncode else 'ok'} {name}, {time.monotonic() - start:.0f} s", flush=True)
+            return p.returncode == 0
+
+        if not all(list(pool.map(run, names))): sys.exit(1)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,9 @@
+
+test "SemVer 11" {
+    let chain = ["alpha", "alpha.1", "alpha.beta", "beta", "beta.2", "beta.11", "rc.1"]
+    for i in 1..chain.len() { assert(parse("1.0.0-" + chain[i - 1])?.compare(parse("1.0.0-" + chain[i])?) < 0) }
+    let v = parse("0.2.4+abc")?
+    assert(v.matches("^0.2.1 || >=1.0.0")?)
+    assert(!v.matches("~0.1.0")?)
+    for s in ["1.2", "01.0.0", "1.0.0-01", "1.0.0+a..b"] { assert(parse(s).is_err()) }
+}

@@ -1,0 +1,47 @@
+
+test "strict syntax" {
+    for s in ["", "01", "-.2", "1.", "1e+", "[1,]", "{\"a\":0,}", "true false", "\"\\uD800\"", "\"\\uDC00\"", "\"\\x\"", "\"\n\"", "[".repeat(201) + "]".repeat(201)] {
+        assert(parse(s).is_err())
+    }
+    assert_eq(parse("\"\\ud83d\\ude00\"")?.as_str(), .some("😀"))
+}
+
+test "ordered duplicate keys, controls and bounds" {
+    let v = parse("{\"a\":null,\"b\":false,\"a\":[-9223372036854775808,1.5]}")?
+    assert_eq(v.to_text(), "{\"a\":[-9223372036854775808,1.5],\"b\":false}")
+    assert_eq(v.get("a").unwrap().at(1).unwrap().as_f64(), .some(1.5))
+    assert_eq(parse(encode(str.from_code(0) + "\\\n"))?.as_str(), .some(str.from_code(0) + "\\\n"))
+    let large: Result(u64, JsonError) = decode("18446744073709551616")
+    assert(large.is_err())
+    let small: Result(i8, JsonError) = decode("-129")
+    assert(small.is_err())
+    assert_eq(encode(f64.from_bits(0x7ff0000000000000)), "null")
+    let deep = "[".repeat(200) + "]".repeat(200)
+    assert_eq(parse(deep)?.to_text(), deep)
+}
+
+test "large floats stay floats" {
+    for x in [1e14, 1e15, 12345678901234568.0, 1e16, 1e17, 1e300] {
+        let v = parse(encode(x))?
+        assert_eq(v.as_i64(), .none)
+        assert_eq(v.as_f64(), .some(x))
+    }
+}
+
+test "deep values are freed" {
+    let v: Value = .null
+    for _ in 0..500000 {
+        let fields: HashMap(str, Value) = HashMap.new()
+        fields["a"] = v
+        v = .object(fields)
+    }
+}
+
+test "looking inside a value" {
+    let v = parse("[1, 1.5, \"x\", true, null, 1e3]")?
+    let .list(all) = v else { panic("not a list") }
+    assert_eq(all.map(|x| x.as_i64()), [.some(1), .none, .none, .none, .none, .none])
+    assert_eq(all.map(|x| x.as_bool()), [.none, .none, .none, .some(true), .none, .none])
+    assert_eq([all[0].as_f64(), all[1].as_f64(), all[2].as_f64()], [.some(1.0), .some(1.5), .none])
+    assert_eq([all[2].as_str(), all[3].as_str()], [.some("x"), .none])
+}

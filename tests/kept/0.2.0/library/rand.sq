@@ -1,0 +1,18 @@
+
+test "reference stream and wide intervals" {
+    let rng = Rng.new(1)
+    assert_eq(rng.next().to_hex(), "b3f2af6d0fc710c5")
+    for _ in 0..100 {
+        let x = rng.int(-9223372036854775807, 9223372036854775807)
+        assert(x < 9223372036854775807)
+        assert_eq(rng.int(-3, -2), -3)
+        assert(rng.float() < 1.0)
+    }
+    assert_eq(bytes(513).len(), 513)
+    assert(bytes(-1).is_empty())
+    let xs = [1, 2, 3]
+    shuffle(mut xs)
+    xs.sort()
+    assert_eq(xs, [1, 2, 3])
+    assert_eq(pick(["one"]), .some("one"))
+}

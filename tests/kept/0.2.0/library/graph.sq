@@ -1,0 +1,29 @@
+
+test "paths" {
+    let paths_found = new(2, true)?.dijkstra(0)?
+    assert_eq(paths_found.to(0), .some([0]))
+    assert_eq(paths_found.to(1), .none)
+    assert_eq(paths_found.to(-1), .none)
+}
+
+test "cycle and flow" {
+    let g = new(3, true)?
+    g.add(0, 1, 3)?
+    g.add(1, 2, 2)?
+    assert_eq(g.topological()?, [0, 1, 2])
+    g.add(2, 0, 1)?
+    if let .err(e) = g.topological() { assert_eq(e.cycle, [0, 1, 2, 0]) } else { assert(false) }
+    assert_eq(g.components().len(), 1)
+    assert_eq(g.max_flow(0, 2)?, 2)
+    assert_eq(g.astar(0, 2, [4, 1, 0])?, .some(Route { distance: 5, path: [0, 1, 2] }))
+    g.add(2, 0, -6)?
+    if let .ok(_) = g.bellman_ford(0) { assert(false) }
+}
+
+test "vertices" (i: i64) {
+    let g = new(2, false)?
+    if let .ok(_) = g.add(0, i, 1) {
+        assert_eq(g.bfs(0)?, g.dfs(0)?)
+        if i == 1 { assert_eq(g.mst()?.len(), 1) }
+    }
+}

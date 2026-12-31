@@ -1,0 +1,38 @@
+import "std/json"
+
+test "stream, anchors and scalars" {
+    let ds = documents("%YAML 1.2\n---\na: &x [0o10, 0x10, true, ~]\nb: *x # copy\n---\n- >-\n  a\n  b\n- |\n  c\n")?
+    assert_eq(ds[0].get("a"), ds[0].get("b"))
+    assert_eq(ds[1], json.parse("[\"a b\",\"c\\n\"]")?)
+    assert_eq(parse("!!str 3")?, json.Value.str("3"))
+}
+
+test "reject unsupported syntax" {
+    for s in ["!thing foo", "? a\n: b", "%TAG a", "&x [*x]", "a: 1\na: 2", "[1,", "[".repeat(80)] {
+        assert(parse(s).is_err())
+    }
+}
+
+test "core schema and nested blocks" {
+    let s = "jobs:\n  - name: 'it''s ok'\n    args: [+12, -2, .5, 1e2, false, yes]\n"
+    assert_eq(parse(s)?, json.parse("{\"jobs\":[{\"name\":\"it's ok\",\"args\":[12,-2,0.5,100.0,false,\"yes\"]}]}")?)
+    assert(parse("9223372036854775808").is_err())
+    assert(parse("{!tag x: 1}").is_err())
+}
+
+test "spaces beyond the indentation are text" {
+    assert_eq(json.encode(parse("p: |\n  hi\n    \n  bye\n")?), "{\"p\":\"hi\\n  \\nbye\\n\"}")
+    assert_eq(json.encode(parse("p: |\n  hi\n \n  bye\n")?), "{\"p\":\"hi\\n\\nbye\\n\"}")
+    assert_eq(json.encode(parse("p: |-\n  hi\n    ")?), "{\"p\":\"hi\\n  \"}")
+}
+
+test "bounded alias expansion" {
+    let s = "a: &a abcdefghij\n"
+    for i in 0..8 {
+        let previous = if i == 0 { "a" } else { "${i - 1}" }
+        s += "k${i}: &${i} [" + ("*" + previous + ", ").repeat(10) + "]\n"
+    }
+    assert(parse(s).is_err())
+}
+
+test "arbitrary YAML" (s: str) { let _ = documents(s) }

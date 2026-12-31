@@ -1,0 +1,14 @@
+
+test "clusters and cells" {
+    assert_eq(graphemes("á🇨🇦👩‍🚀"), ["á", "🇨🇦", "👩‍🚀"])
+    assert_eq(width("á🇨🇦👩‍🚀界"), 7)
+    assert_eq(category(65), "Lu")
+    assert_eq(fold("Straße"), "strasse")
+    assert_eq(nfc("Å"), "Å")
+    assert_eq(nfd("각"), "각")
+}
+
+test "canonical round trip" (s: str) {
+    assert_eq(nfc(nfd(s)), nfc(s))
+    assert_eq(graphemes(s).join(""), s)
+}

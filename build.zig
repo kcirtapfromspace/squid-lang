@@ -1,4 +1,5 @@
 const std = @import("std");
+const topics = @import("compiler/topics.zig");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -7,6 +8,9 @@ pub fn build(b: *std.Build) void {
     mod.link_libc = true;
     mod.addCSourceFile(.{ .file = b.path("compiler/lib/runtime/native.c"), .flags = &.{"-DSQ_HOST"} });
     mod.addAnonymousImport("guide", .{ .root_source_file = b.path("docs/guide.md") });
+    for (topics.all) |chapter| {
+        mod.addAnonymousImport(b.fmt("guide/{s}", .{chapter}), .{ .root_source_file = b.path(b.fmt("docs/book/{s}.md", .{chapter})) });
+    }
     const exe = b.addExecutable(.{ .name = "squidc", .root_module = mod });
     b.installArtifact(exe);
 

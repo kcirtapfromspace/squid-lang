@@ -1,0 +1,21 @@
+
+test "tolerant and escaped" {
+    assert_eq(tokens("/* /* */ */", .rust).len(), 1)
+    assert_eq(tokens("def", .python)[0].kind, .keyword)
+    assert_eq(tokens("interface", .typescript)[0].kind, .keyword)
+    assert_eq(tokens("<!--", .html)[0].kind, .comment)
+    assert(html("<x>", .html).contains("&lt;"))
+    assert(!terminal(str.from_code(27) + "[2J", .python).contains(str.from_code(27) + "[2J"))
+}
+
+test "partition" (s: str) {
+    for lang in [Language.squid, .c, .rust, .python, .javascript, .typescript, .go, .shell, .json, .toml, .html, .css] {
+        let i = 0
+        for t in tokens(s, lang) {
+            assert_eq(t.start, i)
+            assert(t.end > i && s.is_boundary(t.end))
+            i = t.end
+        }
+        assert_eq(i, s.len())
+    }
+}

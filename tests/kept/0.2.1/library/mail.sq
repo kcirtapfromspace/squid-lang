@@ -1,0 +1,20 @@
+
+test "headers reject line breaks" {
+    let m = Message { from: "a@b", to: ["b@a"], subject: "hi\nBcc: c@d" }
+    assert(compose(m).is_err())
+    m.subject = "hello"
+    m.attachments = [Attachment { name: "x\ry", data: [] }]
+    assert(compose(m).is_err())
+    m.attachments = []
+    m.to = ["a@b\r\nDATA"]
+    assert(compose(m).is_err())
+}
+
+test "no plaintext authentication" {
+    let opts = Options { host: "", credentials: .some(Credentials { user: "u", password: "p" }) }
+    assert(send(opts, Message { from: "a@b", to: ["c@d"] }).is_err())
+}
+
+test "random headers" (s: str) {
+    let _ = compose(Message { from: "a@b", to: ["x@y"], subject: s, text: s })
+}

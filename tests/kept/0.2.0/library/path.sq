@@ -1,0 +1,14 @@
+
+test "roots, dots and suffixes" {
+    assert_eq(parent("/file/"), .some("/"))
+    assert_eq(parent("/"), .none)
+    assert_eq(stem("a/.file"), ".file")
+    assert_eq(extension("a.x/b"), .none)
+    assert_eq(stem("é.tar.gz"), "é.tar")
+    assert_eq(normalize("/../../x//./y/.."), "/x")
+    assert_eq(normalize("../../a/.."), "../..")
+    assert_eq(relative("/a/b", "/a/c"), .some("../c"))
+    assert_eq(relative("..", "x"), .none)
+}
+
+test "absolute" { assert(is_absolute("/a") && is_absolute("/") && !is_absolute("a/b") && !is_absolute("")) }

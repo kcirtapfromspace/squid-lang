@@ -1,0 +1,27 @@
+
+test "there and back" {
+    let text = "a rare flight ".repeat(5000).bytes()
+    let packed = compress(text)
+    assert(packed.len() < 1000)
+    assert_eq(decompress(packed, 70000)?, text)
+    assert_eq(decompress(compress([]), 0)?, [])
+    // Two files joined are one file.
+    let two = packed
+    two.extend(packed)
+    assert_eq(decompress(two, 140000)?.len(), 140000)
+}
+
+test "bad files are errors" {
+    let packed = compress("hello".repeat(100).bytes())
+    assert_eq(decompress(packed, 499).error().unwrap().message, "it unpacks to more than 499 bytes")
+    assert_eq(decompress(packed[0..packed.len() - 1], 500).error().unwrap().message, "it is cut short")
+    assert_eq(decompress([], 500).error().unwrap().message, "it is cut short")
+    for i in [0, 1, 12, packed.len() - 6, packed.len() - 1] {
+        let bad = packed
+        bad[i] = 255 - bad[i]
+        assert(decompress(bad, 500).is_err())
+    }
+    let trailing = packed
+    trailing.push(1)
+    assert(decompress(trailing, 500).is_err())
+}

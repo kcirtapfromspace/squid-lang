@@ -1,0 +1,7 @@
+
+test "one pass" {
+    let s = "<&lt;\"'>"
+    assert_eq(unescape(escape(s)), s)
+    assert_eq(unescape("&#128;&#x0;&#999999999999999999999999;"), "€��")
+    assert_eq(unescape("&&#x1f600;&#55296;&bad;"), "&😀�&bad;")
+}

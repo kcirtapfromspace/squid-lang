@@ -1,0 +1,21 @@
+
+test "constant block and truncations" {
+    let frame = Frame { width: 9, height: 7, rgb: Vec.filled(189, 128) }
+    let data = write(frame)?
+    assert_eq(read(data)?, frame)
+    for i in 0..data.len() { assert(read(data[..i]).is_err()) }
+}
+
+test "malformed scans" (data: Vec(u8)) {
+    let _ = read(data)
+}
+
+test "restart sequence, quality endpoints and pixel budget" {
+    let f = Frame { width: 17, height: 19, rgb: Vec.filled(969, 128) }
+    for q in [1, 100] {
+        let data = write_with(f, WriteOptions { quality: q, restart: 1 })?
+        assert_eq(read(data)?, f)
+        assert(read_with(data, ReadOptions { max_pixels: 322 }).is_err())
+    }
+    assert(write_with(f, WriteOptions { quality: 0 }).is_err())
+}

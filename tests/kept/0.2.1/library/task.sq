@@ -1,0 +1,97 @@
+
+test "threads add up" {
+    let counter = Mutex.new(0)
+    let tasks = [1, 2, 3, 4, 5, 6, 7, 8].map(|n| spawn(|| {
+        for _ in 0..1000 { counter.with(|mut c| c += n) }
+        n * n
+    }))
+    let squares = 0
+    for t in tasks { squares += t.join() }
+    assert_eq(counter.get(), 36000)
+    assert_eq(squares, 204)
+}
+
+test "values are copied into threads" {
+    let xs = ["a", "b"]
+    let words: HashMap(str, Vec(str)) = HashMap.new()
+    words["x"] = xs
+    let tasks: Vec(Task(i64)) = []
+    for i in 0..8 {
+        tasks.push(spawn(|| {
+            let mine = words
+            for k in 0..500 {
+                mine["x"].push("${i} ${k}")
+                let _ = mine.insert("${k % 7}", mine["x"])
+            }
+            mine["x"].len()
+        }))
+        xs.push("c")
+    }
+    for t in tasks { assert_eq(t.join(), 502) }
+    assert_eq(words["x"], ["a", "b"])
+    assert_eq(xs.len(), 10)
+}
+
+test "channel" {
+    let ch: Channel(str) = Channel.new(4)
+    let senders = [1, 2, 3].map(|n| spawn(|| {
+        for i in 0..100 { assert(ch.send("${n}:${i}")) }
+    }))
+    let closer = spawn(|| {
+        for s in senders { s.join() }
+        ch.close()
+    })
+    let got: HashSet(str) = HashSet.new()
+    while let .some(x) = ch.receive() { got.insert(x) }
+    closer.join()
+    assert_eq(got.len(), 300)
+    assert(!ch.send("late"))
+    assert_eq(ch.receive_within(0.01), .none)
+    assert_eq(ch.receive_within((-1.0).sqrt()), .none)
+}
+
+test "what is left in a channel is freed" {
+    let ch: Channel(Vec(str)) = Channel.new(4)
+    assert(ch.send(["a", "b"]))
+    assert(ch.send(["${1 + 1}"]))
+    assert_eq(ch.receive(), .some(["a", "b"]))
+}
+
+test "event" {
+    let stop = Event.new()
+    assert(!stop.is_set())
+    let waiting = [1, 2, 3].map(|_| spawn(|| stop.wait(10.0)))
+    assert(!stop.wait(0.01))
+    stop.set()
+    for w in waiting { assert(w.join()) }
+    assert(stop.is_set())
+}
+
+test "map" {
+    let xs: Vec(i64) = []
+    for i in 0..1000 { xs.push(i) }
+    assert_eq(map(xs, |x| x * 2), xs.map(|x| x * 2))
+    let none: Vec(str) = []
+    assert_eq(map(none, |x| x.len()), [])
+}
+
+test "the same lock twice" {
+    let m = Mutex.new([1])
+    let same = m
+    same.with(|mut v| v.push(2))
+    assert_eq(m.get(), [1, 2])
+    m.set([])
+    assert_eq(same.get(), [])
+}
+
+test "a later thread joins a finished one" {
+    for i in 0..200 {
+        let first = spawn(|| i)
+        assert_eq(first.join(), i)
+        // The system often gives it the identity of the first.
+        let second = spawn(|| first.join() + 1)
+        assert_eq(second.join(), i + 1)
+    }
+}
+
+test "cores" { assert(cores() >= 1) }

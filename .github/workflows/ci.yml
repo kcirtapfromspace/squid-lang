@@ -73,5 +73,29 @@ jobs:
       - run: python3 tests/native.py 1000
         env:
           SQUID_SKIP: ${{ matrix.os == 'macos-15-intel' && 'postgres sql' || '' }}
+      # `std` runs every test once, in one program. Here each module stands alone, with the sanitizers. That one Mac has no libpq.
+      - if: matrix.os != 'macos-15-intel'
+        run: python3 tests/std.py --alone
+  # What Squid says about itself: claims/README.md.
+  claims:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      SQUID_CC: clang
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang libcurl4-openssl-dev libssl-dev libsqlite3-dev zlib1g-dev libpq-dev
+      - if: runner.os == 'macOS'
+        run: brew install libpq
+      - run: zig build
+      - run: python3 claims/claims.py try
   pack:
     uses: ./.github/workflows/pack.yml

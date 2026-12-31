@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Tries the squidc command from the outside: projects, packages, fixes, exit codes."""
-import os, pathlib, select, shutil, stat, subprocess, sys, tempfile, time
+import os, pathlib, re, select, shutil, stat, subprocess, sys, tempfile, time
 
 HERE = pathlib.Path(__file__).resolve().parent
 SQUIDC = os.environ.get("SQUIDC", str(HERE.parent / "zig-out/bin/squidc"))
@@ -470,6 +470,13 @@ fn main() !io !alloc {
     check("count", "only 0 of 30" in squidc("test", HERE / "shrink.sq", "--filter", "discard", "--samples", "3", cwd=tmp, want=1))
 
     check("guide", "Squid in one page" in squidc("guide", cwd=tmp))
+    # The page names every chapter there is, and each chapter comes as it stands in the repository.
+    chapters = {p.stem.partition("-")[2]: p.read_text() for p in sorted((HERE.parent / "docs/book").glob("*.md"))}
+    page = squidc("guide", cwd=tmp).partition("## More about one thing")[2]
+    check("guide, its topics", re.findall(r"`(\w+)`", page) == list(chapters), page)
+    for topic, text in chapters.items(): check(f"guide {topic}", squidc("guide", topic, cwd=tmp) == text)
+    check("guide, two topics", squidc("guide", "errors", "tests", cwd=tmp) == chapters["errors"] + "\n" + chapters["tests"])
+    check("guide, no such topic", "no topic nothing. There are " + ", ".join(chapters) + "\n" in squidc("guide", "nothing", cwd=tmp, want=2))
 
 print("\n".join(bad) if bad else "the command line works")
 sys.exit(bool(bad))

@@ -1,4 +1,4 @@
-# A tag such as v0.2.0 makes a draft release with binaries that ran on every system. A person looks at it and publishes it.
+# A tag such as v0.0.3 makes a draft release with binaries that ran on every system. A person looks at it and publishes it.
 name: release
 on:
   push:
@@ -20,7 +20,7 @@ jobs:
         with:
           name: dist
           path: dist
-      - run: gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "$TAG" --notes "See CHANGELOG.md." dist/*.tar.gz dist/llvm.sums dist/SHA256SUMS
+      - run: gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "Squid ${TAG#v}" --notes "See CHANGELOG.md." dist/*.tar.gz dist/llvm.sums dist/api-diff.txt dist/SHA256SUMS
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}

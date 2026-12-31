@@ -1,0 +1,20 @@
+import "std/bytes"
+
+test "published digests" {
+    assert_eq(sha256_hex("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    assert_eq(sha256_hex("abc".bytes()), sha256_hex("abc"))
+    assert_eq(bytes.hex(sha1("abc".bytes())), "a9993e364706816aba3e25717850c26c9cd0d89d")
+    let mac = hmac_sha256("key".bytes(), "The quick brown fox jumps over the lazy dog".bytes())
+    assert(constant_time_eq(mac, bytes.from_hex("f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8")?))
+    assert(!constant_time_eq(mac, sha256([])))
+    assert_eq(crc32("123456789".bytes()), 0xcbf43926)
+}
+
+test "padding across blocks and long HMAC key" {
+    let s = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+    assert_eq(sha256_hex(s), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
+    assert_eq(bytes.hex(sha1(s.bytes())), "84983e441c3bd26ebaae4aa1f95129e5e54670f1")
+    let mac = hmac_sha256(Vec.filled(131, 170), "Test Using Larger Than Block-Size Key - Hash Key First".bytes())
+    assert_eq(bytes.hex(mac), "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54")
+    assert(!constant_time_eq(mac, []))
+}

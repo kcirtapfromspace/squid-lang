@@ -1,0 +1,14 @@
+
+test "cycles and labels" {
+    let s = render("flowchart TD\nA[<one>] -->|yes| B{two} --> A")?
+    assert(s.contains("&lt;one&gt;"))
+    assert(s.contains(">yes<"))
+    let seq = render("sequenceDiagram\nparticipant A as Me\nA->>B: Hi\nB-->>A: OK")?
+    assert(seq.contains(">Me<"))
+    assert(render("graph LR\nA -->").is_err())
+}
+
+test "bad syntax" (s: str) {
+    let _ = render("graph TD\n" + s)
+    let _ = render("sequenceDiagram\n" + s)
+}

@@ -361,7 +361,7 @@ becomes a JavaScript error and ends the instance, because its memory may be half
 | | |
 |---|---|
 | `run.py` | `tests/run/*.sq` must print `*.out`; `tests/errors/*.sq` must give the errors written in them; `tests/fmt` |
-| `std.py` | the `test` blocks inside each module of the library: its proof and its examples |
+| `std.py` | the `test` blocks inside the modules of the library, all in one program with the sanitizers, then each module alone; with `--alone` each alone with the sanitizers |
 | `fuzz.py` | random programs about reading and changing values, against a model |
 | `flow.py` | random programs about order: early exits, `defer`, `?`, `&&`, `match` inside other expressions |
 | `lengths.py` | constants that are lengths of arrays, which the compiler works out before it checks anything: random expressions against a model and against the same in a running function |

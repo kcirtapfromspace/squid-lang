@@ -11,14 +11,14 @@ check = "claims/checks/closed.py"
 cases = { linux = 16, macos = 17 }
 
 [kept]
-says = "The programs and signatures that were saved from a release compile, run and print the same with the next one, as they are or after `squidc fix`."
-under = "The programs of the guide, the book, the examples and tests/run, and every public signature of the library, saved when the release was published. Not: what the library does where no saved program looks. Another program can still break; whoever shows one adds it."
+says = "The programs, signatures and library tests that were saved from a release compile, run and say the same with the next one, as they are or after `squidc fix`."
+under = "The programs of the guide, the book, the examples and tests/run, every public signature of the library, and those of its own tests that anybody could have written, saved when the release was published. Not: what the library does where none of them looks. Another program can still break; whoever shows one adds it."
 refuted = "One of them that does not. A reason, however good, does not undo it."
 way = "tested"
 every = "change"
 on = ["linux", "macos"]
 check = "tests/kept.py"
-cases = { linux = 3116, macos = 3116 }
+cases = { linux = 3570, macos = 3570 }
 
 # From here on: said in our documents, and not on the label. `waits` is what is missing.
 

@@ -53,7 +53,7 @@ pub fn index(chapters: Vec(Chapter)) !alloc -> markdown.Page {
         page.html += "<li><a href=\"/guide/${c.name}/\"><b>${i + 1}</b><strong>${html.escape(c.page.title)}</strong><span>${markdown.plain(c.about)}</span></a><span class=\"skin\" aria-hidden=\"true\">${cells}</span></li>\n"
     }
     page.html += "</ol>\n<h2 id=\"more\">More</h2>\n<ul class=\"more\">"
-    page.html += "<li><a href=\"/guide/all/\">Everything on one page</a>, for a quick look and for language models. <code>squidc guide</code> prints it.</li>"
+    page.html += "<li><a href=\"/guide/all/\">Everything on one page</a>, for a quick look and for language models. <code>squidc guide</code> prints it, and <code>squidc guide threads</code> a chapter.</li>"
     page.html += "<li><a href=\"/library/\">The library</a>, module by module.</li>"
     page.html += "<li><a href=\"/safety/\">Memory safety</a>: what is promised, and what is not.</li>"
     page.html += "<li><a href=\"/proofs/\">Proofs</a>: how <code>squidc prove</code> works, and what it rests on.</li></ul>\n"

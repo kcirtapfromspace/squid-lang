@@ -1,0 +1,31 @@
+import "std/math"
+
+test "directions and entries" {
+    let a = V2 { x: 3.0, y: 4.0 }
+    assert_eq(a.sub(a).normalize(), .none)
+    assert_eq(V3 { x: f64.from_bits(0x7ff8000000000000), y: 0.0, z: 1.0 }.normalize(), .none)
+    assert_eq(V2 { x: f64.from_bits(1), y: 0.0 }.normalize(), .some(V2 { x: 1.0, y: 0.0 }))
+    assert(((a.normalize() ?? a).x - 0.6).abs() < 1e-12)
+    let z = V3 { x: 0.0, y: 0.0, z: 3.0 }
+    let x = V3 { x: 1.0, y: 0.0, z: 0.0 }
+    assert(Quat.about(z, math.PI)?.rotate(x)?.sub(x.scale(-1.0)).norm() < 1e-12)
+    let m = identity(2)?
+    assert_eq(m.add(m)?, m.scale(2.0)?)
+    assert_eq(m.sub(m)?.get(1, 1), .some(0.0))
+    assert_eq(m.get(0, 2), .none)
+    if let .ok(_) = m.add(identity(1)?) { assert(false) }
+}
+
+test "pivot and transforms" {
+    let a = matrix([[0.0, 1.0], [1.0, 0.0]])?
+    assert_eq(a.inverse()?, a)
+    assert_eq(a.det()?, -1.0)
+    let x = V3 { x: 1.0, y: 0.0, z: 0.0 }
+    assert_eq(identity(4)?.transform(x)?, x)
+    let q = Quat { w: 0.0, v: V3 { x: 0.0, y: 1.0, z: 0.0 } }
+    assert_eq(q.rotate(x)?, x.scale(-1.0))
+}
+
+test "shape" (a: Vec(Vec(f64))) {
+    if let .ok(m) = matrix(a) { assert_eq(m.transpose().transpose(), m) }
+}

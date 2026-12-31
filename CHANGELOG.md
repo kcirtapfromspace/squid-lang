@@ -2,11 +2,14 @@
 
 ## Next
 
+- **Releases are counted from now on**: this one is 0.0.3, the third, and the next will be 0.0.4. 0.2.0 and 0.2.1 keep their names, and this one is newer than both. A number says which came later, and no longer looks as if it said how finished Squid is. The promise below holds as before.
 - **`squidc run` and `squidc test` start at once.** They make machine code by themselves, for ARM and Intel, on macOS and Linux. A program of one line runs 0.01 s after an edit instead of 0.16 s, and the whole compiler, 26,000 lines, after 0.23 s instead of 3.
   Such a program takes about 1.7 times as long as the test build by C before it. `squidc build` still makes the fast one. What our machine code cannot do goes by way of C as before; `SQUID_NATIVE=no` sends everything there.
 - **No C compiler to install.** The installer fetches one, LLVM as the Zig project builds it (50 MB, from ziglang.org), and `squidc` uses it for every program that needs no library of the system. `SQUID_CC` and `CC` still come first.
   `cc` is still needed for programs with curl, SQLite, zlib, PostgreSQL or C libraries of your own, for `--sanitize` and for `squidc profile`. `SQUID_LLVM=no` leaves it out.
 - **What compiled with 0.2.0 compiles with this one**, as it is or after `squidc fix`: 156 programs and 1,402 signatures of the library are checked with every change. `docs/book/15-packages.md` says what is promised from now on and what is not.
+  So do 227 tests of the old library, in the new one. `api-diff.txt`, next to the binaries, names the public functions, types and constants that came, went or changed since the last release.
+- **The book is in the compiler.** `squidc guide threads` prints the chapter about threads, and `squidc guide` ends with the list of all fifteen.
 - **Tasks that end together.** `task.group(|mut g| ...)` returns when every thread started in it has ended. Once it has its result, by the last line, `return` or `?`, it asks the rest to stop; `group_within(seconds, ...)` also does so
   when time is up. A stopped task sees what it sees when a time limit has passed, so there is nothing new to handle.
 - **Arrays of fixed size.** `[i64; 4]` is a type: four numbers that lie in the value itself, in a struct for instance, with no memory of their own. `[0; 4]` makes one. A trie with two links in each node takes 1.04 times as long as the same in Rust,

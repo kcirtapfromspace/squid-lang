@@ -1,0 +1,66 @@
+
+test "lines, timeouts and shared shutdown" {
+    let l = listen("127.0.0.1", 0)?
+    let c = connect("localhost", l.port(), 1.0)?
+    let s = l.accept()?
+    assert_eq(s.peer(), "127.0.0.1")
+    s.set_timeout(0.01)?
+    assert(s.read(1).is_err())
+    assert(s.read(0).is_err())
+    c.write_text("hi\r\n\nend")?
+    let copy = c
+    copy.close()?
+    assert(c.write_text("late").is_err())
+    assert_eq(s.read_line()?, .some("hi"))
+    assert_eq(s.read_line()?, .some(""))
+    assert_eq(s.read_line()?, .some("end"))
+    assert_eq(s.read_line()?, .none)
+}
+
+test "invalid addresses" {
+    assert(listen("localhost", 65536).is_err())
+    assert(connect("localhost", 1, -1.0).is_err())
+}
+
+test "IPv6 loopback" {
+    let l = listen("::1", 0)?
+    let c = connect("::1", l.port(), 1.0)?
+    let remote = l.accept()?
+    remote.write([0, 255])?
+    assert_eq(c.peer(), "::1")
+    assert_eq(c.read(1)?, [0])
+    assert_eq(c.read(1)?, [255])
+}
+
+test "lines and bytes from one stream" {
+    let l = listen("127.0.0.1", 0)?
+    let c = connect("127.0.0.1", l.port(), 1.0)?
+    let s = l.accept()?
+    c.write_text("4\r\nbody" + "x".repeat(40000) + "\n" + "y".repeat(65537) + "\nz")?
+    assert_eq(s.read_line()?, .some("4"))
+    assert_eq(str.from_utf8(s.read(4)?), .some("body"))
+    assert_eq(s.read_line()?, .some("x".repeat(40000)))
+    assert(s.read_line().is_err())
+}
+
+test "a timeout in the middle of a line loses nothing" {
+    let l = listen("127.0.0.1", 0)?
+    let c = connect("127.0.0.1", l.port(), 1.0)?
+    let s = l.accept()?
+    s.set_timeout(0.05)?
+    c.write_text("hel")?
+    assert(s.read_line().is_err())
+    c.write_text("lo\nrest")?
+    assert_eq(s.read_line()?, .some("hello"))
+    assert(s.read_line().is_err())
+    assert_eq(str.from_utf8(s.read(9)?), .some("rest"))
+    c.write_text("end")?
+    c.close()?
+    assert_eq(s.read_line()?, .some("end"))
+    assert_eq(s.read_line()?, .none)
+}
+
+test "TLS takes a host, not a URL" {
+    assert(connect_tls("localhost/path", 443, 1.0, Tls {}).is_err())
+    assert(connect_tls("localhost", 443, 1.0, Tls { server_name: "a@b" }).is_err())
+}

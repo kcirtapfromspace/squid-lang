@@ -1,0 +1,25 @@
+
+test "quoted records" {
+    let data = [["a,b", "a\"b", "é\r\n", ""]]
+    assert_eq(parse(write(data))?, data)
+    assert_eq(rows("a,b\r\n1,")?[0]["b"], "")
+    for bad in ["a\"", "\"a", "\"a\"x", "a\rb"] { assert(parse(bad).is_err()) }
+    assert(rows("a,b\n1").is_err())
+}
+
+test "separator and header boundaries" {
+    assert_eq(parse_with("a\t\"b\tc\"\n\t", "\t")?, [["a", "b\tc"], ["", ""]])
+    assert_eq(parse("")?.len(), 0)
+    assert_eq(write([["plain", "a,b", "x\""]]), "plain,\"a,b\",\"x\"\"\"\r\n")
+    assert(rows("a,a\n1,2").is_err())
+    assert(parse_with("a", "").is_err())
+}
+
+test "line numbers and a byte order mark" {
+    let text = "a,b\r\n1,\"x\ny\"\r\n2,z\n"
+    assert_eq(records(text)?.map(|r| r.line), [1, 2, 4])
+    assert_eq(parse(str.from_code(65279) + "a\n")?, [["a"]])
+    assert_eq("${parse("a\nb\n\"c\nd").error().unwrap()}", "CSV line 3: a quote in this record is never closed")
+    assert_eq("${parse("a\n\"b\"c").error().unwrap()}", "CSV line 2: expected separator or line end")
+    assert_eq("${rows("a,b\n1,2\n3").error().unwrap()}", "CSV line 3: 1 columns instead of 2")
+}
