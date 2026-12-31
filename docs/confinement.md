@@ -83,8 +83,11 @@ Where both ways are used, what both allow is left. Nobody in the program can tak
 | Something is written wrongly | the program is not built | an error, and nothing has changed |
 | A file or folder is not there | the program does not start | an error, and nothing has changed |
 | The kernel cannot hold it | the program does not start, `--confined` or not | an error, and nothing has changed |
-| What was open before | there is nothing yet | stays open |
+| Half of it holds, and the rest cannot be taken back | the program does not start | the program stops, with a message |
+| What was open before | what whoever starts the program hands it, such as its input, stays open | stays open |
 | Programs that it may start | are held to the same | are held to the same if they are started later |
+
+C code that runs before the call has until then everything that `main` says. It can also spoil the call. What has to hold in any case belongs into `squid.toml`.
 
 ### Who holds what
 
@@ -94,14 +97,14 @@ Where both ways are used, what both allow is left. Nobody in the program can tak
 | No connection but those that the gate makes | seccomp | the sandbox | the kernel |
 | `listen`, `connect`: only the ports and hosts that are named | the gate | the gate | **our own code**, in another process |
 
-No kernel knows the names of hosts. So a program with a limited network has a second process beside it, its **gate**. The gate looks up the name, compares it with the list, connects, and hands the open connection over.
-The program itself cannot connect, listen or look up a name any more, and that is what the kernel holds. Which hosts the gate serves is decided by [280 lines of C](../compiler/lib/runtime/gate.c). It started before any
-limit did, takes nothing from the program but a name and a port, is held to the network itself, and ends with the program.
+No kernel knows the names of hosts. So a program with a limited network has a second process beside it, its **gate**. The gate compares the name with the list, looks it up, connects, and hands the open connection over.
+The program itself cannot connect, listen or look up a name any more, and that is what the kernel holds. Which hosts the gate serves is decided by [300 lines of C](../compiler/lib/runtime/gate.c). It started before any
+limit did, takes nothing from the program but a name and a port, is held to the network itself, and ends with the program. It never looks up a name that is not on the list, because the question for a name can carry a secret too.
 
 ### What a limit on files does not cover
 
 - What is listed under [what it can still read](#what-it-can-still-read) stays readable. On a Mac also the names in the working folder, without which `getcwd` fails.
-- Whether a file exists, how large it is and whom it belongs to can be seen everywhere.
+- Whether a file exists, how large it is and whom it belongs to can be seen everywhere, and on Linux also what its extended attributes say.
 - A name stands for what it was at the start. If a file is replaced by another, as `fs.write_atomic` and most editors do it, the limit stays with the old one: name the folder. That also
   gives SQLite room for its journal.
 - To start a program is to read it. Those in `/usr`, `/bin` and `/sbin` can be started, others have to be named under `read`.
@@ -112,18 +115,21 @@ If `write` is not everything, nobody in the program can change modes, owners, ti
 ### What a limit on the network does not cover
 
 - **A host that is named is open for everything.** Whoever may send to `api.example:443` can send a secret there, and if other people have accounts at the same host, also to them.
-- A host is a name, not a person: who answers for the name in the network's own list of names, or can write to `/etc/hosts`, decides where the connection goes. TLS says who is there, as always.
-- What is asked for by name has to be named by name. `"localhost:5432"` does not open `127.0.0.1`. A redirect to a host that is not named fails.
+- A host is a name, not a person: who answers for the name in DNS, or can write to `/etc/hosts`, decides where the connection goes. TLS says who is there, as always.
+- What is asked for by name has to be named by name. `"localhost:5432"` does not open `127.0.0.1`. A redirect to a host that is not named fails. To listen, a program names an address or `localhost`.
 - It is TCP alone, and only through `std/net`, `std/http`, `std/ws` and `std/postgres`. **Other C code gets no connection**, and neither does a program that is started. On Linux, C code loses all but TCP already
   at the start of a program that calls `limits.network` later. A proxy that the environment names is not used, and sockets with a path are closed.
 - **PostgreSQL on a Mac** is reached only at `localhost`, named in `squid.toml` as `"localhost:5432"`, and not in a program that calls `limits.network`. Its library opens its own connections, and `localhost` is the
-  one host that the sandbox knows by name. Other C code can connect there too then. On Linux every host that is named works.
+  one host that the sandbox knows by name. Other C code can connect there too then. On Linux every host that is named works, up to 16 in one address of a database.
 - On a Mac, a library that does much when it is loaded can break the gate, because the system does not allow every process to be doubled. Then there are no connections.
 
 ### Which kernels
 
 Files need Linux 5.13 with Landlock switched on, `limits.files` Linux 5.19. Before 7.0, that has to be called before the first thread is started, or it gives an error. Before 6.2, nobody in the program
-can cut a file by its name, and before 7.1 it cannot use a socket with a path at all. A limit on the network alone needs no Landlock.
+can cut a file by its name, and before 7.1 it cannot use a socket with a path at all.
+
+A limit on the network alone needs no Landlock. But without it, a program that may write every file can write into the memory of other programs of the same user through `/proc`, if the system allows that, and have those send something.
+As an administrator with all rights it can do so with its gate as well.
 
 ## What it can still read
 
@@ -165,6 +171,22 @@ Medians on an Apple M5 Max, 30 December 2026; Linux in a virtual machine with si
 | macOS: one that looks at a file for each request | 186,000 | 187,000 |
 
 So it costs a moment at the start. In the servers, the difference is smaller than that between two runs of the same one.
+
+Limits cost more, because of the gate, and because on a Mac the sandbox is not used without them. An empty program that may use files and the network, median of 100 starts (macOS: 60), all in turns:
+
+| | Linux | macOS |
+|---|---|---|
+| not held | 0.21 ms | 2.5 ms |
+| held to its signature | 0.29 ms | 2.3 ms (not used) |
+| `read` and `write` in `squid.toml` | 0.35 ms | 6.5 ms |
+| `connect` in `squid.toml` | 0.46 ms | 7.5 ms |
+| both | 0.53 ms | 7.9 ms |
+| `limits.files` | 0.40 ms | 8.0 ms |
+| `limits.network` | 0.65 ms | 7.9 ms |
+| One connection to the same computer, directly | 0.034 ms | 0.034 ms |
+| The same through the gate | 0.131 ms | 0.062 ms |
+
+What then goes over a connection does not pass through the gate, and costs nothing more.
 
 ## How it is tested
 

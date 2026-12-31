@@ -3,6 +3,7 @@
 //
 // The compiler writes `sq_may`. What is missing there is given up before the first line of the program runs, for good, by every
 // thread, and for C code as well. No header of Linux is used: some systems with a C compiler do not have them.
+#include <arpa/inet.h>
 #include <fcntl.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
@@ -23,6 +24,7 @@ extern const char sq_limits[];
 static char sq_limit_next(const char **at, char *out) {
     const char *p = *at, *end = p + strcspn(p, "\n");
     if (!*p) return 0;
+    if (end == p) { *out = 0; *at = p + 1; return '\n'; }
     const size_t n = (size_t)(end - p) < SQ_LIMITS_ROOM ? (size_t)(end - p) : SQ_LIMITS_ROOM;
     memcpy(out, p + 1, n - 1);
     out[n - 1] = 0;
@@ -443,7 +445,7 @@ static bool sq_narrow_net_now(void) { return sq_limits_net(sq_held()) || !sandbo
 static const char *sq_rule_files(SqProfile *p, uint32_t may, const char *limits, char kind, const char *what, const char *more) {
     const bool limited = sq_limits_files(may), narrows = may & SQ_NARROW_FILES;
     const char *wrong = NULL;
-    if (!(may & SQ_MAY_FILES) || (limited && !strchr("rw", kind))) return NULL;
+    if (!(may & SQ_MAY_FILES)) return NULL;
     char path[SQ_LIMITS_ROOM], k;
     int n = 0;
     for (const char *at = limits; limited && (k = sq_limit_next(&at, path));) n += k == kind;
@@ -612,12 +614,12 @@ const char *sq_narrow_files(const char *limits) {
     for (const char *at = limits; (kind = sq_limit_next(&at, path));) if (access(path, F_OK)) return sq_limit_wrong(kind, path, strerror(errno));
 #if defined(SQ_GATE) && !defined(SQ_UNCONFINED)
     // Tests are held to nothing.
-    static _Atomic bool done;
+    static bool done;
     if (!(sq_may & SQ_NARROW_FILES)) return NULL;
     if (sq_confined < 2) return sq_confine_why;
-    if (atomic_exchange(&done, true)) return "it was called before, and holds";
+    if (done) return "it was called before, and holds";
     const char *why = sq_narrow_files_now(limits);
-    if (why) done = false;
+    done = !why;
     return why;
 #else
     return NULL;
@@ -629,8 +631,15 @@ static bool sq_limit_place(const char *x) {
     const char *colon = strrchr(x, ':'), *of = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.";
     const size_t n = colon ? (size_t)(colon - x) : 0;
     if (!n || n > 255 || strspn(colon + 1, "0123456789") != strlen(colon + 1) || strlen(colon) > 6 || atoi(colon + 1) < 1 || atoi(colon + 1) > 65535) return false;
-    if (*x == '[') return n > 2 && x[n - 1] == ']' && strspn(x + 1, "0123456789abcdefABCDEF:.") == n - 2;
-    return (n == 1 && *x == '*') || strspn(x, of) == n;
+    char host[256];
+    unsigned char number[16];
+    snprintf(host, sizeof host, "%.*s", (int)(*x == '[' ? n - 2 : n), x + (*x == '['));
+    if (*x == '[') return n > 2 && x[n - 1] == ']' && inet_pton(AF_INET6, host, number) == 1;
+    if (n == 1 && *x == '*') return true;
+    // What ends in a number is an address, or nothing.
+    if (host[n - 1] == '.') host[n - 1] = 0;
+    const char *dot = strrchr(host, '.'), *last = dot ? dot + 1 : host;
+    return strspn(x, of) == n && (strspn(last, "0123456789") != strlen(last) || inet_pton(AF_INET, host, number) == 1);
 }
 /// The same for the network. Connections and sockets that listen stay open.
 const char *sq_narrow_net(const char *limits) {
@@ -640,15 +649,16 @@ const char *sq_narrow_net(const char *limits) {
         if (kind == 'l' && (*x == '-' || strlen(x) > 5 || atoi(x) > 65535)) return sq_limit_wrong(kind, x, "a port is a number from 0 to 65535");
     }
 #if defined(SQ_GATE) && !defined(SQ_UNCONFINED)
-    static _Atomic bool done;
+    static bool done;
     if (!(sq_may & SQ_NARROW_NET)) return NULL;
     if (!sq_confined) return sq_confine_why;
-    if (atomic_exchange(&done, true)) return "it was called before, and holds";
+    if (done) return "it was called before, and holds";
     SqGateAsk ask = {.wish = SQ_ASK_LESS};
     SqGateAnswer answer;
     int none = -1;
-    const int e = sq_gate_net < 0 ? 0 : sq_gate_ask(&ask, limits, &answer, &none);
-    if (e) { done = false; return e == EPERM ? "it was asked before, by other code in the program" : "the gate does not answer"; }
+    const int e = sq_gate_net < 0 ? 0 : sq_gate_ask(&ask, limits, -1, &answer, &none);
+    if (e) return e == EPERM ? "it was asked before, by other code in the program" : "the gate does not answer";
+    done = true;
     if (!sq_narrow_net_now()) sq_gate_stop("the system does not take the right to the whole network back");
     sq_net_turn++;
 #endif
@@ -662,9 +672,9 @@ bool sq_gated(void) {
 #endif
 }
 #ifdef SQ_DIAL
-int sq_dial(const char *host, int *port, int ms, bool server, int *out) {
+int sq_dial(const char *host, int *port, int ms, bool all SQ_UNUSED, bool server, int *out) {
 #ifdef SQ_GATE
-    if (sq_gated()) return sq_gate_open(host, port, ms, server, out);
+    if (sq_gated()) return sq_gate_open(host, port, ms, all, server, out);
 #endif
     return sq_dial_here(host, port, ms, server, out);
 }

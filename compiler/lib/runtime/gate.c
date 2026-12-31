@@ -11,12 +11,17 @@
 #include <sys/uio.h>
 #include <sys/wait.h>
 #ifdef __APPLE__
+#include <libproc.h>
 #include <mach/mach.h>
 extern char *sandbox_extension_issue_file_to_process(const char *kind, const char *path, uint32_t flags, audit_token_t to);
 /// Who may use the extensions.
 static audit_token_t sq_gate_program;
 #else
 #include <sys/prctl.h>
+#include <sys/syscall.h>
+#ifndef SYS_close_range
+#define SYS_close_range 436
+#endif
 #endif
 
 /// The program's ends of the sockets between it and its gates: one for connections, and on a Mac one for files.
@@ -154,6 +159,15 @@ static bool sq_gate_allows(const SqGateAsk *ask) {
     return true;
 }
 
+/// An address, or `localhost`. Any other name to listen on would be a question to whoever answers for it, with the program's own text in it.
+static bool sq_gate_own(const char *host) {
+    struct addrinfo number = {.ai_flags = AI_NUMERICHOST}, *list;
+    if (!strcasecmp(host, "localhost")) return true;
+    if (getaddrinfo(host, NULL, &number, &list)) return false;
+    freeaddrinfo(list);
+    return true;
+}
+
 static _Atomic int sq_gate_busy;
 static void *sq_gate_talk(void *p) {
     const int fd = (int)(intptr_t)p;
@@ -176,7 +190,7 @@ static void *sq_gate_talk(void *p) {
             }
             pthread_mutex_unlock(&one);
         } else if ((ask.wish == SQ_ASK_CONNECT || ask.wish == SQ_ASK_LISTEN) && ask.port >= 0 && ask.port <= 65535) {
-            answer.code = sq_gate_allows(&ask) ? sq_dial_here(ask.host, &answer.port, ask.ms, ask.wish == SQ_ASK_LISTEN, &made) : SQ_LIMITED;
+            answer.code = sq_gate_allows(&ask) && (ask.wish == SQ_ASK_CONNECT || sq_gate_own(ask.host)) ? sq_dial_here(ask.host, &answer.port, ask.ms, ask.wish == SQ_ASK_LISTEN, &made) : SQ_LIMITED;
             // It may have become less while this waited for an answer.
             if (made >= 0 && !sq_gate_allows(&ask)) { close(made); made = -1; answer.code = SQ_LIMITED; }
         }
@@ -196,7 +210,6 @@ static void sq_gate_serve_net(int fd) {
     // What it needs is the network, and what it takes to look up a name.
     sq_confine_now(SQ_MAY_NET | SQ_HAS_C, environ);
 #ifdef __linux__
-    prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
     prctl(PR_SET_NAME, "squid-gate", 0, 0, 0);
 #endif
     pthread_attr_t small;
@@ -206,13 +219,35 @@ static void sq_gate_serve_net(int fd) {
     for (;;) {
         char c;
         int got;
-        while (sq_gate_busy >= 512) usleep(1000);
+        // Too many at once wait, but not for longer than the program lives. To send nothing fails when there is nobody.
+        while (sq_gate_busy >= 512) {
+            if (send(fd, "", 0, 0) < 0) return;
+            usleep(1000);
+        }
         if (sq_gate_take(fd, &c, 1, &got) <= 0) return;
         if (got < 0) continue;
         pthread_t t;
         sq_gate_busy++;
-        if (pthread_create(&t, &small, sq_gate_talk, (void *)(intptr_t)got)) { sq_gate_busy--; close(got); }
+        if (pthread_create(&t, &small, sq_gate_talk, (void *)(intptr_t)got)) {
+            SqGateAnswer no = {EAGAIN, 0};
+            sq_gate_busy--;
+            sq_gate_give(got, &no, sizeof no, -1);
+            close(got);
+        }
     }
+}
+
+/// Everything from 3 on. One by one it takes 10 ms, as a program may have a million open.
+static void sq_gate_close_all_but(int kept) {
+#ifdef __APPLE__
+    struct proc_fdinfo open[1024];
+    const int n = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, open, sizeof open) / (int)sizeof *open;
+    for (int i = 0; i < n; i++) if (open[i].proc_fd > 2 && open[i].proc_fd != kept) close(open[i].proc_fd);
+    if (n > 0 && n < 1024) return;
+#else
+    if ((kept == 3 || !syscall(SYS_close_range, 3, kept - 1, 0)) && !syscall(SYS_close_range, kept + 1, ~0u, 0)) return;
+#endif
+    for (int i = 3, end = (int)sysconf(_SC_OPEN_MAX); i < end; i++) if (i != kept) close(i);
 }
 
 /// Starts it, for as long as the program has its end of the socket. Twice `fork`, so that the program has no child that it does not know.
@@ -221,19 +256,25 @@ static bool sq_gate_start(void (*serve)(int), int *wire) {
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) return false;
     // Not where the program or somebody that it starts would look for its input.
     *wire = fcntl(pair[0], F_DUPFD_CLOEXEC, 100);
+    bool ready = *wire >= 0;
 #ifdef __APPLE__
     mach_msg_type_number_t words = TASK_AUDIT_TOKEN_COUNT;
-    if (task_info(mach_task_self(), TASK_AUDIT_TOKEN, (task_info_t)&sq_gate_program, &words)) return false;
+    ready = ready && !task_info(mach_task_self(), TASK_AUDIT_TOKEN, (task_info_t)&sq_gate_program, &words);
 #endif
-    const pid_t child = *wire < 0 ? -1 : fork();
+    const pid_t child = ready ? fork() : -1;
     if (!child) {
-        if (fork()) _exit(0);
+#ifdef __linux__
+        // Nobody opens its memory, from its first moment on.
+        prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+#endif
+        const pid_t second = fork();
+        if (second) _exit(second < 0);
         setsid();
         signal(SIGPIPE, SIG_IGN);
         // Nobody waits for an end of a pipe that the gate still holds.
         const int nothing = open("/dev/null", O_RDWR), channel = dup2(pair[1], 3 + (pair[1] == 3));
         for (int i = 0; i < 3; i++) dup2(nothing, i);
-        for (int i = 3, end = (int)sysconf(_SC_OPEN_MAX); i < end && i < 65536; i++) if (i != channel) close(i);
+        sq_gate_close_all_but(channel);
         if (chdir("/")) _exit(1);
         serve(channel);
         _exit(0);
@@ -245,8 +286,8 @@ static bool sq_gate_start(void (*serve)(int), int *wire) {
     return child > 0 && !status;
 }
 
-/// The program's side. Gives an errno, or what the gate said.
-static int sq_gate_ask(SqGateAsk *ask, const char *text, SqGateAnswer *answer, int *made) {
+/// The program's side. Gives an errno, or what the gate said. `most`: how many milliseconds it may take in all, below 0 for no limit.
+static int sq_gate_ask(SqGateAsk *ask, const char *text, int most, SqGateAnswer *answer, int *made) {
     int pair[2], e = 0;
     // Without a gate, nothing is allowed.
     if (sq_gate_net < 0) return SQ_LIMITED;
@@ -256,9 +297,12 @@ static int sq_gate_ask(SqGateAsk *ask, const char *text, SqGateAnswer *answer, i
         (text && !sq_gate_put(pair[0], text, strlen(text)))) e = EPIPE;
     // The other end stays open here for the same reason as there. So the end of the gate shows on the first socket.
     struct pollfd p[2] = {{pair[0], POLLIN, 0}, {sq_gate_net, POLLIN, 0}};
+    const double until = sq_seconds() + most / 1000.0;
     while (!e) {
-        const int n = poll(p, 2, -1);
+        const double left = until - sq_seconds();
+        const int n = poll(p, 2, most < 0 ? -1 : left > 0 ? (int)(left * 1000) + 1 : 0);
         if (n < 0 && errno == EINTR) continue;
+        if (!n) { e = ETIMEDOUT; break; }
         if (n > 0 && p[0].revents) {
             if (sq_gate_take(pair[0], answer, sizeof *answer, made) != sizeof *answer) e = EPIPE;
             break;
@@ -269,12 +313,12 @@ static int sq_gate_ask(SqGateAsk *ask, const char *text, SqGateAnswer *answer, i
     close(pair[1]);
     return e ? e : answer->code;
 }
-static int sq_gate_open(const char *host, int *port, int ms, bool server, int *out) {
+static int sq_gate_open(const char *host, int *port, int ms, bool all, bool server, int *out) {
     SqGateAsk ask = {server ? SQ_ASK_LISTEN : SQ_ASK_CONNECT, *port, ms, {0}};
     SqGateAnswer answer = {0, 0};
     if (strlen(host) >= sizeof ask.host) return EINVAL;
     memcpy(ask.host, host, strlen(host));
-    const int e = sq_gate_ask(&ask, NULL, &answer, out);
+    const int e = sq_gate_ask(&ask, NULL, all ? ms : -1, &answer, out);
     if (!e) *port = answer.port;
     return !e && *out < 0 ? EMFILE : e;
 }

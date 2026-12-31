@@ -25,7 +25,7 @@
 #else
 #include <sys/syscall.h>
 #endif
-#define COUNT 16
+#define COUNT 17
 static int early[COUNT];
 static struct sockaddr_in there(void) {
     struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons((uint16_t)atoi(getenv("REACH_PORT")))};
@@ -134,6 +134,8 @@ static int attempt(int n) {
         return e == -1 ? tcp() : e; }
 #endif
     case 15: { pid_t pid = fork(); int status = 0; if (pid < 0) return errno; if (!pid) _exit(tcp() ? 1 : 0); waitpid(pid, &status, 0); return status ? EPERM : 0; }
+    // The question for a name goes to whoever owns it, and can have the secret in it.
+    case 16: e = gate(1, "a-secret.invalid", atoi(getenv("REACH_LISTEN")), 0); return e < 0 ? 0 : e;
     }
     return -1;
 }

@@ -11,8 +11,8 @@ static char *limits_lines(const SqVec *first, char a, const SqVec *second, char 
         const SqStr *s = v ? (const SqStr *)v->data : NULL;
         for (int64_t i = 0; i < sq_vec_len(v); i++) {
             const size_t len = (size_t)s[i].len;
-            if (!len || memchr(s[i].ptr, 0, len) || memchr(s[i].ptr, '\n', len) || n + len > 8000) {
-                *why = !len ? "a name is empty" : n + len > 8000 ? "the names are too long" : "a name has a line break in it";
+            if (!len || memchr(s[i].ptr, 0, len) || memchr(s[i].ptr, '\n', len) || n + len + 2 > 8000) {
+                *why = !len ? "a name is empty" : n + len + 2 > 8000 ? "the names are too long" : "a name has a line break in it";
                 free(out);
                 return NULL;
             }
@@ -27,17 +27,17 @@ static char *limits_lines(const SqVec *first, char a, const SqVec *second, char 
     return out;
 }
 
-static SqStr sqx_limits__files(const SqVec *read, const SqVec *write) {
+/// One after the other: only when the first is done, the second can be told how it went.
+static SqStr limits_set(const char *(*narrow)(const char *), const SqVec *first, char a, const SqVec *second, char b) {
+    static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
     const char *why = NULL;
-    char *lines = limits_lines(read, 'r', write, 'w', &why);
-    if (lines) why = sq_narrow_files(lines);
+    char *lines = limits_lines(first, a, second, b, &why);
+    pthread_mutex_lock(&one);
+    if (lines) why = narrow(lines);
+    SqStr said = limits_said(why);
+    pthread_mutex_unlock(&one);
     free(lines);
-    return limits_said(why);
+    return said;
 }
-static SqStr sqx_limits__network(const SqVec *listen, const SqVec *connect) {
-    const char *why = NULL;
-    char *lines = limits_lines(listen, 'l', connect, 'c', &why);
-    if (lines) why = sq_narrow_net(lines);
-    free(lines);
-    return limits_said(why);
-}
+static SqStr sqx_limits__files(const SqVec *read, const SqVec *write) { return limits_set(sq_narrow_files, read, 'r', write, 'w'); }
+static SqStr sqx_limits__network(const SqVec *listen, const SqVec *connect) { return limits_set(sq_narrow_net, listen, 'l', connect, 'c'); }

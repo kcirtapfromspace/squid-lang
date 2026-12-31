@@ -194,8 +194,8 @@ write = ["receipts"]
 connect = ["bank.example:443"]
 ```
 
-If one of the files is not there, or the kernel cannot hold the program to them, it does not start. C code gets no connection at all then: the
-program's own go through `std/net`, `std/http` and `std/ws`. What only the
+If one of the files is not there, or the kernel cannot hold the program to them, it does not start. C code gets no connection of its own then: the
+program's go through `std/net`, `std/http` and `std/ws`. What only the
 arguments tell can be limited later, with [`std/limits`](../confinement.md#less-than-every-file-and-every-address).
 
 ## Looking at the C

@@ -117,7 +117,7 @@ static int net_open(SqStr host, int64_t *port, int ms, bool server, int *out) {
     char *name = sq_cstr(host);
     if (!name) return EINVAL;
     int at = (int)*port;
-    const int e = sq_dial(name, &at, ms, server, out);
+    const int e = sq_dial(name, &at, ms, false, server, out);
     *port = at;
     free(name);
     return e;

@@ -24,7 +24,9 @@ static void tls_error(SqStr *err, const char *msg) {
 typedef struct {
     CURL *curl;
     const char *route;
-    int ms, code;
+    /// 0 for never.
+    double until;
+    int code;
     struct curl_slist *here;
 } TlsGate;
 static curl_socket_t tls_gate_socket(void *p, curlsocktype type SQ_UNUSED, struct curl_sockaddr *to SQ_UNUSED) {
@@ -43,7 +45,8 @@ static curl_socket_t tls_gate_socket(void *p, curlsocktype type SQ_UNUSED, struc
         int n = atoi(port);
         name = host;
         if (*name == '[') { name[strlen(name) - 1] = 0; name++; }
-        g->code = sq_dial(name, &n, g->ms > 0 ? g->ms : -1, false, &fd);
+        const double left = g->until - sq_seconds();
+        g->code = g->until && left <= 0 ? ETIMEDOUT : sq_dial(name, &n, g->until ? (int)(left * 1000) + 1 : -1, true, false, &fd);
     }
     if (!g->route) curl_free(port);
     if (g->route) free(host); else curl_free(host);
@@ -53,7 +56,7 @@ static curl_socket_t tls_gate_socket(void *p, curlsocktype type SQ_UNUSED, struc
 static int tls_gate_connected(void *p SQ_UNUSED, curl_socket_t fd SQ_UNUSED, curlsocktype type SQ_UNUSED) { return CURL_SOCKOPT_ALREADY_CONNECTED; }
 /// `g` lasts until `curl_easy_perform` is over. Then `tls_gate_done`.
 static CURLcode tls_gate(TlsGate *g, CURL *c, const char *route, int ms) {
-    *g = (TlsGate){.curl = c, .route = route, .ms = ms};
+    *g = (TlsGate){.curl = c, .route = route, .until = ms > 0 ? sq_seconds() + ms / 1000.0 : 0};
     if (!sq_gated()) return CURLE_OK;
     g->here = curl_slist_append(NULL, "::127.0.0.1:");
     CURLcode rc = g->here ? CURLE_OK : CURLE_OUT_OF_MEMORY;
@@ -72,7 +75,7 @@ static const char *tls_gate_done(TlsGate *g, CURL *c, CURLcode rc) {
         curl_easy_setopt(c, CURLOPT_SOCKOPTFUNCTION, NULL);
     }
     curl_slist_free_all(g->here);
-    return !rc ? NULL : g->code == SQ_LIMITED ? "the limits of this program do not name that address" : g->code < 0 ? gai_strerror(g->code + 10000) : curl_easy_strerror(rc);
+    return !rc ? NULL : g->code == SQ_LIMITED ? "the limits of this program do not name that address" : g->code == ETIMEDOUT ? curl_easy_strerror(CURLE_OPERATION_TIMEDOUT) : g->code < 0 ? gai_strerror(g->code + 10000) : curl_easy_strerror(rc);
 }
 
 // Hold the connection's I/O lock for one call only. Poll without it so the other direction can progress.

@@ -713,7 +713,8 @@ void sq_confine(void);
 const char *sq_narrow_files(const char *limits);
 const char *sq_narrow_net(const char *limits);
 /// Opens a connection, or listens. In a program whose network is limited, `sq_gated`, another process does it.
-int sq_dial(const char *host, int *port, int ms, bool server, int *out);
+/// `ms` is for each address, or there with `all` for everything, the lookup of the name included.
+int sq_dial(const char *host, int *port, int ms, bool all, bool server, int *out);
 bool sq_gated(void);
 /// Grows when the program gives up addresses. A connection from before is not used for something new.
 extern _Atomic int sq_net_turn;

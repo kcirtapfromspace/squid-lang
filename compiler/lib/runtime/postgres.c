@@ -519,7 +519,7 @@ int pg_wire(int fd, const void *to, socklen_t n) {
     if (i < 0 || i >= pg_hosts.n) return (int)syscall(SYS_connect, fd, to, n);
     int port = ntohs(a->sin_port), got = -1;
     const double left = pg_hosts.until - sq_seconds();
-    const int e = sq_dial(pg_hosts.names[i], &port, left > 1e6 ? -1 : left > 0 ? (int)(left * 1000) + 1 : 1, false, &got);
+    const int e = sq_dial(pg_hosts.names[i], &port, left > 1e6 ? -1 : left > 0 ? (int)(left * 1000) + 1 : 1, true, false, &got);
     if (e) { errno = e == SQ_LIMITED ? EACCES : e < 0 ? EHOSTUNREACH : e; return -1; }
     // What libpq has set by now goes over to the socket that takes this one's place.
     static const int kept[][2] = {{IPPROTO_TCP, TCP_NODELAY}, {SOL_SOCKET, SO_KEEPALIVE}, {IPPROTO_TCP, TCP_KEEPIDLE}, {IPPROTO_TCP, TCP_KEEPINTVL}, {IPPROTO_TCP, TCP_KEEPCNT}, {IPPROTO_TCP, TCP_USER_TIMEOUT}};
@@ -535,13 +535,13 @@ int pg_wire(int fd, const void *to, socklen_t n) {
 /// The addresses that stand for the hosts in `url`, or why not.
 static const char *pg_stand_ins(const char *url, char out[256]) {
     const char *hosts = getenv("PGHOST"), *wrong = NULL;
-    char *addresses = NULL, *all = NULL;
+    char *addresses = NULL;
     PQconninfoOption *opts = PQconninfoParse(url, NULL);
     for (PQconninfoOption *o = opts; o && o->keyword; o++) {
         if (o->val && *o->val && !strcmp(o->keyword, "host")) hosts = o->val;
         if (o->val && *o->val && !strcmp(o->keyword, "hostaddr")) addresses = o->val;
     }
-    all = strdup(addresses ? addresses : hosts ? hosts : "");
+    char *all = strdup(addresses ? addresses : hosts ? hosts : "");
     PQconninfoFree(opts);
     size_t n = 0;
     for (char *at = all, *one; !wrong && (one = strsep(&at, ","));) {

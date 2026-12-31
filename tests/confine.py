@@ -4,11 +4,13 @@ Then the same for the limits: what `[limits]` in squid.toml and `std/limits` lea
 import ctypes
 import http.server
 import os
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -49,7 +51,7 @@ fn main() !io !alloc !ffi !fs !net%s {
 #: What confine/reach.c tries. C code gets no connection of its own, so there is nothing that should work.
 REACHES = ("connect", "send a datagram", "send one with sendmsg", "listen", "listen without a port", "connect to a socket with a path", "send a datagram to one, from a pair", "lead a connection elsewhere",
            "connect with connectx" if MAC else "connect by sending", "connect with Network.framework" if MAC else "lead a connection elsewhere by sending", "connect to who knows the names" if MAC else "ask the kernel about routes",
-           "ask the gate for an address", "ask the gate to listen", "ask the gate for less, and then for an address", "open the memory of the gate", "connect from a copy of the process")
+           "ask the gate for an address", "ask the gate to listen", "ask the gate for less, and then for an address", "open the memory of the gate", "connect from a copy of the process", "have the gate look up any name")
 REACH = """import "std/http"
 import "std/net"
 %s
@@ -68,7 +70,7 @@ fn main() !io !alloc !ffi !fs !net%s {
         net.listen("127.0.0.1", PORT_L).is_ok(), net.listen("127.0.0.1", 0).is_ok()].map(|x| if x { "1" } else { "0" }).join(""))
     if let .err(e) = net.connect("127.0.0.1", b, 5.0) { eprint(e.show()) }
     if let .err(e) = http.get("http://localhost:${a}/away") { eprint(e.show()) }
-    for i in 0..16 { print("${i} ${reach(i.to_i32())} ${reach((100 + i).to_i32())} ${%s}") }
+    for i in 0..17 { print("${i} ${reach(i.to_i32())} ${reach((100 + i).to_i32())} ${%s}") }
 }
 """
 CALL = """match limits.files(["in", "both"], ["out", "both"]) { .ok(_) => {}, .err(e) => print("no: ${e.show()}") }"""
@@ -223,6 +225,65 @@ fn main() !alloc !env !fs !io {
     check("no: this kernel can hold only the thread that asks, and there are others already" in r.stdout, "limits.files, an older kernel and a second thread: " + r.stdout.splitlines()[0])
 
 
+PATIENT = """import "std/http"
+import "std/io"
+import "std/time"
+
+fn main() !alloc !io !net !time {
+    eprint("ready")
+    let _ = io.read_line()
+    let from = time.monotonic()
+    let refused = http.send(http.Request { url: "http://127.0.0.1:PORT/", timeout: 0.5 }).is_err()
+    eprint("${refused} ${time.monotonic() - from < 3.0}")
+    let _ = io.read_line()
+}
+"""
+
+
+def copies(program):
+    """The numbers of all processes that run this file."""
+    if MAC: return {int(line.split()[0]) for line in run(["ps", "-axo", "pid=,comm="]).stdout.splitlines() if line.split(None, 1)[1] == str(program)}
+    found = set()
+    for p in Path("/proc").glob("[0-9]*/exe"):
+        try:
+            if os.readlink(p) == str(program): found.add(int(p.parent.name))
+        except OSError: pass
+    return found
+
+
+def gate(d, port):
+    p = d / "patient"
+    p.mkdir()
+    (p / "squid.toml").write_text(f'[package]\nname = "p"\n\n[limits]\nconnect = ["127.0.0.1:{port}"]\n')
+    (p / "main.sq").write_text(PATIENT.replace("PORT", str(port)))
+    r = run([SQUIDC, "build", p / "main.sq", "-o", p / "bin"])
+    if r.returncode: raise SystemExit(r.stdout + r.stderr)
+    with subprocess.Popen([p / "bin"], stdin=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as x:
+        assert x.stderr.readline() == "ready\n"
+        # On Linux nobody but the administrator sees which file the gate runs.
+        others = copies(p / "bin") - {x.pid} or {int(q.parent.name) for q in Path("/proc").glob("[0-9]*/comm") if q.read_text() == "squid-gate\n"}
+        check(len(others) == 1, f"beside a program with a limited network there is one gate: {len(others)}")
+        for q in others: os.kill(q, signal.SIGSTOP)
+        # So that a failure is one and no endless wait.
+        later = threading.Timer(10, lambda: [os.kill(q, signal.SIGCONT) for q in others])
+        later.start()
+        x.stdin.write("\n")
+        x.stdin.flush()
+        said = x.stderr.readline()
+        check(said == "true true\n", f"a request keeps its time limit when the gate does not answer: {said.strip()}")
+        later.cancel()
+        for q in others: os.kill(q, signal.SIGCONT)
+        x.kill()
+    def there(q):
+        try: os.kill(q, 0)
+        except OSError: return False
+        return MAC or Path(f"/proc/{q}/stat").read_text().split(") ")[1][0] != "Z"
+    for _ in range(100):
+        if not any(map(there, others)): break
+        time.sleep(0.05)
+    check(not any(map(there, others)), "and it ends when the program is killed")
+
+
 def wires(d, landlock):
     """`a` is a server that the limits name, `b` one that they do not."""
     musl = os.environ.get("SQUID_LIBC") == "musl"
@@ -254,7 +315,7 @@ def wires(d, landlock):
     local.bind(short + "/s")
     local.listen(100)
     pair.bind(short + "/s.d")
-    env = {**os.environ, "SQUID_CFLAGS": f"-L{d} -Wl,-rpath,{d}", "SQUID_CONFINED": "1", "REACH_PORT": str(b), "REACH_SOCKET": short + "/s"}
+    env = {**os.environ, "SQUID_CFLAGS": f"-L{d} -Wl,-rpath,{d}", "SQUID_CONFINED": "1", "REACH_PORT": str(b), "REACH_LISTEN": str(free), "REACH_SOCKET": short + "/s"}
 
     def tried(limits, effects="", call="", thread="0", flags=(), **more):
         (p / "squid.toml").write_text('[package]\nname = "w"\n\n' + (f"[limits]\n{limits}\n" if limits else ""))
@@ -274,11 +335,12 @@ def wires(d, landlock):
         check(not could, f"{what}: {len(refused)} ways out refused" + "".join(f"; it could {REACHES[n]}" for n in could))
 
     first, rows, said = tried(f"listen = [{free}]", " !proc", flags=["--unconfined"])
-    possible = {n for n in range(16) if rows[n][1] == 0}
+    possible = {n for n in range(17) if rows[n][1] == 0}
     # A Mac lets nobody do these two, and has no `/proc`.
-    must = set(range(16)) - ({6, 7, 14} if MAC else set())
+    must = set(range(17)) - ({6, 7, 14} if MAC else set())
     check(first == "1" * 10 and possible >= must, f"without limits all of it works: {first}, {len(possible)} ways" + "".join(f"; not: {REACHES[n]} {rows[n]}" for n in sorted(must - possible)))
 
+    gate(d, a)
     limits = f'listen = [{free}]\nconnect = ["127.0.0.1:{a}", "localhost:{a}"]'
     thread = "reach((200 + i).to_i32())"
     got = tried(limits, thread=thread, REACH_THREAD="1")

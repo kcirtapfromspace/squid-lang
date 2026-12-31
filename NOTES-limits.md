@@ -50,3 +50,61 @@ Linux (7.2, Landlock 10):
 - Landlock without its flag for all threads binds one thread. With musl, a library's thread from before `main` was free: this was so before the limits, for programs without `!fs` too.
   Fixed for both; on kernels before Landlock 8 such a program is told that it cannot be held.
 - To start a program is to read it: `/bin` and `/sbin` are readable for programs that may start others.
+
+## Ports and hosts
+
+How it was built, as far as it is not in `docs/internals.md`:
+
+- The kernel's part is only this: no `connect`, `bind`, `listen`, no datagrams, no sockets with a path. Landlock's rules for ports (ABI 4) would have added nothing: a port without a host is no limit worth
+  much, and what is allowed is opened by the gate. So a limit on the network needs seccomp alone.
+- Every wish goes over its own pair of sockets, so that one slow host does not hold up other threads. Both sides keep their copy of a descriptor until the other has it: macOS can lose one in
+  flight if the sender closes first.
+- What the gate hands over is a connected socket, and Linux lets one connect it again. So `connect` is refused for those too, and so is the flag for opening while sending.
+- A host is compared as text (or as a number), before the lookup. To compare addresses afterwards would let any name through that points at an allowed address, and refuse hosts whose addresses change.
+- A program with `limits.network` has only TCP from the start on Linux, since nothing takes an open socket for datagrams back.
+- libpq opens its own connections and cannot be given one. On Linux the program's `connect` stands before that of the C library; it recognises the stand-in addresses that we gave libpq, and asks the gate.
+  On a Mac the names of a library are bound to the library that they come from, so this does not work; there `localhost` is a rule of the sandbox.
+
+Found by the tests, and mended:
+
+- A pooled HTTP connection from before `limits.network` was used again after it. Now the pool starts over.
+- `socketpair` for datagrams gives an end that can write to any socket with a path. It is refused where those are closed.
+- `trustd` on a Mac fetches what a certificate names, for whoever asks. Only programs with `!net` reach it now.
+- A rule for `localhost` cannot be taken back. So a program that calls `limits.network` does not get it. Found while writing it down; the test failed before the repair.
+- The gate closed 65,536 descriptors one by one: `limits.network` took 11.5 ms on Linux and 16.9 on a Mac, now 0.65 and 7.9.
+
+## The code, reviewed
+
+Codex read it (30 December). It declined to look for ways around the limits, so that part is my own reading of the code, plus the attempts in `tests/confine`. **Nobody else has looked for them.**
+
+What I found:
+- **To listen, the gate looked up any name**, and the question for `the-secret.somebody.example` goes to somebody. Now it takes an address or `localhost`. Attempt 16 in `reach.c`; it got through in seven places of the test before the repair.
+- An empty line in a list from the program would have made the gate read far out of bounds, and end. Seen in the code, not tried.
+- Without Landlock, an administrator's program could have opened the gate's memory in the moment before the gate forbade it. It does so from its first moment now. What remains is in the documents.
+
+What Codex found, all taken:
+- Whoever asked got no answer if the gate could not start another thread, and waited for ever.
+- With 512 slow connections at once the gate did not notice that the program had ended. (`poll` without asking for input does not report it on a Mac; sending nothing does.)
+- The time limit of an HTTP request did not cover the gate's lookup. Tested with a gate that is stopped.
+- The second `fork` could fail unseen; two descriptors stayed open after a failure; two threads could get each other's message; the second of two calls at once was told "it holds" before it did.
+- `read = [123]`, `"[abc]:443"` and `"127.1:443"` were taken for good.
+- Four sentences in the documents promised too much.
+
+Refused: to leave out the include of `poll.h` in `gate.c` because `dial.c` has it.
+
+What does not hold, or not well:
+
+- On a Mac, a library that starts Network.framework (or anything else that does not survive `fork`) from its start code makes the gate end at the first name that it looks up. Then there are no connections.
+  The way out would be to start the program's own file again as the gate; then the libraries' start code would run inside the gate, which is worse.
+- PostgreSQL on a Mac: `localhost` only.
+- The code before `main` on musl and on a Mac, as everywhere in `docs/confinement.md`.
+
+## Sentences for other files
+
+ROADMAP.md, under what is done: *A program can be held to certain folders, files, ports and hosts, in `squid.toml` or once its arguments are read. The kernel holds the files and refuses every connection of its own; which hosts are
+reached is decided by a small process of ours beside it. A Mac does not hold the start code of a library, and reaches PostgreSQL only at `localhost`.*
+
+CHANGELOG.md: *`[limits]` in `squid.toml` (`read`, `write`, `listen`, `connect`) and the module `std/limits`. If the kernel cannot hold a program to them, it does not start.* And: *On a Mac, a program without `!net` no longer reaches the service that checks
+certificates.* And: *On Linux, a C library's thread from before `main` is held too with musl (kernel 7.0 or later).*
+
+site/, safety page: *Less than every file: name the folders and hosts, and nothing in the program gets past them, not even its C code. On a Mac a library's own start code comes first.* The table of `evals/supply` has four more rows.
