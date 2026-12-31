@@ -1,0 +1,7 @@
+main.sq:2:4: error: `main` uses !alloc !io but its signature does not say so [EFF_MISSING]
+    2 | fn main() {
+      |    ^^^^
+      = `!alloc` comes from building a string (main.sq:5:11)
+      = `!io` comes from `print` (main.sq:5:5)
+      = `squidc fix` writes: !alloc !io
+1 error

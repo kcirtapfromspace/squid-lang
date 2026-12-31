@@ -1,0 +1,7 @@
+/// The error of `main` holds one like itself, so it is kept behind a pointer.
+enum E { again(Result(i64, E)), code(i64) }
+
+fn main() !io !alloc -> Result(i64, E) {
+    print("start")
+    .err(.again(.err(.code(3))))
+}

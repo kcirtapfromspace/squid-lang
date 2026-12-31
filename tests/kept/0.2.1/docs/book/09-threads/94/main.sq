@@ -1,0 +1,12 @@
+import "std/task"
+
+fn main() !io !alloc !thread {
+    let total = task.Mutex.new(0)
+    let batches = [[120, 80], [50, 150, 25], [75]]
+    let workers = batches.map(|batch| task.spawn(|| {
+        let sum = batch.fold(0, |acc, price| acc + price)
+        total.with(|mut n| n += sum)
+    }))
+    for w in workers { w.join() }
+    print("total ${total.get()}")
+}

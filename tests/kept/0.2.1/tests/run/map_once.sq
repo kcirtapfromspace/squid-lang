@@ -1,0 +1,71 @@
+// `m[k] = … m.get(k) …` looks for the key once. It has to give what two searches give.
+struct Box { counts: HashMap(str, i64), last: str, n: i64 }
+
+fn Box.add(mut self, word: str) !alloc {
+    self.counts[word] = (self.counts.get(word) ?? 0) + 1
+    self.last = word
+    self.counts[self.last] = (self.counts.get(self.last) ?? 100) * 2
+}
+
+fn noisy(mut m: HashMap(i64, i64), k: i64) !alloc -> i64 {
+    m[k] = 50
+    let _ = m.remove(1)
+    1
+}
+
+fn try_it(mut m: HashMap(str, Vec(i64)), k: str, x: Option(i64)) !alloc -> Option(i64) {
+    m[k] = joined(m.get(k) ?? [], [x?])
+    m[k].last()
+}
+
+fn joined<T>(xs: Vec(T), other: Vec(T)) !alloc -> Vec(T) {
+    let all = xs
+    all.extend(other)
+    all
+}
+
+fn main() !alloc !io {
+    let b = Box { counts: HashMap.new(), last: "", n: 0 }
+    for w in "a b a c b a".words() { b.add(w) }
+    print(b)
+
+    // The map has a second holder, who must not see any of it.
+    let old = b.counts
+    b.counts["a"] = (b.counts.get("a") ?? 0) + 1
+    b.counts["new"] = (b.counts.get("new") ?? 7) + 1
+    print("${old} ${b.counts}")
+
+    // Values that are counted, for a key that is there and one that is not.
+    let lists: HashMap(i64, Vec(str)) = HashMap.new()
+    for i, w in "zero one two three four".split(" ") {
+        let k = i % 2
+        let empty: Vec(str) = []
+        let kept = lists.get(k)
+        lists[k] = joined(lists.get(k) ?? empty, [w])
+        print("${kept} ${lists[k]}")
+    }
+
+    // What changes the map on the way: two searches it must stay.
+    let m: HashMap(i64, i64) = HashMap.new()
+    for i in 0..4 { m[i] = i }
+    let k = 2
+    m[k] = (m.get(k) ?? 0) + noisy(mut m, k)
+    m[1] = (m.get(1) ?? 9) + noisy(mut m, 0)
+    print(m)
+
+    // The key changes on the way.
+    let at = 3
+    m[at] = (m.get(at) ?? 0) + {
+        at = 0
+        5
+    }
+    print("${m} ${at}")
+
+    // It may leave half way.
+    let leaves: HashMap(str, Vec(i64)) = HashMap.new()
+    print("${try_it(mut leaves, "a", .some(1))} ${try_it(mut leaves, "a", .none)} ${try_it(mut leaves, "a", .some(2))} ${leaves}")
+
+    // Another key, another map.
+    m[0] = (m.get(3) ?? 1) + (m.get(0) ?? 2) + (old.get("a") ?? 3)
+    print(m)
+}

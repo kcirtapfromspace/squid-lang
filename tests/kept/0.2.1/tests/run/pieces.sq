@@ -1,0 +1,75 @@
+// A loop over `text.words()` and the like takes the pieces from the text without making the list. Nobody may notice.
+import "std/rand"
+
+struct Kept { all: Vec(str), last: str = "" }
+
+fn first_long(text: str) !alloc -> Option(str) {
+    for w in text.words() {
+        if w.len() > 4 { return .some(w) }
+    }
+    .none
+}
+
+fn same(text: str) !alloc !panic {
+    let words: Vec(str) = []
+    for w in text.words() { words.push(w) }
+    assert_eq(words, text.words())
+    let lines: Vec(str) = []
+    for i, line in text.lines() {
+        assert_eq(i, lines.len())
+        lines.push(line)
+    }
+    assert_eq(lines, text.lines())
+    let chars: Vec(str) = []
+    for c in text.chars() { chars.push(c) }
+    assert_eq(chars, text.chars())
+    for by in ["", ",", ", ", "é", "\n", "ab"] {
+        let parts: Vec(str) = []
+        for p in text.split(by) { parts.push(p) }
+        assert_eq(parts, text.split(by))
+        assert_eq(parts.join(by), text)
+    }
+}
+
+fn main() !io !alloc !panic {
+    for text in ["", " ", "a", " a  b ", "a,b,,c,", "\n", "a\r\nb\n\nc", "a\r", "\r\n", "é, ñ,\t🦑", "ababab", "one two\nthree"] { same(text) }
+    let r = rand.Rng.new(7)
+    let parts = ["a", "b", ",", " ", "\n", "\r", "é", "\t", "🦑"]
+    for _ in 0..2000 {
+        let text = ""
+        for _ in 0..r.int(0, 14) { text += parts[r.int(0, parts.len())] }
+        same(text)
+    }
+    // The text changes while the loop goes through it.
+    let text = "a b c"
+    for w in text.words() { text += " " + w + w }
+    print(text)
+    let s = "x\ny\nz".repeat(1)
+    for line in s.lines() {
+        s = line
+        if line == "y" { break }
+    }
+    print(s)
+    // What is kept outlives the text.
+    let kept = Kept { all: [] }
+    for part in "k=1;l=2;m=3".replace(";", "&").split("&") {
+        if part.starts_with("l") { continue }
+        kept.all.push(part)
+        kept.last = part
+    }
+    let later = kept.all.map(|p| p.upper())
+    print("${kept} ${later}")
+    print(first_long("the quick brown fox".repeat(1)))
+    // The separator changes, too.
+    let by = ",".repeat(1)
+    let n = 0
+    for p in "1,2,3".split(by) {
+        by = ";"
+        n += p.to_i64().unwrap()
+    }
+    print("${n} ${by}")
+    for line in "a b\nc d".lines() { for w in line.words() { for c in w.chars() { print(c) } } }
+    let i = 0
+    for _ in "a b c".words() invariant i >= 0 { i += 1 }
+    print(i)
+}

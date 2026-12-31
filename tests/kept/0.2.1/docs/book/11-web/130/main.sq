@@ -1,0 +1,30 @@
+import "std/fs"
+import "std/http"
+import "std/path"
+import "std/task"
+
+fn serve_file(root: str, parts: Vec(str)) !fs !alloc -> http.Reply {
+    if parts.is_empty() || parts.any(|p| p == "." || p == ".." || p.contains("/")) { return http.empty(403) }
+    let file = path.join(root, parts.join("/"))
+    let .ok(data) = fs.read(file) else { return http.empty(404) }
+    let kind = match path.extension(file) { .some("css") => "text/css", _ => "application/octet-stream" }
+    http.Reply { status: 200, body: data }.with_header("Content-Type", kind)
+}
+
+fn main() !io !fs !net !thread !alloc -> Result(unit) {
+    let dir = fs.temp_dir()?
+    defer { let _ = fs.remove_all(dir) }
+    fs.write_text(path.join(dir, "app.css"), "body { color: #222; }")?
+    let server = http.listen(http.Server { host: "127.0.0.1", port: 0, threads: 2 })?
+    let base = "http://127.0.0.1:${server.port()}"
+    let job = task.spawn(|| { let _ = server.run(|req| match req.segments() {
+        ["static", ..] => serve_file(dir, req.segments()[1..])
+        _ => http.empty(404)
+    }) })
+    let ok = http.get("${base}/static/app.css")?
+    let bad = http.get("${base}/static/..%2fsecret")?
+    server.stop()
+    job.join()
+    print("${ok.status} ${ok.header("content-type") ?? ""} ${ok.text()} / ${bad.status}")
+    .ok
+}

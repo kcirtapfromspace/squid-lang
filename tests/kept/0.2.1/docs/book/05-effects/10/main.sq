@@ -1,0 +1,8 @@
+fn total(price: i64, count: i64) -> i64 { price * count }
+
+fn label(cents: i64) !alloc -> str { "${cents} cents" }
+
+fn main() !io !alloc {
+    let due = total(20, 3)
+    print(label(due))
+}

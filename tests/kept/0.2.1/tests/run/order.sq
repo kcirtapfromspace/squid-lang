@@ -1,0 +1,80 @@
+// What runs when, and what is dropped where.
+struct Box { v: Vec(str) }
+
+fn say(x: str) !io !alloc -> str {
+    print("say ${x}")
+    x
+}
+
+fn three(a: str, b: str, c: str) !alloc -> str { a + b + c }
+
+fn put(mut xs: Vec(str), x: str) !alloc -> i64 {
+    xs.push(x)
+    xs.len()
+}
+
+fn early(n: i64) !io !alloc -> Result(str) {
+    let kept = "kept ${n}"
+    let list = [kept, "b"]
+    defer print("done ${list.len()}")
+    for x in list {
+        let y = x + "!"
+        if n == 1 { return .ok(y) }
+        if n == 2 { return .err(error(y)) }
+        if n == 3 { continue }
+        if n == 4 { break }
+    }
+    let t = if n > 4 { list[0] } else { return .ok("four") }
+    .ok(t)
+}
+
+fn nested(o: Option(Option(str))) !alloc -> str {
+    match o {
+        .some(.some(s)) if s.len() > 3 => "long " + s
+        .some(.some(s)) => s
+        .some(.none) => "inner"
+        .none => "outer"
+    }
+}
+
+fn moves() !alloc -> Vec(str) {
+    let a = ["x"]
+    let b = a
+    b.push("y")
+    let c = { let d = b
+        d.push("z")
+        d }
+    a.extend(c)
+    a
+}
+
+fn main() !io !alloc {
+    print(three(say("a"), say("b"), say("c")))
+    let xs = ["one"]
+    print("${xs.len()} ${put(mut xs, "two")} ${xs.len()}")
+    print([put(mut xs, xs[0]), xs.len(), put(mut xs, xs[1] + xs[2]), xs.len()])
+    print(xs)
+    for n in 1..6 { print(early(n)) }
+    print(nested(.some(.some("hey"))) + nested(.some(.some("hello"))) + nested(.some(.none)) + nested(.none))
+    print(moves())
+    let b = Box { v: ["q"] }
+    b.v[0] = b.v[0] + b.v[0]
+    b.v = [b.v[0], b.v[0]]
+    b = Box { v: b.v }
+    print(b)
+    let boxes: HashMap(str, Box) = HashMap.new()
+    boxes["k"] = b
+    boxes["k"].v.push("new")
+    boxes["k"].v[0] = "${boxes["k"].v.len()}"
+    print("${boxes} ${b}")
+    let fs = [1, 2, 3].map(|n| |x: i64| x * n)
+    print(fs.map(|f| f(10)))
+    let late = say
+    print(late("late"))
+    let o: Option(str) = .none
+    print(o ?? say("default"))
+    print(.some("have") ?? say("not said"))
+    let ok = true || say("no") == "no"
+    let and_ = false && say("no") == "no"
+    print("${ok} ${and_}")
+}

@@ -1,0 +1,22 @@
+rex has 4 legs
+bird has 2 legs
+.some("b") .some("a") .none
+1
+2
+3
+5
+8
+9
+11
+12
+29
+["banana", "fig", "kiwi", "pear"]
+["fig", "kiwi", "pear", "banana"]
+["pear", "kiwi", "fig", "banana"]
+[4, 4, 6]
+6
+x-y
+pear! kiwi! fig! banana!
+42
+.some(3) .some(1) b
+3 true false

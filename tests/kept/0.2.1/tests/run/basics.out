@@ -1,0 +1,29 @@
+hello
+6765
+negative zero positive
+collatz(27) = 111
+Point { x: 3, y: 9 }
+3 and 9, limit 3, ["ann", "bob"]
+0: .circle(2.0) has area 12.0
+1: .rect(2.0, 3.5) has area 7.0
+2: .empty has area 0.0
+25
+0.3333333333333333
+[1.5, 2.0, -0.25]
+a	b "quoted" ${not} ünï
+["a\tb", "q\"q"]
+3
+A block
+  keeps its indents
+and 2 values.
+
+300
+44
+3
+-3
+-1
+2
+11
+128
+true
+true

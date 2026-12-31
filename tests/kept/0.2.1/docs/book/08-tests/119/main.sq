@@ -1,0 +1,17 @@
+import "std/explore"
+
+fn moves(n: i64) !alloc -> Vec(explore.Step(i64)) {
+    let out: Vec(explore.Step(i64)) = []
+    if n < 2 { out.push(explore.Step { name: "leave", to: n + 1 }) }
+    if n > 0 { out.push(explore.Step { name: "collect", to: n - 1 }) }
+    out
+}
+
+fn main() {}
+
+test "room on the shelf" {
+    let r = explore.explore(0, moves, |n| 0 <= n && n <= 2, 8)
+    assert(r.finished)
+    assert_eq(r.broken, .none)
+    assert_eq(r.states, 3)
+}

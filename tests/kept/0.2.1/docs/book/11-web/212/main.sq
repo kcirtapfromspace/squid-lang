@@ -1,0 +1,24 @@
+import "std/http"
+import "std/task"
+
+fn events(req: http.Incoming) !net !alloc -> http.Reply {
+    match req.segments() {
+        ["events"] => http.stream(200, [http.Header { name: "Content-Type", value: "text/plain" }], |out| {
+            for step in ["start", "half", "done"] {
+                if out.write_text("step: ${step}\n").is_err() { return }
+            }
+        })
+        _ => http.empty(404)
+    }
+}
+
+fn main() !io !net !thread !alloc -> Result(unit) {
+    let server = http.listen(http.Server { host: "127.0.0.1", port: 0, threads: 2 })?
+    let url = "http://127.0.0.1:${server.port()}/events"
+    let job = task.spawn(|| { let _ = server.run(|req| events(req)) })
+    let res = http.get(url)?
+    server.stop()
+    job.join()
+    write(res.text())
+    .ok
+}

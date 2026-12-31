@@ -1,0 +1,48 @@
+// A `Result` or `Option` inside its own value: that value has a block of its own, also on the way through `?`.
+enum Chain { end, more(Option(Chain)), text(str, Result(Chain, Chain)) }
+
+fn make(n: i64) !alloc -> Option(Chain) {
+    if n < 0 { .none } else if n == 0 { .some(.text("zero ${n}", .err(.end))) } else { .some(.more(make(n - 1))) }
+}
+
+fn next(n: i64) !alloc -> Option(Chain) {
+    let c = make(n)?
+    match c {
+        .more(x) => .some(x?)
+        _ => .some(c)
+    }
+}
+
+fn risky(n: i64) !alloc -> Result(Chain, Chain) {
+    if n > 1 { .ok(make(n) ?? .end) } else { .err(.text("bad ${n}", .ok(.end))) }
+}
+
+fn through(n: i64) !alloc -> Result(Chain, Chain) {
+    let c = risky(n)?
+    .ok(.text("got ${n}", .ok(c)))
+}
+
+// The block with the value has two holders here.
+fn at(xs: Vec(Option(Chain)), i: i64) -> Option(Chain) { xs[i] }
+
+fn twice(xs: Vec(Option(Chain))) !alloc -> Option(Vec(Chain)) {
+    let a = at(xs, 0)?
+    let b = at(xs, 0)?
+    .some([a, b, at(xs, 1)?])
+}
+
+fn main() !alloc !io {
+    for i in 0..4 {
+        print(next(i))
+        print(through(i))
+        if let .some(.more(x)) = next(i) { print(x) }
+        print(next(i) ?? .end)
+        while let .ok(x) = through(i) { print(x)
+            break }
+    }
+    print(next(-1))
+    let xs = [make(2), make(0)]
+    print(twice(xs))
+    print(twice(xs))
+    print(xs)
+}

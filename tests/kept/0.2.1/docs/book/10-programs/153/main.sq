@@ -1,0 +1,10 @@
+import "std/proc"
+
+fn main() !io !proc !alloc {
+    let port = 0
+    if port <= 0 {
+        eprint("error: port must be positive")
+        proc.exit(2)
+    }
+    print("listening on ${port}")
+}

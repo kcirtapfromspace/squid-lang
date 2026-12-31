@@ -1,0 +1,5 @@
+fn given(address: str) -> Option(i64) { address.split_once(":")?.after.to_i64() }
+
+fn port(address: str) -> i64 { given(address) ?? 80 }
+
+fn main() !io !alloc { print("${port("example.com:8080")} ${port("example.com")}") }

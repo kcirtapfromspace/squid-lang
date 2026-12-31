@@ -1,0 +1,3 @@
+service  status  latency
+api      up      4 ms
+worker   slow    120 ms

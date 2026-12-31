@@ -1,0 +1,11 @@
+fn add(readings: Vec(i64), n: i64) !alloc -> Vec(i64) {
+    let out = readings
+    out.push(n)
+    out
+}
+
+fn main() !io !alloc {
+    let readings: Vec(i64) = []
+    for i in 0..30000 { readings = add(readings, i % 100) }
+    print(readings.len())
+}

@@ -1,0 +1,5 @@
+fn main() !io !alloc {
+    let xs = [1, 2]
+    let end = 9223372036854775807
+    print(xs[1..end])
+}

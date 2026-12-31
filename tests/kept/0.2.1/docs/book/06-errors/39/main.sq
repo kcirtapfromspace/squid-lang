@@ -1,0 +1,12 @@
+fn half(n: i64) !alloc -> Result(i64) {
+    if n % 2 != 0 { return .err(error("${n} is odd")) }
+    .ok(n / 2)
+}
+
+fn quarter(n: i64) !alloc -> Result(i64) { half(half(n)?) }
+
+fn main() !io !alloc -> Result(unit) {
+    print(quarter(12)?)
+    print(quarter(10).context("a quarter of 10")?)
+    .ok
+}

@@ -1,0 +1,6 @@
+extern fn abs(n: i32) !ffi -> i32 from "c"
+
+fn main() !ffi !io {
+    let change: i32 = -7
+    print(abs(change))
+}

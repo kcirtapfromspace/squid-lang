@@ -1,0 +1,3 @@
+tests/run/invariant_empty.sq:4:19: trap: an `invariant` is broken
+  in main
+exit 134

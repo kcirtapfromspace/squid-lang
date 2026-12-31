@@ -1,0 +1,36 @@
+// `sort_by` keeps equal elements in their order, whatever the length, and leaves copies alone.
+import "std/rand"
+
+struct Item { key: i64, name: str, at: i64 }
+
+fn main() !io !alloc !panic {
+    let r = rand.Rng.new(3)
+    for n in 0..200 {
+        for keys in [1, 3, 1000] {
+            let xs: Vec(Item) = []
+            for at in 0..n { xs.push(Item { key: r.int(0, keys), name: "n${at}", at }) }
+            let before = xs
+            xs.sort_by(|a, b| a.key < b.key)
+            assert_eq(xs.len(), n)
+            for i in 1..n {
+                let a = xs[i - 1]
+                let b = xs[i]
+                assert(a.key < b.key || (a.key == b.key && a.at < b.at))
+                assert_eq(b.name, "n${b.at}")
+            }
+            for i, x in before { assert_eq(x.at, i) }
+            let again = xs
+            again.sort_by(|a, b| a.key < b.key)
+            assert_eq(again.map(|x| x.at), xs.map(|x| x.at))
+        }
+    }
+    let down = Vec.filled(100, 0)
+    for i in 0..100 { down[i] = 100 - i }
+    down.sort_by(|a, b| a < b)
+    print(down[0..5])
+    let steps = 0
+    let words = "pear fig apple kiwi".words()
+    words.sort_by(|a, b| a.len() < b.len())
+    for w in words { steps += w.len() }
+    print("${words} ${steps}")
+}

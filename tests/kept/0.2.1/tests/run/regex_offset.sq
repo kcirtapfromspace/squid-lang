@@ -1,0 +1,10 @@
+import "std/regex"
+
+fn main() !io !alloc !panic {
+    for pattern in ["a", "^(a)"] {
+        let re = regex.compile(pattern).unwrap()
+        for from in [-9223372036854775807, -1, 0, 1, 2] {
+            print(re.find_from("a", from).is_some())
+        }
+    }
+}

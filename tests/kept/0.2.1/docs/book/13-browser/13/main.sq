@@ -1,0 +1,18 @@
+pub fn slug(title: str) !alloc -> str {
+    let out = ""
+    let dash = false
+    for ch in title.lower().chars() {
+        let b = ch.byte(0)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        if ok {
+            if dash && !out.is_empty() { out += "-" }
+            out += ch
+            dash = false
+        } else { dash = true }
+    }
+    out
+}
+
+fn main() !io !alloc {
+    print(slug("Hello, Squid 1.0"))
+}

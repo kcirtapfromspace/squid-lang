@@ -1,0 +1,8 @@
+import "std/task"
+
+fn main() !io !alloc !thread {
+    let scores = task.map([12, 18, 25], |n| n * 2)
+    let count = task.Mutex.new(0)
+    count.with(|mut n| n += scores.len())
+    print("scores=${scores} count=${count.get()}")
+}

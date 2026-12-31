@@ -1,0 +1,7 @@
+fn add(mut readings: Vec(i64), n: i64) !alloc { readings.push(n) }
+
+fn main() !io !alloc {
+    let readings: Vec(i64) = []
+    for i in 0..30000 { add(mut readings, i % 100) }
+    print(readings.len())
+}
