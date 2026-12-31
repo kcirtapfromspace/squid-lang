@@ -63,10 +63,12 @@ Not taken:
 
 `tests/https.py` runs the cases of `http_stress.py` (parsing, 500 idle connections, streams, stopping) and of `ws.py` over TLS, with the address, leak and thread
 sanitizers, and adds: versions, ciphers, ALPN, chains, broken handshakes, pieces of records, KeyUpdate, renegotiation, slow readers, replacing.
-On this Mac and on Debian 13 (OpenSSL 3.5). Each protection was taken out once to see a test fail. That did not show for three:
+On this Mac and on Debian 13 (OpenSSL 3.5). Each protection was taken out once to see a test fail. That did not show for five:
 
 - the lowest version, and no renegotiation: OpenSSL 3 refuses both by itself as well (old signatures, and `SSL_OP_ALLOW_CLIENT_RENEGOTIATION`);
 - waiting to write in order to read (`want_write`): it takes a KeyUpdate while the socket is full.
+- repeating a write that did not go out with the same length (`owed`), which OpenSSL's manual asks for;
+- a megabyte for one connection before it is another one's turn, instead of one record: only speed.
 
 `h2load --h1`, 32 connections, a 5-byte reply, the machine busy with other work: 94,000 / 53,000 / 65,000 requests a second before,
 104,000 / 62,000 / 80,000 after, in turns; over TLS 58,000. So plain HTTP/1 has not become slower as far as this can show. Again at the end, on a quieter machine.
