@@ -169,6 +169,14 @@ test "values that may be missing" {
     }
 }
 
+struct TwoBytes { x: [u8; 2] }
+
+test "an array is no column" {
+    let db = memory()?
+    let bad: Result(Vec(TwoBytes), DbError) = db.query("select x'0102' as x", [])
+    assert(bad.error().unwrap().message.contains("a column needs a `Vec(u8)`, not an array: x"))
+}
+
 test "one statement and what may follow it" {
     let db = memory()?
     for sql in ["select 1", "select 1;", "select 1; -- one", "select 1 /* one */ ; ; /* two */\n"] {

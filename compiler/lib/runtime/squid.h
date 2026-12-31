@@ -214,7 +214,7 @@ static inline void *sq_block_grow(void *p, size_t n) { return sq_realloc(p, n <=
 
 typedef struct SqStr SqStr;
 
-enum { SQ_UNIT, SQ_BOOL, SQ_I8, SQ_I16, SQ_I32, SQ_I64, SQ_U8, SQ_U16, SQ_U32, SQ_U64, SQ_F64, SQ_STR, SQ_PTR, SQ_HANDLE, SQ_VEC, SQ_MAP, SQ_STRUCT, SQ_ENUM, SQ_FN };
+enum { SQ_UNIT, SQ_BOOL, SQ_I8, SQ_I16, SQ_I32, SQ_I64, SQ_U8, SQ_U16, SQ_U32, SQ_U64, SQ_F64, SQ_STR, SQ_PTR, SQ_HANDLE, SQ_VEC, SQ_MAP, SQ_STRUCT, SQ_ENUM, SQ_FN, SQ_ARRAY };
 
 typedef struct {
     const char *name;
@@ -338,6 +338,8 @@ static inline void sq_str_drop(SqStr s) {
 }
 /// Whether `n` bytes are the same. Most texts are short, and a call to `memcmp` costs more than they do.
 bool sq_bytes_eq(const char *a, const char *b, size_t n);
+/// Of arrays of whole numbers, whose size the compiler knows.
+static inline bool sq_same(const void *a, const void *b, size_t n) { return memcmp(a, b, n) == 0; }
 static inline bool sq_str_eq(SqStr a, SqStr b) { return a.len == b.len && (a.ptr == b.ptr || sq_bytes_eq(a.ptr, b.ptr, (size_t)a.len)); }
 int sq_str_cmp(SqStr a, SqStr b);
 extern uint64_t sq_salt;
@@ -482,6 +484,11 @@ static inline int64_t sqx_bytes_same(const SqVec *a, int64_t i, const SqVec *b, 
     }
     while (n < max && x[n] == y[n]) n++;
     return n;
+}
+/// An index into an array of `n`.
+static inline int64_t sq_at(int64_t i, int64_t n, const SqSite *site) {
+    if (SQ_UNLIKELY((uint64_t)i >= (uint64_t)n)) sq_trap_index(site, i, n);
+    return i;
 }
 static inline void *sq_vec_at(const SqVec *v, int64_t i, uint32_t size, const SqSite *site) {
     if (SQ_UNLIKELY((uint64_t)i >= (uint64_t)sq_vec_len(v))) sq_trap_index(site, i, sq_vec_len(v));

@@ -1,0 +1,14 @@
+99 3 3
+99 5
+5 6
+3 7
+[3, 5, 6, 7]
+3 5 99
+99 7
+Room { seats: ["free", "free"], sizes: [] }
+Room { seats: ["a", "b"], sizes: [] }
+JSON at byte 10 in seats: cannot decode as [str; 2]
+JSON at byte 10 in seats: expected 2 elements, found 0
+JSON at byte 10 in seats: expected 2 elements, found 3
+JSON at byte 10 in sizes: expected 0 elements, found 1
+JSON at byte 10 in seats: cannot decode as [str; 2]

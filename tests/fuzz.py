@@ -18,13 +18,22 @@ I, S = "i64", "str"
 VI, VS, VVI, R, OS, OV, MV, T, F = "Vec(i64)", "Vec(str)", "Vec(Vec(i64))", "Rec", "Option(str)", "Option(Vec(str))", "HashMap(str, Vec(i64))", "Tree", "fn(str) !alloc -> str"
 N, ON = "Nest", "Option(Nest)"
 DATA = [I, S, VI, VS, VVI, R, OS, OV, MV, T, N, ON]
+# Arrays of fixed size, in every other pair of programs. A large one goes to functions as a pointer.
+AI, AS, AV, AR, AAS, AL, AN = "[i64; 2]", "[str; 2]", "[Vec(i64); 2]", "[Rec; 2]", "[[str; 2]; 2]", "[i64; 20]", "[Nest; 3]"
+VA, OA, P = "Vec([str; 2])", "Option([str; 2])", "Pack"
+ARRAYS = [AI, AS, AV, AR, AAS, AL, AN, VA, OA, P]
 FIELDS = {"n": I, "s": S, "v": VS, "g": VVI, "o": OV}
+PARTS = {R: FIELDS, P: {"p": AS, "q": AL, "r": AAS, "n": I}}
 
 PRELUDE = """
+import "std/json"
+
+struct Pack { p: [str; 2], q: [i64; 20], r: [[str; 2]; 2], n: i64 }
 struct Rec { n: i64, s: str, v: Vec(str), g: Vec(Vec(i64)), o: Option(Vec(str)) }
 enum Tree { leaf, node(Tree, str, Tree) }
 enum Nest { empty, maybe(Option(Nest)), told(str, Result(Nest, Nest)) }
 
+fn around<T: Show>(x: T, y: T) !alloc -> T { json.decode<T>(json.encode(x)) ?? y }
 fn same<T>(x: T) -> T { x }
 fn first<T>(a: T, b: T) -> T { let _ = b
     a }
@@ -122,17 +131,26 @@ def dup(v):
     return v
 
 
+def elem(t):
+    """What a list or an array holds."""
+    return t[4:-1] if t.startswith("Vec(") else t[1:-1].rsplit("; ", 1)[0] if t[0] == "[" else None
+
+
+def count(t):
+    return int(t[1:-1].rsplit("; ", 1)[1])
+
+
 def show(v, t, inner=True):
     if t == I:
         return str(v)
     if t == S:
         return '"' + v + '"' if inner else v
-    if t.startswith("Vec("):
-        return "[" + ", ".join(show(x, t[4:-1]) for x in v) + "]"
+    if elem(t):
+        return "[" + ", ".join(show(x, elem(t)) for x in v) + "]"
     if t.startswith("Option("):
         return ".none" if v is None else ".some(" + show(v[0], t[7:-1]) + ")"
-    if t == R:
-        return "Rec { " + ", ".join(f"{k}: {show(v[k], ft)}" for k, ft in FIELDS.items()) + " }"
+    if t in PARTS:
+        return t + " { " + ", ".join(f"{k}: {show(v[k], ft)}" for k, ft in PARTS[t].items()) + " }"
     if t == MV:
         return "{" + ", ".join(show(k, S) + ": " + show(x, VI) for k, x in v.items()) + "}"
     if t == N:
@@ -184,6 +202,8 @@ class Gen:
     def __init__(self, seed):
         self.r = random.Random(seed)
         self.n = 0
+        self.arrays = seed // 2 % 2 == 0
+        self.data = DATA + ARRAYS if self.arrays else DATA
         self.vars = []  # (name, type, writable)
         self.locked = []  # roots that a `mut` argument of the call being built has taken
 
@@ -208,6 +228,15 @@ class Gen:
                 return "[]", lambda e: []
             xs = [self.lit(t[4:-1]) for _ in range(3)]
             return "[" + ", ".join(x[0] for x in xs) + "]", lambda e: [x[1](e) for x in xs]
+        if t[0] == "[":
+            n = count(t)
+            if n > 3 or r.random() < 0.2:
+                a, fa = self.lit(elem(t))
+                return f"[{a}; {n}]", lambda e: [fa(e) for _ in range(n)]
+            xs = [self.lit(elem(t)) for _ in range(n)]
+            return "[" + ", ".join(x[0] for x in xs) + "]", lambda e: [x[1](e) for x in xs]
+        if t == P:
+            return 'Pack { p: ["p", ""], q: [3; 20], r: [["r", "s"]; 2], n: 0 }', lambda e: {"p": ["p", ""], "q": [3] * 20, "r": [["r", "s"], ["r", "s"]], "n": 0}
         if t.startswith("Option("):
             return ".none", lambda e: None
         if t == R:
@@ -234,15 +263,23 @@ class Gen:
             ways += ["vec", "vec", "vslice", "map"]
         if t.startswith("Option("):
             ways += ["some", "pop", "get"]
+        if self.arrays:
+            ways += ["apart", "late"]
+            if t[0] == "[": ways += ["array", "array", "repeat", "around"]
+            if t == P: ways += ["pack", "around"]
+            if t.startswith("Vec("): ways += ["listed"]
         for _ in range(8):
             x = getattr(self, "x_" + r.choice(ways))(t, d - 1)
             if x:
                 return x
         return self.lit(t)
 
-    def small(self, d):
+    def small(self, d, w=VI):
         """An index that is mostly in range."""
-        i, fi = self.expr(I, d) if self.r.random() < 0.1 else self.r.choice([("0", lambda e: 0)] * 3 + [("1", lambda e: 1)]) if self.r.random() < 0.7 else self.halved(d)
+        if w[0] == "[" and self.r.random() < 0.1:
+            i, fi = self.expr(I, d)
+            return f"same({i})", fi  # The compiler refuses a number that is too large.
+        i, fi = self.expr(I, d) if w[0] != "[" and self.r.random() < 0.1 else self.r.choice([("0", lambda e: 0)] * 3 + [("1", lambda e: 1)]) if self.r.random() < 0.7 else self.halved(d)
         return i, fi
 
     def halved(self, d):
@@ -255,21 +292,22 @@ class Gen:
             return v[0], lambda e, n=v[0]: dup(e[n])
 
     def x_field(self, t, d):
-        f = [k for k, ft in FIELDS.items() if ft == t]
+        f = [(u, k) for u in PARTS if u in self.data for k, ft in PARTS[u].items() if ft == t]
         if f:
-            k = self.r.choice(f)
-            a, fa = self.expr(R, d if self.r.random() < 0.3 else 0)
-            if a.startswith("Rec {"):
+            u, k = self.r.choice(f)
+            a, fa = self.expr(u, d if self.r.random() < 0.3 else 0)
+            if a.startswith(("Rec {", "Pack {")):
                 a = f"({a})"
             return f"{a}.{k}", lambda e: fa(e)[k]
 
     def x_index(self, t, d):
-        w = f"Vec({t})"
-        if w in DATA:
+        ws = [w for w in self.data if elem(w) == t]
+        if ws:
+            w = self.r.choice(ws)
             a, fa = self.typed(w, d if self.r.random() < 0.3 else 0)
             if a[0] in "[{":
                 a = f"({a})"
-            i, fi = self.small(d)
+            i, fi = self.small(d, w)
 
             def f(e):
                 x, k = fa(e), fi(e)
@@ -307,7 +345,7 @@ class Gen:
 
     def x_block(self, t, d):
         def make():
-            u, v = self.r.choice(DATA), self.fresh()
+            u, v = self.r.choice(self.data), self.fresh()
             a, fa = self.expr(u, d)
             self.vars.append((v, u, True))
             s, fs = self.stmts(self.r.randrange(3), d)
@@ -327,7 +365,7 @@ class Gen:
         return f"if {c} {{ {a} }} else {{ {b} }}", lambda e: fa(e) if fc(e) else fb(e)
 
     def cond(self, d):
-        t = self.r.choice([I, S, VI, OS, T, R])
+        t = self.r.choice([I, S, VI, OS, T, R] + [AS, AI, AAS, P] * self.arrays)
         a, fa = self.typed(t, d)
         b, fb = self.typed(t, d)
         k = self.r.randrange(3)
@@ -342,17 +380,18 @@ class Gen:
         """A writable place: text, the root, a function that works out its indexes, and one that finds it."""
         r = self.r
         v = self.pick(t, True)
-        ways = [k for k, ft in FIELDS.items() if ft == t]
+        ways = [(u, k) for u in PARTS if u in self.data for k, ft in PARTS[u].items() if ft == t]
         if ways and r.random() < 0.4:
-            q = self.place(R, d)
+            u, k = r.choice(ways)
+            q = self.place(u, d)
             if q:
-                k = r.choice(ways)
                 return q[0] + "." + k, q[1], q[2], lambda e, ix: (lambda box, key: (box[key], k))(*q[3](e, ix))
-        w = f"Vec({t})"
-        if w in DATA and r.random() < 0.5:
+        ws = [w for w in self.data if elem(w) == t]
+        if ws and r.random() < 0.5:
+            w = r.choice(ws)
             q = self.place(w, d)
             if q:
-                i, fi = self.small(d)
+                i, fi = self.small(d, w)
 
                 def prep(e):
                     ix = q[2](e)
@@ -388,7 +427,7 @@ class Gen:
             return f"swap_in(mut {q[0]}, {b})", f
 
     def x_both(self, t, d):
-        u = self.r.choice(DATA)
+        u = self.r.choice(self.data)
         p = self.place(u, d)
         if not p:
             return
@@ -421,7 +460,7 @@ class Gen:
     def x_match(self, t, d):
         if self.r.random() < 0.3:
             return self.x_tree(t, d)
-        u = self.r.choice([OS, OV, ON])
+        u = self.r.choice([OS, OV, ON] + [OA] * self.arrays)
         a, fa = self.typed(u, d)
 
         def make():
@@ -471,7 +510,7 @@ class Gen:
 
     def x_coalesce(self, t, d):
         u = f"Option({t})"
-        if u in DATA:
+        if u in self.data:
             a, fa = self.typed(u, d)
             b, fb = self.expr(t, d)
 
@@ -486,7 +525,7 @@ class Gen:
         return f"(({a} + {b}) % 7)", lambda e: (fa(e) + fb(e)) % 7
 
     def x_len(self, t, d):
-        a, fa = self.typed(self.r.choice([VI, VS, VVI, S]), d)
+        a, fa = self.typed(self.r.choice([VI, VS, VVI, S] + [AS, AL] * self.arrays), d)
         return f"({a}).len()", lambda e: len(fa(e))
 
     def x_behind(self, t, d):
@@ -509,7 +548,7 @@ class Gen:
             return f"{v[0]}[{{\n{v[0]}[0]{'' if how[0] == '.' else ' '}{how}\n0 }}].len()", f
 
     def x_push(self, t, d):
-        u = self.r.choice([VI, VS, VVI])
+        u = self.r.choice([VI, VS, VVI] + [VA] * self.arrays)
         q = self.place(u, d)
         if q:
             self.locked.append(q[1])
@@ -573,6 +612,107 @@ class Gen:
     def x_vec(self, t, d):
         xs = [self.expr(t[4:-1], d) for _ in range(self.r.randrange(1, 4))]
         return "[" + ", ".join(x[0] for x in xs) + "]", lambda e: [x[1](e) for x in xs]
+
+    def x_array(self, t, d):
+        n = count(t)
+        if n > 3:
+            return
+        xs = [self.expr(elem(t), d) for _ in range(n)]
+        return "[" + ", ".join(x[0] for x in xs) + "]", lambda e: [x[1](e) for x in xs]
+
+    def x_repeat(self, t, d):
+        a, fa = self.typed(elem(t), d)
+        n = count(t)
+        return f"[{a}; {n}]", lambda e: (lambda x: [dup(x) for _ in range(n)])(fa(e))
+
+    def x_listed(self, t, d):
+        us = [u for u in ARRAYS if u[0] == "[" and elem(u) == elem(t)]
+        if us:
+            a, fa = self.typed(self.r.choice(us), d)
+            return f"({a}).to_vec()", fa
+
+    def x_around(self, t, d):
+        """By way of JSON."""
+        a, fa = self.typed(t, d)
+        b, fb = self.expr(t, 0)
+        return f"around({a}, {b})", lambda e: (fa(e), fb(e))[0]
+
+    def x_pack(self, t, d):
+        order = list(PARTS[P])
+        self.r.shuffle(order)
+        xs = [(k, *self.expr(PARTS[P][k], d)) for k in order]
+
+        def f(e):
+            got = {k: g(e) for k, _, g in xs}
+            return {k: got[k] for k in PARTS[P]}
+
+        return "Pack { " + ", ".join(f"{k}: {a}" for k, a, _ in xs) + " }", f
+
+    def x_late(self, t, d):
+        """A value that is written to, or in, after it was read and before it is used."""
+        c = [v for v in self.vars if v[2] and v[0] not in self.locked and (v[1] == t or t in PARTS.get(v[1], {}).values())]
+        if not c:
+            return
+        v = self.r.choice(c)
+        path = [] if v[1] == t else [self.r.choice([k for k, ft in PARTS[v[1]].items() if ft == t])]
+
+        def make():
+            self.vars = [v]
+            ways = [t, *PARTS.get(t, {}).values(), *([elem(t)] if elem(t) else [])]
+            u = self.r.choice(ways)
+            q = self.place(u, 1)
+            return (q, self.expr(u, d)) if q else None
+
+        keep = self.vars
+        x = make()
+        self.vars = keep
+        if not x:
+            return
+        q, (a, fa) = x
+        b, fb = self.expr(t, 0)
+
+        def f(e):
+            old = dup(e[v[0]][path[0]] if path else e[v[0]])
+            ix = q[2](e)
+            y = fa(e)
+            box, k = q[3](e, ix)
+            box[k] = y
+            fb(e)
+            return old
+
+        return f"first({'.'.join([v[0], *path])}, {{\n{q[0]} = {a}\n{b} }})", f
+
+    def x_apart(self, t, d):
+        """The elements of an array by their places."""
+        u = self.r.choice([AI, AS, AV, AR, AAS, AL, AN])
+        a, fa = self.typed(u, d)
+
+        def make():
+            x, y = self.fresh("m"), self.fresh("m")
+            self.vars += [(x, elem(u), False), (y, elem(u), False)]
+            c, fc = self.cond(0)
+            s, fs = self.stmts(self.r.randrange(2), d)
+            return x, y, c, fc, s, fs, *self.expr(t, d)
+
+        def last():
+            z = self.fresh("m")
+            self.vars.append((z, elem(u), False))
+            return z, *self.expr(t, d)
+
+        x, y, c, fc, s, fs, b, fb = self.scoped(make)
+        z, g, fg = self.scoped(last)
+
+        def f(e):
+            v = fa(e)
+            e[x], e[y] = v[0], v[-1]
+            if fc(e):
+                fs(e)
+                return fb(e)
+            e[z] = v[1]
+            return fg(e)
+
+        both = f"[{x}, {y}]" if count(u) == 2 else f"[{x}, .., {y}]"
+        return f"match {a} {{\n{both} if {c} => {{\nlet _ = {x}\nlet _ = {y}\n{s}{b} }}\n[_, {z}{', ..' if count(u) > 2 else ''}] => {{\nlet _ = {z}\n{g} }}\n}}", f
 
     def x_vslice(self, t, d):
         v = self.pick(t)
@@ -642,7 +782,7 @@ class Gen:
 
     def x_pop(self, t, d):
         u = f"Vec({t[7:-1]})"
-        q = self.place(u, d) if u in DATA else None
+        q = self.place(u, d) if u in self.data else None
         if q:
 
             def f(e):
@@ -653,7 +793,7 @@ class Gen:
 
     def x_get(self, t, d):
         u = f"Vec({t[7:-1]})"
-        v = self.pick(u) if u in DATA else None
+        v = self.pick(u) if u in self.data else None
         if v:
             i, fi = self.expr(I, d)
 
@@ -729,13 +869,13 @@ class Gen:
         return "", lambda e: None
 
     def s_let(self, d):
-        t, v = self.r.choice(DATA), self.fresh()
+        t, v = self.r.choice(self.data), self.fresh()
         a, fa = self.expr(t, d)
         self.vars.append((v, t, True))
         return f"let {v}: {t} = {a}\nlet _ = {v}", lambda e: e.__setitem__(v, fa(e))
 
     def s_assign(self, d):
-        t = self.r.choice(DATA)
+        t = self.r.choice(self.data)
         q = self.place(t, d)
         if q:
             a, fa = self.expr(t, d)
@@ -766,23 +906,23 @@ class Gen:
         return x and (f"let _ = {x[0]}", x[1])
 
     def s_drop(self, d):
-        a, fa = self.typed(self.r.choice(DATA), d)
+        a, fa = self.typed(self.r.choice(self.data), d)
         return f"let _ = {a}", fa
 
     def s_print(self, d):
-        t = self.r.choice(DATA)
+        t = self.r.choice(self.data)
         a, fa = self.typed(t, d)
         return f"print({a})", lambda e: e["out"].append(show(fa(e), t, False))
 
     def s_loop(self, d):
-        t = self.r.choice([VI, VS, VVI])
+        t = self.r.choice([VI, VS, VVI] + [AS, AL, AAS, VA] * self.arrays)
         v = self.pick(t)
         if not v:
             return
 
         def make():
             i, x = self.fresh("i"), self.fresh("x")
-            self.vars += [(i, I, False), (x, t[4:-1], False)]
+            self.vars += [(i, I, False), (x, elem(t), False)]
             stop, fstop = self.cond(0)
             s, fs = self.stmts(self.r.randrange(1, 3), d)
             return i, x, s, fs, stop, fstop
@@ -800,7 +940,7 @@ class Gen:
 
     def s_literal(self, d):
         """The elements of a list without a name lie on the stack."""
-        t = self.r.choice(DATA)
+        t = self.r.choice(self.data)
         xs = [self.typed(t, d) for _ in range(self.r.randrange(1, 4))]
 
         def make():
@@ -911,10 +1051,13 @@ class Gen:
         r = self.r
         ways = [(v[0], v[1], (v[0],)) for v in self.vars if v[2] and v[1] in (VI, VS, VVI)]
         ways += [(f"{v[0]}.{k}", FIELDS[k], (v[0], k)) for v in self.vars if v[2] and v[1] == R for k in "vg"]
+        ways += [(v[0], v[1], (v[0],)) for v in self.vars if v[2] and v[1] in (AI, AS, AV, AAS, AL)]
+        ways += [(f"{v[0]}.{k}", PARTS[P][k], (v[0], k)) for v in self.vars if v[2] and v[1] == P for k in "pqr"]
         if not ways:
             return
         p, t, path = r.choice(ways)
         n = r.randrange(1, 5)
+        of = elem(t)
         i = self.fresh("i")
 
         def it(e):
@@ -926,11 +1069,11 @@ class Gen:
         def turn(e, k, by):
             xs = it(e)
             y = dup(xs[(k + by) % len(xs)])
-            xs[k] = y + 1 if t == VI else (y + "x")[:12] if t == VS else y
+            xs[k] = y + 1 if of == I else (y + "x")[:12] if of == S else y
 
         by = r.randrange(3)
         other = f"{p}[({i} + {by}) % {p}.len()]"
-        change = f"{p}[{i}] = " + (other + " + 1" if t == VI else f'cut({other} + "x")' if t == VS else other)
+        change = f"{p}[{i}] = " + (other + " + 1" if of == I else f'cut({other} + "x")' if of == S else other)
 
         def inner(e, k):
             for z in range(len(it(e)[k])):
@@ -944,8 +1087,8 @@ class Gen:
                 if w < 4:
                     steps.append((change, lambda e: turn(e, e[i], by)))
                 elif w == 4:
-                    steps.append((f"print({p}[{i}])", lambda e: e["out"].append(show(it(e)[e[i]], t[4:-1], False))))
-                elif w == 5 and t == VVI:
+                    steps.append((f"print({p}[{i}])", lambda e: e["out"].append(show(it(e)[e[i]], of, False))))
+                elif w == 5 and of == VI:
                     z = self.fresh("z")
                     steps.append((f"for {z} in 0..{p}[{i}].len() {{ {p}[{i}][{z}] += {i} }}", lambda e: inner(e, e[i])))
                 elif w == 6:
@@ -956,8 +1099,8 @@ class Gen:
 
         steps = self.scoped(make)
         copy = self.fresh() if r.random() < 0.5 else ""
-        push = r.random() < 0.3
-        more = {VI: "7", VS: '"q"', VVI: "[7]"}[t]
+        push = r.random() < 0.3 and t[0] != "["
+        more = {VI: "7", VS: '"q"', VVI: "[7]"}.get(t)
 
         def f(e):
             if copy:
@@ -1055,7 +1198,7 @@ class Gen:
             return f'for _ in 0..1 {{\ndefer {{ print({m}.get("{k}") ?? [8]) }}\ndefer {{ {change} }}\n{m}["{k}"] = first({m}.get("{k}") ?? [7], {{\nif {c} {{ {way} }}\n{a} }})\n}}', f
 
     def s_iflet(self, d):
-        u = self.r.choice([OS, OV, ON])
+        u = self.r.choice([OS, OV, ON] + [OA] * self.arrays)
         a, fa = self.typed(u, d)
 
         def make():
@@ -1119,7 +1262,7 @@ class Gen:
             return f"{{\ndefer print(\"deferred \" + {v[0]})\n{s}}}", f
 
     def program(self, size):
-        for t in DATA:
+        for t in self.data:
             for _ in range(min(size, 2)):
                 v = self.fresh()
                 self.vars.append((v, t, True))
@@ -1135,7 +1278,7 @@ class Gen:
         tail = "".join(f"print({v})\n" for v, _, _ in first)
         text = PRELUDE + "fn cut(s: str) -> str { s[0..min(12, s.len())] }\n\nfn main() !io !alloc {\n" + "\n".join(head) + "\n" + s + tail + "}\n"
 
-        ty = self.r.choice(DATA)
+        ty = self.r.choice(self.data)
         text += f'test "copy" (x: {ty}, y: {ty}) {{\n    let copy = x\n    assert_eq(swap_in(mut copy, y), x)\n    assert_eq(copy, y)\n}}\n'
         e = {"out": []}
         self.env = e
@@ -1175,6 +1318,9 @@ def one(seed, folder):
         ok = got == want and (p.returncode == 134 and "index" in p.stderr if trap else p.returncode == 0)
         if not ok:
             break
+    if ok and seed % 4 == 0 and not TARGET:
+        p = subprocess.run([SQUIDC, "test", path.name], cwd=path.parent, capture_output=True, text=True, env=env, timeout=300)
+        if p.returncode: return f"seed {seed}: {path}\n{p.stdout[-1500:]}{p.stderr[-1500:]}"
     if ok:
         path.unlink()
         for f in (pathlib.Path(folder) / "cache/build").glob(f"fuzz{seed}-*"):

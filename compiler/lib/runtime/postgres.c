@@ -1184,7 +1184,7 @@ static bool pg_rows(const PgConn *slot, const PGresult *res, const SqType *t, Sq
             const char *name = PQfname(res, j);
             if (name && !strcmp(name, t->fields[i].name)) {
                 if (!pg_supported(t->fields[i].type)) {
-                    pg_col_err(code, msg, "unsupported field type: ", t->fields[i].name);
+                    pg_col_err(code, msg, t->fields[i].type->kind == SQ_ARRAY ? "a `Vec` is needed, not an array of fixed size, for column: " : "unsupported field type: ", t->fields[i].name);
                     ok = false;
                     goto done;
                 }

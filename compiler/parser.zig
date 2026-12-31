@@ -452,7 +452,23 @@ const Parser = struct {
             const ret = if (p.eat(.arrow)) try p.typeExpr() else null;
             return p.create(ast.TypeExpr{ .span = p.from(start), .kind = .{ .fn_ = .{ .params = params.items, .effects = effects, .ret = ret } } });
         }
-        if (p.is(.l_bracket)) return p.fail("PRS_TYPE", p.here(), "write `Vec(T)` for a list", .{});
+        if (p.is(.l_bracket)) {
+            const at = p.here();
+            _ = p.next();
+            const margin = p.margin;
+            const header = p.header;
+            p.margin = -1;
+            p.header = false;
+            defer {
+                p.margin = margin;
+                p.header = header;
+            }
+            const elem = if (p.is(.r_bracket)) null else try p.typeExpr();
+            if (elem == null or !p.eat(.semicolon)) return p.fail("PRS_TYPE", at, "write `Vec(T)` for a list, or `[T; 4]` for an array of four", .{});
+            const len = try p.expression();
+            _ = try p.expect(.r_bracket, "`]`");
+            return p.create(ast.TypeExpr{ .span = p.from(start), .kind = .{ .array = .{ .elem = elem.?, .len = len } } });
+        }
         if (p.is(.amp)) return p.fail("PRS_TYPE", p.here(), "there are no references: parameters are borrowed already, and `mut x: T` lets a function change the caller's variable", .{});
         var nm = try p.name("a type");
         var mod: ?Name = null;
@@ -1009,6 +1025,11 @@ const Parser = struct {
                 var out: std.ArrayList(*const Expr) = .empty;
                 while (!p.is(.r_bracket)) {
                     try out.append(p.arena, try p.expression());
+                    if (out.items.len == 1 and p.eat(.semicolon)) {
+                        const len = try p.expression();
+                        _ = try p.expect(.r_bracket, "`]`");
+                        return p.expr_(t.start, .{ .repeat = .{ .value = out.items[0], .len = len } });
+                    }
                     if (!p.eat(.comma)) break;
                 }
                 _ = try p.expect(.r_bracket, "`,` or `]`");

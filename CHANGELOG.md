@@ -9,6 +9,12 @@
 - **What compiled with 0.2.0 compiles with this one**, as it is or after `squidc fix`: 156 programs and 1,402 signatures of the library are checked with every change. `docs/book/15-packages.md` says what is promised from now on and what is not.
 - **Tasks that end together.** `task.group(|mut g| ...)` returns when every thread started in it has ended. Once it has its result, by the last line, `return` or `?`, it asks the rest to stop; `group_within(seconds, ...)` also does so
   when time is up. A stopped task sees what it sees when a time limit has passed, so there is nothing new to handle.
+- **Arrays of fixed size.** `[i64; 4]` is a type: four numbers that lie in the value itself, in a struct for instance, with no memory of their own. `[0; 4]` makes one. A trie with two links in each node takes 1.04 times as long as the same in Rust,
+  and three to four times as long when a `Vec` holds the links.
+- **Fixed: a call could read memory that it had just given back.** `f(mut a, a?)` with a list or text in the `Option` worked on what was left of it once `f` had changed `a`, and could give a wrong answer without a word. **0.2.0 has this mistake.**
+  Until you have a newer one, write `let x = a?` on a line of its own before the call.
+- Fixed: generic code calls the method of the trait, also where the type has one of the same name by itself. Such a program may print something else now.
+- Fixed: functions of the library that start with `_` could be called by their full name.
 
 ## 0.2.0 (2026-12-30)
 

@@ -94,6 +94,7 @@ struct OneF64 { v: f64 }
 struct OneBool { v: bool }
 struct OneStr { v: str }
 struct OneBytes { v: Vec(u8) }
+struct OneArray { v: [i64; 2] }
 struct OneArrI64 { v: Vec(i64) }
 struct OneArrStr { v: Vec(str) }
 
@@ -162,6 +163,8 @@ fn test_basic_and_errors(url: str) !db !net !panic !alloc -> Result(unit, postgr
     assert(db.exec("select 1; select 2", []).is_err())
     let no_cols: Result(Vec(i64), postgres.DbError) = db.query("create temp table _empty_t(x int)", [])
     assert(no_cols.is_err())
+    let fixed: Result(Vec(OneArray), postgres.DbError) = db.query("select array[1, 2]::bigint[] as v", [])
+    assert(fixed.error().unwrap().message.contains("a `Vec` is needed, not an array of fixed size, for column: v"))
     .ok
 }
 

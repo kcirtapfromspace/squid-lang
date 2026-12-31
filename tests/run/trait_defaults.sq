@@ -1,0 +1,37 @@
+// A default of a generic struct means the trait of its own type parameter, whoever uses it and whenever that is checked.
+struct Outer < U: A + B > { make: fn(U) -> Inner(U) = |u| Inner { x: u } }
+
+const FIRST: Inner([i64; 2]) = Inner { x: [1; 2] }
+
+trait A { fn len(self) -> i64 }
+trait B { fn len(self) -> i64 }
+
+impl A for [i64; 2] { fn len(self) -> i64 { 11 } }
+impl B for [i64; 2] { fn len(self) -> i64 { 22 } }
+impl A for str { fn len(self) -> i64 { 33 } }
+impl B for str { fn len(self) -> i64 { 44 } }
+
+struct Inner < T: B > {
+    x: T
+    f: fn(T) -> i64 = |a| a.len()
+}
+
+struct Last < T: A > {
+    x: T
+    f: fn(T) -> i64 = |a| a.len()
+}
+
+fn through<T: A + B>(x: T) -> i64 {
+    let o: Outer(T) = Outer {}
+    let i = (o.make)(x)
+    (i.f)(i.x)
+}
+
+fn main() !io !alloc {
+    print((FIRST.f)(FIRST.x))
+    let b = Inner { x: [1; 2] }
+    print((b.f)(b.x))
+    let c = Last { x: "text" }
+    print((c.f)(c.x))
+    print("${through("text")} ${through([1; 2])}")
+}

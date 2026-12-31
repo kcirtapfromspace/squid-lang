@@ -141,7 +141,8 @@ The built-in bounds are `Eq`, `Hash`, `Ord` and `Show`, and multiple bounds join
 The compiler generates specialized code for each concrete type used at call sites.
 
 Define custom capabilities with `trait` and implement them for specific types with `impl Trait for Type`. A trait
-method can be called directly on a concrete value as well as inside a generic function constrained by that trait:
+method can be called directly on a concrete value as well as inside a generic function constrained by that trait. If the
+type has a method of that name itself, the direct call means that one, and the generic function calls the trait's:
 
 ```squid
 trait Cost { fn cents(self) -> i64 }

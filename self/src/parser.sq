@@ -414,7 +414,25 @@ fn Parser.type_expr(mut self) !alloc -> Result(tree.TypeExpr, Syntax) {
         let ret = self.optional_type(.arrow)?
         return .ok(tree.TypeExpr { span: self.from(start), kind: .func(tree.FnType { params, effects, ret }) })
     }
-    if self.is(.l_bracket) { return .err(self.fail("PRS_TYPE", self.here(), "write `Vec(T)` for a list")) }
+    if self.is(.l_bracket) {
+        let at = self.here()
+        let _ = self.next()
+        let margin = self.margin
+        let header = self.header
+        self.margin = -1
+        self.header = false
+        defer {
+            self.margin = margin
+            self.header = header
+        }
+        let elem = if self.is(.r_bracket) { .none } else { .some(self.type_expr()?) }
+        if elem.is_some() && self.eat(.semicolon) {
+            let len = self.expression()?
+            let _ = self.expect(.r_bracket, "`]`")?
+            if let .some(e) = elem { return .ok(tree.TypeExpr { span: self.from(start), kind: .array(e, len) }) }
+        }
+        return .err(self.fail("PRS_TYPE", at, "write `Vec(T)` for a list, or `[T; 4]` for an array of four"))
+    }
     if self.is(.amp) { return .err(self.fail("PRS_TYPE", self.here(), "there are no references: parameters are borrowed already, and `mut x: T` lets a function change the caller's variable")) }
     let nm = self.name("a type")?
     let module: Option(tree.Name) = .none
@@ -1022,6 +1040,11 @@ fn Parser.primary(mut self) !alloc -> Result(tree.Expr, Syntax) {
             let out: Vec(tree.Expr) = []
             while !self.is(.r_bracket) {
                 out.push(self.expression()?)
+                if out.len() == 1 && self.eat(.semicolon) {
+                    let len = self.expression()?
+                    let _ = self.expect(.r_bracket, "`]`")?
+                    return .ok(self.expr_(t.start, .repeat(out[0], len)))
+                }
                 if !self.eat(.comma) { break }
             }
             let _ = self.expect(.r_bracket, "`,` or `]`")?

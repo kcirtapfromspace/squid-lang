@@ -134,6 +134,51 @@ not found
 127.0.0.1 on 8080
 ```
 
+## Arrays of a fixed size
+
+When a type always holds the same number of things, write `[T; N]`. `N` is a number from 0 to 65,536 or the name of a
+constant. That constant has to be made of whole numbers and other constants, such as `const CELLS = SIZE * SIZE`.
+
+```squid
+const SIZE = 3
+
+struct Board { rows: [[str; SIZE]; SIZE] }
+
+fn Board.play(mut self: Board, row: i64, col: i64, mark: str) { self.rows[row][col] = mark }
+
+fn Board.winner(self: Board) -> Option(str) {
+    for row in self.rows {
+        let [a, b, c] = row
+        if a != "" && a == b && b == c { return .some(a) }
+    }
+    .none
+}
+
+fn main() !io !alloc {
+    let board = Board { rows: [[""; SIZE]; SIZE] }
+    let empty = board
+    for col in 0..SIZE { board.play(1, col, "x") }
+    print(board.rows[1])
+    print("${board.winner()} ${empty.winner()} ${board.rows.len()}")
+}
+```
+
+```output
+["x", "x", "x"]
+.some("x") .none 3
+```
+
+`[x; 3]` is three times the same value. `[a, b, c]` is an array where the type says so, as in
+`let p: [f64; 3] = [1.0, 0.0, 0.0]`, and a `Vec` everywhere else. The number of elements belongs to the type, so
+`let [a, b, c] = row` needs no `else`, and `row[3]` or `row[SIZE]` is an error of the compiler. An index that only the
+running program knows is checked there.
+
+The elements lie in the value itself. An array needs no memory of its own, so writing to it is no `!alloc`, and a copy
+of it copies all of them. It cannot grow. It has `len()`, `for`, patterns, `==` and printing, and can be the key of a
+map if its elements can. `to_vec()` gives a `Vec` for everything else. A value with an array in it has 65,536 bytes at
+most (what an enum holds; its tag comes on top), so that the stack has room for it. What is larger, or has a length that
+only the running program knows, is a `Vec`.
+
 ## Option
 
 A missing value is represented by `Option(T)`, an enum in `std/core` with `.some(T)` and `.none`. Because `Option` is

@@ -1,0 +1,58 @@
+// The same with texts, pieces of them, elements of a map, and loops that change what they go through.
+struct S { maybe: Option(str), f: Option(fn(i64) -> i64), rows: Option(Vec(Vec(i64))), m: HashMap(str, Option(str)) }
+
+fn drop_text(mut s: S) !alloc -> i64 {
+    s.maybe = .none
+    s.rows = .none
+    s.m = HashMap.new()
+    let junk = ["junk ${s.rows.is_none()} and more of it to fill", "second ${s.maybe.is_none()} piece of junk"]
+    junk.len()
+}
+
+fn cut(mut s: S, part: str, n: i64) !alloc -> str {
+    let k = drop_text(mut s)
+    "${part} ${n} ${k}"
+}
+
+fn fill(n: i64) !alloc -> S {
+    let m: HashMap(str, Option(str)) = HashMap.new()
+    m["k"] = .some("value ${n} in the map, long enough")
+    S { maybe: .some("some words ${n} that are long enough"), f: .some(|x| x + n), rows: .some([[n], [n, n]]), m }
+}
+
+fn go(n: i64) !alloc !io -> Option(i64) {
+    let s = fill(n)
+    for w in s.maybe?.words() {
+        if s.maybe.is_some() { let _ = drop_text(mut s) }
+        print(w)
+    }
+    s = fill(n)
+    print(cut(mut s, s.maybe?[5..12], 1))
+    s = fill(n)
+    print(cut(mut s, s.m["k"]?[0..9], 2))
+    s = fill(n)
+    print(cut(mut s, s.m["k"]?, 3))
+    s = fill(n)
+    print("${s.rows?[1]} ${drop_text(mut s)} ${s.rows.is_none()}")
+    s = fill(n)
+    for row in s.rows? {
+        for x in row {
+            let _ = drop_text(mut s)
+            print(x)
+        }
+    }
+    s = fill(n)
+    let g = s.f?
+    print(g(1))
+    s.maybe = .some(s.maybe? + s.maybe?)
+    print(s.maybe?)
+    let t = s.maybe?
+    print(if drop_text(mut s) == 2 { t } else { "" })
+    let r: Option(Vec(i64)) = .some([n])
+    let xs = [r?, r?]
+    xs[0].extend(xs[1])
+    print(xs)
+    .some(0)
+}
+
+fn main() !io !alloc { print(go(41)) }

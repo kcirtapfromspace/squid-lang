@@ -626,6 +626,10 @@ fn Items.members(mut self, x: Analysis, id: i64, instance: bool) !alloc {
 
 fn Items.receiver(mut self, x: Analysis, ty: i64) !alloc {
     if let .some(a) = x.s.adt_of(ty) { return self.members(x, a.id, true) }
+    if let .array(_, _) = x.s.types.kind(ty) {
+        self.add("len", 2)
+        return self.add("to_vec", 2)
+    }
     let owner = match x.s.types.kind(ty) { .vec(_) => "Vec", .map(_, _) => "HashMap", _ => x.s.show_plain(ty) }
     self.builtins(x, owner, true)
     if types.is_number(ty) {

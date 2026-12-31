@@ -54,11 +54,15 @@ pub fn bits(t: i64) -> i64 {
 pub struct FnParam { ty: i64, is_mut: bool }
 pub struct FnKind { params: Vec(FnParam), effects: i64, ret: i64 }
 
+pub struct Array { elem: i64, len: i64 }
+
 pub enum Kind {
     simple
     /// A type parameter, while generic code is checked by itself: name, number, bounds.
     param(str, i64, i64)
     vec(i64)
+    /// element, length
+    array(i64, i64)
     map(i64, i64)
     /// number of the struct or enum, type arguments
     adt(i64, Vec(i64))
@@ -78,6 +82,8 @@ pub struct Types {
     sizes: Vec(Size) = Vec.filled(HOLE + 1, Size { depth: 1 })
     /// Someone asked for a type with too many parts and got `ERR`. Whoever sees this reports it.
     too_big: bool = false
+    /// There is an array somewhere.
+    arrays: bool = false
     index: HashMap(Kind, i64) = HashMap.new()
 }
 
@@ -90,6 +96,7 @@ pub fn Types.get(mut self, k: Kind) !alloc -> i64 {
         .simple => {}
         .param(_, _, _) => {}
         .vec(e) => self.add(e, mut size)
+        .array(e, _) => self.add(e, mut size)
         .map(key, v) => {
             self.add(key, mut size)
             self.add(v, mut size)
@@ -105,6 +112,7 @@ pub fn Types.get(mut self, k: Kind) !alloc -> i64 {
         return ERR
     }
     size.depth += 1
+    if let .array(_, _) = k { self.arrays = true }
     self.sizes.push(size)
     let t = self.kinds.len()
     self.kinds.push(k)
@@ -121,6 +129,10 @@ pub fn Types.subst(mut self, ty: i64, args: Vec(i64)) !alloc -> i64 {
         .vec(e) => {
             let e2 = self.subst(e, args)
             if e2 == e { ty } else { self.get(.vec(e2)) }
+        }
+        .array(e, n) => {
+            let e2 = self.subst(e, args)
+            if e2 == e { ty } else { self.get(.array(e2, n)) }
         }
         .map(k, v) => {
             let k2 = self.subst(k, args)
@@ -157,6 +169,7 @@ pub fn Types.mentions(self, ty: i64, what: What) -> bool {
         .simple => what == .hole && ty == HOLE || what == .err && ty == ERR
         .param(_, _, _) => what == .param
         .vec(e) => self.mentions(e, what)
+        .array(e, _) => self.mentions(e, what)
         .map(k, v) => self.mentions(k, what) || self.mentions(v, what)
         .adt(_, args) => {
             for x in args { if self.mentions(x, what) { return true } }
@@ -181,6 +194,7 @@ pub fn Types.infer(self, pattern: i64, actual: i64, mut slots: Vec(i64)) !alloc 
             }
         }
         .vec(e) => if let .vec(x) = self.kinds[actual] { self.infer(e, x, mut slots) }
+        .array(e, n) => if let .array(x, m) = self.kinds[actual] && m == n { self.infer(e, x, mut slots) }
         .map(k, v) => if let .map(x, y) = self.kinds[actual] {
             self.infer(k, x, mut slots)
             self.infer(v, y, mut slots)

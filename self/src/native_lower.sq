@@ -45,6 +45,7 @@ enum Way {
     str_eq
     str_len
     str_byte
+    at
     vec_len
     vec_data
     vec_at
@@ -1610,6 +1611,7 @@ fn known_way(name: str) -> Option(Way) {
         "sqx_str_byte" => .some(.str_byte)
         "sq_vec_len" | "sqx_Vec_len" => .some(.vec_len)
         "sq_vec_data" => .some(.vec_data)
+        "sq_at" => .some(.at)
         "sq_vec_at" => .some(.vec_at)
         "sq_vec_mut" => .some(.vec_mut)
         "sq_vec_own" => .some(.vec_own)
@@ -2040,6 +2042,12 @@ fn Lower.known(mut self, w: Way, o: i64, args: Vec(i64), to: i64) !alloc !panic 
             self.put(.compare(.ne, some, v, zero))
             let more = self.op_int(.shl, some, 5, -1)
             self.op(.add, v, more, to)
+        }
+        .at => {
+            let i = self.value(args[0], -1)
+            let n = self.value(args[1], -1)
+            self.bounds(i, n, args[2])
+            self.move(i, to)
         }
         .vec_at => {
             let v = self.first(args[0], args[1])

@@ -13,7 +13,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 SQUIDC = os.environ.get("SQUIDC", str(HERE.parent / "zig-out/bin/squidc"))
 if os.path.dirname(SQUIDC): SQUIDC = os.path.abspath(SQUIDC)
 TARGET = os.environ.get("SQUID_TARGET", "")
-I, B, S, O, R, V = "i64", "bool", "str", "Option(i64)", "Result(i64, str)", "Vec(i64)"
+I, B, S, O, R, V, A = "i64", "bool", "str", "Option(i64)", "Result(i64, str)", "Vec(i64)", "[i64; 2]"
 
 PRELUDE = """fn say(text: str) !io { print(text) }
 fn seen<T: Show>(label: str, x: T) !io !alloc -> T {
@@ -21,6 +21,8 @@ fn seen<T: Show>(label: str, x: T) !io !alloc -> T {
     x
 }
 fn text<T: Show>(x: T) !alloc -> str { "${x}" }
+fn two(a: [i64; 2]) -> [i64; 2] { a }
+fn at(i: i64) -> i64 { i }
 fn good(x: i64) -> Result(i64, str) { .ok(x) }
 fn bad() -> Result(i64, str) { .err("e") }
 struct Node { s: str, children: Vec(Node) }
@@ -177,21 +179,29 @@ class Gen:
             return f"{self.tight(a)}?", run
         return self.own(t, sub)
 
+    def near(self, a, fa):
+        """An index into an array of two, mostly a good one."""
+        if self.r.random() < 0.2: return f"at({a})", fa
+        return f"at({a} % 2)", lambda env: (lambda x: abs(x) % 2 * (1 if x >= 0 else -1))(fa(env))
+
     def tight(self, a): return a if a[0] in "_s" and " " not in a.split("(")[0] else f"({a})"
 
     def own(self, t, sub):
         r = self.r
         if t == I:
-            op = r.choice(["+", "-", "*", "%", "index", "len"])
+            op = r.choice(["+", "-", "*", "%", "index", "index", "len"])
             if op == "index":
-                (a, fa), (b, fb) = sub(V), sub(I)
+                t2 = r.choice([V, A])
+                (a, fa), (b, fb) = sub(t2), sub(I)
+                # The compiler refuses a number that is too large for an array.
+                if t2 == A: b, fb = self.near(b, fb)
                 def run(env):
                     xs, i = fa(env), fb(env)
                     if not 0 <= i < len(xs): raise Trap
                     return xs[i]
                 return f"{self.tight(a)}[{b}]", run
             if op == "len":
-                a, fa = sub(r.choice([V, S]))
+                a, fa = sub(r.choice([V, S, A]))
                 return f"{self.tight(a)}.len()", lambda env: len(fa(env))
             (a, fa), (b, fb) = sub(I), sub(I)
             if op == "%":
@@ -214,12 +224,12 @@ class Gen:
             if op in ("&&", "||"):
                 (a, fa), (b, fb) = sub(B), sub(B)
                 return f"({a} {op} {b})", (lambda env: fa(env) and fb(env)) if op == "&&" else (lambda env: fa(env) or fb(env))
-            t2 = S if op == "s==" else I if op == "<" else r.choice([I, O, V, B])
+            t2 = S if op == "s==" else I if op == "<" else r.choice([I, O, V, B, A])
             (a, fa), (b, fb) = sub(t2), sub(t2)
             if op == "<": return f"({a} < {b})", lambda env: fa(env) < fb(env)
             return f"({a} == {b})", lambda env: fa(env) == fb(env)
         if t == S:
-            t2 = r.choice([I, S, O, B, V])
+            t2 = r.choice([I, S, O, B, V, A])
             (a, fa), (b, fb) = sub(S), sub(t2)
             if r.random() < 0.5 and t2 == S:
                 return f"({a} + {b})", lambda env: fa(env) + fb(env)
@@ -229,6 +239,12 @@ class Gen:
         if t == V:
             xs = [sub(I) for _ in range(r.randint(1, 3))]
             return "[" + ", ".join(a for a, _ in xs) + "]", lambda env: [f(env) for _, f in xs]
+        if t == A:
+            if r.random() < 0.3:
+                a, fa = sub(I)
+                return f"two([{a}; 2])", lambda env: [fa(env)] * 2
+            (a, fa), (b, fb) = sub(I), sub(I)
+            return f"two([{a}, {b}])", lambda env: [fa(env), fb(env)]
         a, fa = sub(I)
         tag = "some" if t == O else "ok"
         return f"{'Option.some' if t == O else 'good'}({a})", lambda env: (tag, fa(env))
@@ -251,6 +267,9 @@ class Gen:
         if t == V:
             xs = [r.randint(0, 5) for _ in range(r.randint(1, 3))]
             return show(xs), lambda env: list(xs)
+        if t == A:
+            xs = [r.randint(0, 5) for _ in range(2)]
+            return f"two({show(xs)})", lambda env: list(xs)
         if t == O:
             if r.random() < 0.5: return "nothing()", lambda env: ("none",)
             n = r.randint(0, 5)
@@ -331,7 +350,7 @@ class Gen:
 
     def statement(self, scope, depth, ctx, may_end):
         r = self.r
-        kinds = ["let", "let", "assign", "say", "if", "while", "for", "each", "match", "iflet", "letelse", "push"]
+        kinds = ["let", "let", "assign", "say", "if", "while", "for", "each", "match", "iflet", "letelse", "push", "put"]
         if not ctx["defer"]: kinds += ["defer"]
         if may_end and not ctx["defer"]: kinds += ["return"] + (["break", "continue"] * 2 if ctx["loop"] else [])
         kind = r.choice(kinds)
@@ -358,6 +377,21 @@ class Gen:
                     if len(env[v]) < 6: env[v] = env[v] + [x]
                 w = self.name()
                 return f"let {w} = {a}\nif {v}.len() < 6 {{ {v}.push({w}) }}", run, False
+        if kind == "put":
+            mine = [v for v, t in scope if v in ctx["lets"] and t == A]
+            v, start = r.choice(mine) if mine else self.name(), None
+            if not mine:
+                c, start = ex(A)
+                scope.append((v, A))
+                ctx["lets"].add(v)
+            (a, fa), (b, fb), more = self.near(*ex(I)), ex(I), r.random() < 0.5
+            def run(env):
+                if start: env[v] = start(env)
+                i, x = fa(env), fb(env)
+                if not 0 <= i < 2: raise Trap
+                env[v] = [(y + x if more else x) if k == i else y for k, y in enumerate(env[v])]
+                self.out.append(show(env[v]))
+            return (f"let {v}: {A} = {c}\n" if start else "") + f"{v}[{a}] {'+=' if more else '='} {b}\nsay(\"${{{v}}}\")", run, False
         if kind == "if":
             c, fc = ex(B)
             a, fa, ea = self.block(None, scope, depth - 1, ctx, True)
@@ -403,7 +437,7 @@ class Gen:
                 b, fb = ex(I)
                 return f"for {k} in {n}..{b} invariant {k} >= {n} {a}", (lambda env: loop(env, range(n, fb(env)))), False
             if kind == "each":
-                b, fb = ex(V)
+                b, fb = ex(r.choice([V, A]))
                 return f"for {k} in {b} {a}", (lambda env: loop(env, list(fb(env)))), False
             # The count is stepped in the condition, so that `continue` cannot skip it.
             n = r.randint(1, 3)
@@ -433,7 +467,7 @@ class Gen:
         if kind == "say":
             a, fa = ex(S)
             return f"say({a})", (lambda env: self.out.append(fa(env))), False
-        t = r.choice([I, B, S, O, R, V])
+        t = r.choice([I, B, S, O, R, V, A])
         v = self.name()
         a, fa = ex(t)
         def run(env): env[v] = fa(env)
@@ -452,9 +486,9 @@ class Gen:
 
     def function(self, i):
         r = self.r
-        params = [r.choice([I, B, S, O, V]) for _ in range(r.randint(0, 3))]
+        params = [r.choice([I, B, S, O, V, A]) for _ in range(r.randint(0, 3))]
         names = [self.name() for _ in params]
-        ret = r.choice([I, B, S, O, R, V, O, R])
+        ret = r.choice([I, B, S, O, R, V, O, R, A])
         ctx = {"ret": ret, "loop": False, "defer": False, "lets": set()}
         text, run, _ = self.block(ret, list(zip(names, params)), 4, ctx, False)
         def call(args):
@@ -479,7 +513,7 @@ class Gen:
                          ".none" if n % 2 == 0 else f".some({2 * (len(x) + 1) + n})"])
         self.out.extend(f"{x}{i}!" for i in range(n))
         text += "fn main() !io !alloc {\nownership(" + x + ")\n" + "\n".join(l[0] for l in lines) + "\n}\n"
-        ty = self.r.choice([I, B, S, O, R, V])
+        ty = self.r.choice([I, B, S, O, R, V, A])
         text += f'test "short circuit" (xs: Vec({ty}), i: i64) requires i >= 0 {{ assert(i >= xs.len() || xs[i] == xs[i]) }}\n'
         code = 0
         try:
@@ -505,7 +539,10 @@ def one(seed, tmp):
         try: p = subprocess.run(cmd, cwd=f.parent, capture_output=True, text=True, timeout=120, env=env, errors="replace")
         except subprocess.TimeoutExpired: return seed, "FAIL", "it hangs"
         if p.returncode != code or p.stdout != want: break
-    else: return seed, "trap" if code else "ok", ""
+    else:
+        if seed % 4 or TARGET: return seed, "trap" if code else "ok", ""
+        p = subprocess.run([SQUIDC, "test", f.name], cwd=f.parent, capture_output=True, text=True, timeout=120, env=env, errors="replace")
+        return (seed, "FAIL", p.stdout[-1500:] + p.stderr[-1500:]) if p.returncode else (seed, "trap" if code else "ok", "")
     got, wanted = p.stdout.splitlines(), want.splitlines()
     at = next((i for i, (a, b) in enumerate(zip(got, wanted)) if a != b), min(len(got), len(wanted)))
     return seed, "FAIL", f"exit {p.returncode}, wanted {code}; line {at + 1}: {got[at:at + 1]} instead of {wanted[at:at + 1]}\n{p.stderr[:1500]}"

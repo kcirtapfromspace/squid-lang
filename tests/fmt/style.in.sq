@@ -48,3 +48,15 @@ invariant i>n
         [ .. ] => 0
     }
 }
+
+const   N=4
+
+struct Board{ a:[ i64;N ],b : [[u8 ;2]; 3]  }
+
+fn boards(a:[i64;4])->[ i64 ;4 ]{ same< [i64;4] >(a) }
+
+fn cells() {
+ let x=[ 0 ; 4 ]
+ let y : [[ i64;2 ];2] = [ [1,2],[3,4] ]
+ let b = x[0]<x[1] && x[2]>(3)
+}

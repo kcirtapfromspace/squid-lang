@@ -99,6 +99,7 @@ pub const TypeExpr = struct {
     kind: union(enum) {
         named: struct { module: ?Name, name: Name, args: []const *const TypeExpr },
         fn_: struct { params: []const FnTypeParam, effects: []const Effect, ret: ?*const TypeExpr },
+        array: struct { elem: *const TypeExpr, len: *const Expr },
     },
 };
 
@@ -204,6 +205,8 @@ pub const Expr = struct {
         dot: struct { name: Name, args: ?[]const Arg },
         struct_lit: struct { path: *const Expr, fields: []const FieldInit },
         vec_lit: []const *const Expr,
+        /// `[value; len]`
+        repeat: struct { value: *const Expr, len: *const Expr },
         lambda: Lambda,
         neg: *const Expr,
         not: *const Expr,
