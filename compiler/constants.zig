@@ -41,10 +41,40 @@ pub const Whole = struct { value: i64, ty: Type };
 /// The value of a constant that is made of whole numbers and other constants, exactly as the program would work it out.
 /// Null is no mistake yet: perhaps the program stops there, or this here does not know how.
 pub fn known(s: *Sema, id: u32) ?Whole {
-    const k = s.consts.items[id];
-    if (k.known) |x| return x;
+    if (s.consts.items[id].known) |x| return x;
     // One that needs itself has no value.
     s.consts.items[id].known = @as(?Whole, null);
+    // A chain of constants may be longer than the stack is deep, so what one needs comes before it.
+    var open: std.ArrayList(u32) = .empty;
+    open.append(s.arena, id) catch @panic("out of memory");
+    while (open.items.len > 0) {
+        const at = open.items[open.items.len - 1];
+        const k = s.consts.items[at];
+        if (waits(s, k.module, k.decl.kind.const_.value)) |next| {
+            s.consts.items[next].known = @as(?Whole, null);
+            open.append(s.arena, next) catch @panic("out of memory");
+            continue;
+        }
+        s.consts.items[at].known = @as(?Whole, valueOf(s, at));
+        _ = open.pop();
+    }
+    return s.consts.items[id].known.?;
+}
+
+/// The first constant in the expression that nobody has looked at yet.
+fn waits(s: *Sema, m: u32, e: *const ast.Expr) ?u32 {
+    switch (e.kind) {
+        .neg => |x| return waits(s, m, x),
+        .binary => |b| return waits(s, m, b.lhs) orelse waits(s, m, b.rhs),
+        else => {
+            const id = named(s, m, e) orelse return null;
+            return if (s.consts.items[id].known == null) id else null;
+        },
+    }
+}
+
+fn valueOf(s: *Sema, id: u32) ?Whole {
+    const k = s.consts.items[id];
     const d = k.decl.kind.const_;
     var want: Type = .hole;
     if (d.ty) |t| {
@@ -52,9 +82,7 @@ pub fn known(s: *Sema, id: u32) ?Whole {
         want = types.primitives.get(t.kind.named.name.text) orelse return null;
         if (!want.isInt()) return null;
     }
-    const x = whole(s, k.module, d.value, want) orelse return null;
-    s.consts.items[id].known = @as(?Whole, x);
-    return x;
+    return whole(s, k.module, d.value, want);
 }
 
 /// The value of an expression that is a number or such a constant.

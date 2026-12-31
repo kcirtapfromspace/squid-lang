@@ -45,10 +45,41 @@ fn needs_itself(mut s: sema.Sema, id: i64) !alloc !panic -> bool {
 /// The value of a constant that is made of whole numbers and other constants, exactly as the program would work it out.
 /// None is no mistake yet: perhaps the program stops there, or this here does not know how.
 pub fn known(mut s: sema.Sema, id: i64) !alloc -> Option(sema.Whole) {
-    let k = s.consts[id]
-    if let .some(x) = k.known { return x }
+    if let .some(x) = s.consts[id].known { return x }
     // One that needs itself has no value.
     s.consts[id].known = .some(.none)
+    // A chain of constants may be longer than the stack is deep, so what one needs comes before it.
+    let open = [id]
+    while let .some(at) = open.last() {
+        let k = s.consts[at]
+        if let .constant(d) = k.decl.kind && let .some(next) = waits(s, k.module, d.value) {
+            s.consts[next].known = .some(.none)
+            open.push(next)
+            continue
+        }
+        s.consts[at].known = .some(value_of(mut s, at))
+        let _ = open.pop()
+    }
+    s.consts[id].known ?? .none
+}
+
+/// The first constant in the expression that nobody has looked at yet.
+fn waits(s: sema.Sema, m: i64, e: tree.Expr) -> Option(i64) {
+    match e.kind {
+        .neg(x) => waits(s, m, x)
+        .binary(_, _, lhs, rhs) => {
+            let first = waits(s, m, lhs)
+            if first.is_some() { first } else { waits(s, m, rhs) }
+        }
+        _ => {
+            let id = named(s, m, e)?
+            if s.consts[id].known.is_none() { .some(id) } else { .none }
+        }
+    }
+}
+
+fn value_of(mut s: sema.Sema, id: i64) !alloc -> Option(sema.Whole) {
+    let k = s.consts[id]
     let .constant(d) = k.decl.kind else { return .none }
     let want = types.HOLE
     if let .some(t) = d.ty {
@@ -57,9 +88,7 @@ pub fn known(mut s: sema.Sema, id: i64) !alloc -> Option(sema.Whole) {
         want = types.primitive(n.name.text)?
         if !types.is_int(want) { return .none }
     }
-    let x = whole(mut s, k.module, d.value, want)?
-    s.consts[id].known = .some(.some(x))
-    .some(x)
+    whole(mut s, k.module, d.value, want)
 }
 
 /// The value of an expression that is a number or such a constant.
