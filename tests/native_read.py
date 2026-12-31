@@ -10,7 +10,7 @@ unchanged, with this file standing in for `squidc`.
 SQUIDC       the compiler that makes the C; the one in Squid
 NATIVE_STEP  `k` for the tree, `ir` for what `native_lower.sq` makes of it, also as C
 """
-import argparse, concurrent.futures as cf, hashlib, json, os, pathlib, re, shutil, subprocess, sys, tempfile, time
+import argparse, concurrent.futures as cf, hashlib, json, os, pathlib, random, re, shutil, subprocess, sys, tempfile, time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 WORK = pathlib.Path(os.environ.get("NATIVE_WORK", ROOT / ".cache/native_read"))
@@ -31,7 +31,7 @@ import "./native_read" as k
 
 fn main() !env !fs !io !alloc !panic !proc {
     let args = env.args()
-    if args[0] == "layouts" { return print(print_.layouts(k.read("// types\n"))) }
+    if args[0] == "runtime" { return print(k.RUNTIME + k.arithmetic()) }
     let text = fs.read_text(args[1]).unwrap()
     let at = text.find("\n// types\n").unwrap()
     let u = k.read(text[at..])
@@ -39,6 +39,7 @@ fn main() !env !fs !io !alloc !panic !proc {
     for i, r in u.refused { print("${if i > 0 { "," } else { "" }}\"${r.name}: ${r.why.replace("\\", "/").replace("\"", "'").replace("\t", " ")}\"") }
     print("]}")
     if u.refused.len() > 0 { proc.exit(9) }
+    if args[0] == "layouts" { return fs.write_text(args[2], print_.layouts(u)).unwrap() }
     let c = ""
     if args[0] == "ir" {
         let m = match lower.lower(u) {
@@ -409,6 +410,47 @@ def three_ways(name, text, folder):
     return wrong, outs[0]
 
 
+def layouts(jobs):
+    """Whether the C compiler agrees with the sizes and offsets of every struct, and with what the reader knows of the runtime."""
+    names = sorted(p.stem for p in (ROOT / "compiler/lib/std").glob("*.sq") if p.stem != "core")
+    sources = [("test", ROOT / f"compiler/lib/std/{n}.sq") for n in names] + [("build", p) for p in sorted((ROOT / "tests/run").glob("*.sq"))]
+    lines = run(TOOL, "runtime").stdout.splitlines()
+    known = [re.sub(r"_Thread_local ", "", l.strip()) for l in lines if l.strip().endswith(";") and not re.match(r"\s*(typedef|struct|enum|\}|[a-z].*\[\])", l) and not l.startswith("     ")]
+    known = [l for l in known if re.match(r"(_Noreturn |const |struct )?\w[\w ]*[ *]+(sq\w+)\b", l)]
+    word = lambda l: re.search(r"\b(sqx?_\w+)", l)[1]
+    seen, bad, count = set(), [], 0
+
+    def one(i):
+        how, path = sources[i]
+        folder = WORK / "tmp" / f"layouts{i}"
+        folder.mkdir(parents=True, exist_ok=True)
+        c, more = folder / "a.c", folder / "more.c"
+        p = run(REAL, how, "--emit-c", path, "-o", c, env=dict(os.environ, SQUID_CACHE=str(WORK / "cache")))
+        if p.returncode: return [f"{path.name}: {p.stderr[:300]}"], set(), 0
+        p = run(TOOL, "layouts", c, more)
+        if p.returncode: return [f"{path.name}: {p.stdout[:300]}{p.stderr[:300]}"], set(), 0
+        text, asserts = c.read_text(errors="surrogateescape"), more.read_text()
+        before = text[: text.index("\n// types\n")]
+        # Those of `SQ_ARITH` and its kind have no name of their own in the text.
+        here = [l for l in known if re.search(rf"\b{word(l)}\b", before) or re.match(r"sq_(add|sub|mul|div|rem|neg|shl|shr|to)_[iu]\d+|sqx_f64_", word(l))]
+        tags = "".join(f"typedef struct {t} {t};\n" for t in re.findall(r"^struct (\w+) \{", text[len(before):], re.M))
+        again = "".join((l if "(" in l else "extern " + ("_Thread_local " if word(l) == "sq_site" else "") + l) + "\n" for l in here)
+        c.write_text(text + "\n" + tags + again + asserts, errors="surrogateescape")
+        p = run("cc", "-std=gnu17", "-w", "-fsyntax-only", c)
+        shutil.rmtree(folder)
+        return [f"{path.name}: {p.stderr[:1500]}"] if p.returncode else [], {word(l) for l in here}, asserts.count("\n")
+    with cf.ThreadPoolExecutor(jobs) as pool:
+        for wrong, names_, n in pool.map(one, range(len(sources))):
+            bad += wrong
+            seen |= names_
+            count += n
+    missing = sorted({word(l) for l in known} - seen)
+    print(f"{'FAIL' if bad or missing else 'ok  '} layouts: {count} sizes and offsets in {len(sources)} programs, {len(seen)} of {len(known)} functions and variables of the runtime declared alike, {len(bad)} bad")
+    if missing: print("    never met: " + " ".join(missing))
+    print("\n".join("    " + b.replace("\n", "\n    ") for b in bad[:8]), end="\n" if bad else "")
+    return not bad and not missing
+
+
 def rows(jobs):
     """The rows above: the same as the C itself, the trap that is due, and a refusal where one is due."""
     bad = []
@@ -431,6 +473,206 @@ def rows(jobs):
     print(f"{'FAIL' if bad else 'ok  '} rows: {len(ROWS)} programs in C of the kind that codegen writes, {len(REFUSED)} that must be refused, {len(bad)} bad")
     print("\n".join("    " + b.replace("\n", "\n    ") for b in bad[:8]), end="\n" if bad else "")
     return not bad
+
+class Mixed:
+    """A random program in that C: structs of every shape, in registers and in memory, moved in every way there is.
+
+    It prints a number made of every field after each step. Nothing in it is undefined, and nothing depends on an order
+    that C leaves open."""
+    INTS = {"bool": 1, "int8_t": 8, "int16_t": 16, "int32_t": 32, "int64_t": 64, "uint8_t": 8, "uint16_t": 16, "uint32_t": 32, "uint64_t": 64}
+
+    def __init__(self, seed):
+        self.r = random.Random(seed)
+        self.types, self.leaves, self.heads, self.bodies, self.n = [], {}, [], [], 0
+        for i in range(self.r.randint(3, 7)): self.struct(i)
+        self.names = [t for t, _ in self.types]
+
+    def scalar(self): return self.r.choice([*self.INTS, "double", "int32_t", "int64_t", "uint8_t"])
+
+    def struct(self, i):
+        name, leaves = f"T{i}", []
+        def field(at):
+            old = [t for t, _ in self.types]
+            if old and self.r.random() < 0.35:
+                t = self.r.choice(old)
+                if len(self.leaves[t]) < 9:
+                    leaves.extend((f"{at}.{p}", u) for p, u in self.leaves[t])
+                    return t
+            t = self.scalar()
+            leaves.append((at, t))
+            return t
+        if self.r.random() < 0.35:
+            # Only the first variant is ever looked at, so the others are there for the layout.
+            both = f"struct {{ {field('u.v0.p0')} p0; {field('u.v0.p1')} p1; }} v0;"
+            keep = list(leaves)
+            both += f" struct {{ {field('u.v1.p0')} p0; }} v1;"
+            leaves[:] = [("tag", "int32_t"), *keep]
+            text = f"typedef struct {{ int32_t tag; union {{ {both} }} u; }} {name};"
+        else:
+            text = f"typedef struct {{ {' '.join(f'{field(f_)} {f_};' for f_ in (f'f{k}' for k in range(self.r.randint(1, 5))))} }} {name};"
+        self.types.append((name, text))
+        self.leaves[name] = leaves
+
+    def number(self, t, vars_, deep=0):
+        """An expression of type `t`."""
+        r = self.r
+        if t == "double":
+            k = r.random()
+            if deep > 2 or k < 0.3: return r.choice(["(0x0.0p0)", "(0x1.8p1)", "(-(0x1.0p-1))", "(0x1.0p60)"])
+            if k < 0.6:
+                x = self.read("double", vars_)
+                if x: return x
+            if k < 0.8: return f"((double)({self.number(r.choice(['int32_t', 'uint8_t', 'int64_t', 'uint64_t']), vars_, deep + 1)}))"
+            return f"({self.number(t, vars_, deep + 1)} {r.choice('+-*')} {self.number(t, vars_, deep + 1)})"
+        if t == "bool":
+            u = r.choice(["int32_t", "uint8_t", "int64_t", "uint64_t", "double", "int8_t"])
+            k = r.random()
+            if deep < 3 and k < 0.2: return f"({self.number('bool', vars_, deep + 1)} {r.choice(['&&', '||', '=='])} {self.number('bool', vars_, deep + 1)})"
+            if deep < 3 and k < 0.3: return f"(!{self.number('bool', vars_, deep + 1)})"
+            if deep < 3: return f"({self.number(u, vars_, deep + 1)} {r.choice(['<', '<=', '==', '!=', '>', '>='])} {self.number(u, vars_, deep + 1)})"
+            return r.choice(["true", "false"])
+        bits = self.INTS[t]
+        sign = not t.startswith("u")
+        k = r.random()
+        if deep > 2 or k < 0.2:
+            v = r.choice([0, 1, 2, 7, (1 << (bits - 1)) - 1, r.getrandbits(bits - 1), -1 if sign else (1 << bits) - 1, -(1 << (bits - 1)) if sign and bits < 64 else 3])
+            return f"(({t}){v}{'LL' if v < 0 else '' if sign else 'ULL'})"
+        if k < 0.55:
+            x = self.read(t, vars_)
+            if x: return x
+        if k < 0.75:
+            u = r.choice([x for x in self.INTS])
+            return f"({t})({self.number(u, vars_, deep + 1)})"
+        if k < 0.8: return f"({self.number('bool', vars_, deep + 1)} ? {self.number(t, vars_, deep + 1)} : {self.number(t, vars_, deep + 1)})"
+        if k < 0.85: return f"({t})(~{self.number(t, vars_, deep + 1)})"
+        if k < 0.9:
+            # Never by zero, and never the smallest number by -1.
+            return f"({t})({self.number(t, vars_, deep + 1)} {r.choice('/%')} (({t}){r.randint(1, 100)}))"
+        if k < 0.95:
+            wide = "uint64_t" if bits == 64 else "uint32_t"
+            return f"({t})({self.number(wide, vars_, deep + 1)} {r.choice(['<<', '>>'])} {r.randint(0, bits - 1)})"
+        # Unsigned and wide enough, so that nothing overflows as C sees it.
+        wide = "uint64_t" if bits == 64 else "uint32_t"
+        return f"({t})(({wide})({self.number(t, vars_, deep + 1)}) {r.choice('+-*&|^')} ({wide})({self.number(t, vars_, deep + 1)}))"
+
+    def read(self, t, vars_):
+        all_ = [f"{v}.{p}" for v, vt in vars_ for p, u in self.leaves.get(vt, []) if u == t] + [v for v, vt in vars_ if vt == t]
+        return self.r.choice(all_) if all_ else ""
+
+    def built(self, t, vars_):
+        """`(T){ ... }` with some of its fields."""
+        parts = [(p, u) for p, u in self.leaves[t] if self.r.random() < 0.8]
+        return f"(({t}){{ {', '.join(f'.{p} = {self.number(u, vars_, 2)}' for p, u in parts)} }})" if parts else f"(({t}){{0}})"
+
+    def whole(self, t, vars_, calls=True):
+        r = self.r
+        same = [v for v, vt in vars_ if vt == t]
+        inner = [f"{v}.{p}" for v, vt in vars_ for p, u in self.parts(vt) if u == t]
+        k = r.random()
+        if same and k < 0.3: return r.choice(same)
+        if inner and k < 0.4: return r.choice(inner)
+        if calls and self.funcs and k < 0.75:
+            fs = [f for f in self.funcs if f[1] == t]
+            if fs: return self.called(r.choice(fs), vars_)
+        return self.built(t, vars_)
+
+    def parts(self, t):
+        """The structs that lie directly or further down in a struct."""
+        out = []
+        text = dict(self.types).get(t, "")
+        for u, f in re.findall(r"\b(T\d+) (f\d+);", text): out += [(f, u), *((f"{f}.{p}", w) for p, w in self.parts(u))]
+        for u, f in re.findall(r"v0;|(T\d+) (p\d)(?=;.*\} v0;)", text):
+            if u: out += [(f"u.v0.{f}", u), *((f"u.v0.{f}.{p}", w) for p, w in self.parts(u))]
+        return out
+
+    def called(self, f, vars_):
+        name, _, ps = f
+        return f"{name}({', '.join(self.whole(p, vars_, False) if p in self.leaves else self.number(p, vars_, 1) for p in ps)})"
+
+    def step(self, vars_, deep=0):
+        r = self.r
+        structs = [(v, t) for v, t in vars_ if t in self.leaves and not v.startswith("(")]
+        k = r.random()
+        v, t = r.choice(structs)
+        if k < 0.3: return f"{v} = {self.whole(t, vars_)};"
+        if k < 0.55:
+            p, u = r.choice(self.leaves[t])
+            return f"{v}.{p} = {self.number(u, vars_)};"
+        if k < 0.62:
+            ps = self.parts(t)
+            if ps:
+                p, u = r.choice(ps)
+                return f"{v}.{p} = {self.whole(u, vars_)};"
+        if k < 0.67: return f"memset(&{v}, 0, sizeof {v});"
+        if k < 0.75 and self.changers.get(t): return f"{r.choice(self.changers[t])}(&{v}, {self.number('int64_t', vars_, 1)});"
+        if k < 0.8:
+            self.n += 1
+            p, u = r.choice(self.leaves[t])
+            return f"{{ {t} *q{self.n} = (&{v}); (*q{self.n}).{p} = {self.number(u, vars_, 1)}; }}"
+        if deep < 2 and k < 0.9: return f"if ({self.number('bool', vars_)}) {{ {self.step(vars_, deep + 1)} }} else {{ {self.step(vars_, deep + 1)} }}"
+        if deep < 2 and k < 0.95:
+            self.n += 1
+            i = f"i{self.n}"
+            inside = [*vars_, (i, "int64_t")]
+            stop = f"if ({self.number('bool', inside, 1)}) {{ {r.choice(['break', 'continue'])}; }} " if r.random() < 0.5 else ""
+            return f"for (int64_t {i} = 0; {i} < ((int64_t){r.randint(1, 4)}); {i}++) {{ {self.step(inside, deep + 1)} {stop}{self.step(inside, deep + 1)} }}"
+        if deep < 2:
+            self.n += 1
+            u = r.choice(self.names)
+            w = f"w{self.n}"
+            return f"{{ {u} {w} = {self.whole(u, vars_)}; {self.step([*vars_, (w, u)], deep + 1)} {self.step([*vars_, (w, u)], deep + 1)} {v}.{self.leaves[t][0][0]} = {self.number(self.leaves[t][0][1], [(w, u)], 1)}; }}"
+        return f"say({self.number('int64_t', vars_)});"
+
+    def program(self):
+        self.funcs, self.changers, protos, bodies = [], {}, [], []
+        for t in self.names:
+            text = "uint64_t h = ((uint64_t)17ULL); "
+            for p, u in self.leaves[t]:
+                x = f"sqx_f64_to_bits(x.{p})" if u == "double" else f"(uint64_t)x.{p}"
+                text += f"h = (h * ((uint64_t)1099511628211ULL)) ^ {x}; "
+            protos.append(f"static SQ_BY_VALUE uint64_t hash_{t}({t});")
+            bodies.append(f"static SQ_BY_VALUE uint64_t hash_{t}({t} x) {{ {text}return h; }}")
+        for i in range(self.r.randint(3, 8)):
+            t = self.r.choice(self.names)
+            ps = [self.r.choice([*self.names, *self.names, self.scalar()]) for _ in range(self.r.randint(1, 5))]
+            vars_ = [(f"a{k}", p) for k, p in enumerate(ps)] + [("x", t)]
+            steps = " ".join(self.step(vars_) for _ in range(self.r.randint(1, 4)))
+            protos.append(f"static SQ_BY_VALUE {t} f{i}({', '.join(ps)});")
+            bodies.append(f"static SQ_BY_VALUE {t} f{i}({', '.join(f'{p} a{k}' for k, p in enumerate(ps))}) {{ {t} x = {self.whole(t, vars_[:-1])}; {steps} return {self.whole(t, vars_)}; }}")
+            self.funcs.append((f"f{i}", t, ps))
+        for i, t in enumerate(self.names):
+            vars_ = [("(*x)", t), ("n", "int64_t")]
+            p, u = self.r.choice(self.leaves[t])
+            protos.append(f"static void c{i}({t} *, int64_t);")
+            bodies.append(f"static void c{i}({t} *x, int64_t n) {{ (*x).{p} = {self.number(u, vars_)}; (*x) = {self.whole(t, vars_)}; }}")
+            self.changers[t] = [f"c{i}"]
+        vars_ = [(f"v{k}", t) for k, t in enumerate(self.names)] + [("n", "int64_t"), ("d", "double"), ("b", "uint8_t")]
+        main = "".join(f"{t} v{k} = {self.built(t, [])};\n" for k, t in enumerate(self.names)) + "int64_t n = ((int64_t)3); double d = (0x1.4p2); uint8_t b = ((uint8_t)200ULL);\n"
+        # A union is one variant at a time: the others are only written over.
+        for _ in range(self.r.randint(10, 25)):
+            main += self.step(vars_) + "\n" + "".join(f"say_u(hash_{t}(v{k})); " for k, t in enumerate(self.names)) + "\n"
+        head = "\n// types\n" + "".join(t + "\n" for _, t in self.types) + "// constants and descriptions\n// functions\nstatic void say(int64_t);\nstatic void say_u(uint64_t);\n" + "\n".join(protos)
+        say = "".join(f"static void {n}({t} x) {{ SqLine t1; t1.len = 0; t1.locked = false; sqx_line_{k}(&t1, x); sqx_line_end(&t1); }}\n" for n, t, k in (("say", "int64_t", "i64"), ("say_u", "uint64_t", "u64")))
+        return frame(head + "\n// bodies\n", say + "\n".join(bodies) + f"\nstatic void row(void) {{\n{main}}}\n", "    row();\n")
+
+
+def mixed(jobs, count, first):
+    """Random programs of the class above, the same after each way."""
+    with tempfile.TemporaryDirectory(dir=WORK / "tmp") as folder, cf.ThreadPoolExecutor(jobs) as pool:
+        def one(seed):
+            text = Mixed(seed).program()
+            wrong, said = three_ways(f"mixed{seed}", text, folder)
+            if wrong: (WORK / f"mixed{seed}.c").write_text(text)
+            for f in pathlib.Path(folder).glob(f"mixed{seed}[-.]*"):
+                shutil.rmtree(f) if f.is_dir() else f.unlink()
+            return wrong, said.count("\n"), "exit 0" in said
+        done = list(pool.map(one, range(first, first + count)))
+    bad = [w for d in done for w in d[0]]
+    odd = sum(not d[2] for d in done if not d[0])
+    print(f"{'FAIL' if bad or odd else 'ok  '} mixed: {count} random programs in that C, {sum(d[1] for d in done)} lines of numbers, {len(bad)} bad, {odd} that stop by themselves")
+    print("\n".join("    " + b.replace("\n", "\n    ") for b in bad[:6]), end="\n" if bad else "")
+    return not bad and not odd
+
 
 def summary(start):
     """How many functions went through, and why others did not."""
@@ -469,8 +711,8 @@ def main():
     LOG.touch()
     start = len(LOG.read_text().splitlines())
     (WORK / "tmp").mkdir(parents=True, exist_ok=True)
-    own = {"rows": lambda: rows(o.jobs)}
-    good = [own[name]() if name in own else suite(name, o.jobs, [o.count, o.seed]) for name in (o.parts or ["rows", "run", "std", "docs", "fuzz", "flow"])]
+    own = {"rows": lambda: rows(o.jobs), "layouts": lambda: layouts(o.jobs), "mixed": lambda: mixed(o.jobs, int(o.count), int(o.seed))}
+    good = [own[name]() if name in own else suite(name, o.jobs, [o.count, o.seed]) for name in (o.parts or ["layouts", "rows", "mixed", "run", "std", "docs", "fuzz", "flow"])]
     good.append(summary(start))
     sys.exit(not all(good))
 

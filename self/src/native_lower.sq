@@ -10,8 +10,8 @@ import "./native_read" as k
 enum Spot {
     nowhere
     reg(i64)
-    /// A struct in one or two registers (the second is -1), from so many bytes on.
-    words(i64, i64, i64)
+    /// A struct in one or two registers (else the second is -1), from so many bytes on, and how many the whole one has.
+    words(i64, i64, i64, i64)
     /// A slot, or what a register points at, and an offset.
     slot(i64, i64)
     behind(i64, i64)
@@ -511,7 +511,7 @@ fn Lower.param(mut self, i: i64, ty: i64) !alloc -> ir.Pass {
     let b = if size > 8 { self.reg(.word) } else { -1 }
     self.home[a] = true
     if b >= 0 { self.home[b] = true }
-    let here: Spot = if self.u.is_wide(ty) { .words(a, b, 0) } else { .reg(a) }
+    let here: Spot = if self.u.is_wide(ty) { .words(a, b, 0, size) } else { .reg(a) }
     self.spots[i] = here
     if kept {
         self.spots[i] = .slot(self.room(size, self.u.aligns[ty], true, false), 0)
@@ -554,7 +554,7 @@ fn Lower.all(mut self, list: Vec(k.Stmt)) !alloc !panic {
                 // Something the C compiler cannot see either may say whether it has been written, so the check cannot.
                 let sure = i + 1 < list.len() && filled(self.f, list[i + 1], l) == 1
                 if !sure { match self.spots[l] {
-                    .reg(_) | .words(_, _, _) => self.clear(self.spots[l], self.f.locals[l].ty)
+                    .reg(_) | .words(_, _, _, _) => self.clear(self.spots[l], self.f.locals[l].ty)
                     _ => {}
                 } }
             }
@@ -581,7 +581,7 @@ fn Lower.begin(mut self, l: i64) !alloc {
             let b = if size > 8 { self.reg(.word) } else { -1 }
             self.home[a] = true
             if b >= 0 { self.home[b] = true }
-            self.spots[l] = .words(a, b, 0)
+            self.spots[l] = .words(a, b, 0, size)
             return
         }
     } else if !kept {
@@ -757,7 +757,7 @@ fn Lower.place(mut self, n: i64) !alloc !panic -> Spot {
         .at(v) => self.through(v)
         .field(p, at) => {
             match self.place(p) {
-                .words(a, b, o) => .words(a, b, o + at)
+                .words(a, b, o, all) => .words(a, b, o + at, all)
                 .slot(s, o) => .slot(s, o + at)
                 .behind(r, o) => .behind(r, o + at)
                 .named(t, o) => .named(t, o + at)
@@ -833,7 +833,7 @@ fn Lower.base(mut self, s: Spot) !alloc -> Two {
 fn Lower.load(mut self, s: Spot, ty: i64, to: i64) !alloc -> i64 {
     match s {
         .reg(r) => self.move(r, to)
-        .words(a, b, at) => {
+        .words(a, b, at, _) => {
             let w = if at < 8 { a } else { b }
             let shift = at % 8 * 8
             if ty == k.F64 {
@@ -859,7 +859,7 @@ fn Lower.load(mut self, s: Spot, ty: i64, to: i64) !alloc -> i64 {
 fn Lower.store(mut self, s: Spot, ty: i64, v: i64) !alloc {
     match s {
         .reg(r) => { let _ = self.move(v, r) }
-        .words(_, _, _at) => {
+        .words(_, _, _, _) => {
             let x = v
             let n = self.u.sizes[ty]
             if ty == k.F64 {
@@ -882,7 +882,7 @@ fn Lower.store(mut self, s: Spot, ty: i64, v: i64) !alloc {
 
 /// Puts the lowest `n` bytes of `v`, all others being zero, into a struct that lies in registers.
 fn Lower.insert(mut self, s: Spot, more: i64, n: i64, v: i64) !alloc {
-    let .words(a, b, from) = s else { return }
+    let .words(a, b, from, _) = s else { return }
     let at = from + more
     let w = if at < 8 { a } else { b }
     if n == 8 {
@@ -902,16 +902,12 @@ fn Lower.clear(mut self, s: Spot, ty: i64) !alloc {
     let n = self.u.sizes[ty]
     match s {
         .reg(r) => if ty == k.F64 { self.put(.float(r, 0.0)) } else { self.put(.int(r, 0)) }
-        .words(a, b, 0) => if n == 16 || n > 8 {
+        .words(a, b, _, all) => if n == all {
             self.put(.int(a, 0))
-            self.put(.int(b, 0))
-        } else if b < 0 { self.put(.int(a, 0)) } else {
+            if b >= 0 { self.put(.int(b, 0)) }
+        } else {
             let z = self.int(0, -1)
-            self.copy(s, .words(z, z, 0), n)
-        }
-        .words(_, _, _) => {
-            let z = self.int(0, -1)
-            self.copy(s, .words(z, z, 0), n)
+            self.copy(s, .words(z, z, 0, 16), n)
         }
         _ => {
             let rat = self.base(s)
@@ -936,14 +932,14 @@ fn plain(n: i64) -> ir.Mem { if n == 8 { .u64 } else if n == 4 { .u32 } else if 
 
 /// A struct of at most 16 bytes as one or two words. What is behind its end is zero or junk.
 fn Lower.pieces(mut self, s: Spot, size: i64) !alloc -> Two {
-    if let .words(a, b, at) = s {
+    if let .words(a, b, at, _) = s {
         if at == 0 { return Two { a, b: if size > 8 { b } else { -1 } } }
-        // Part of a larger one, so it has 8 bytes at most, and may lie across both.
+        // Part of a larger one. It may lie across both.
         if at >= 8 { return Two { a: if at == 8 { b } else { self.op_int(.shr, b, (at - 8) * 8, -1) } } }
         let low = self.op_int(.shr, a, at * 8, -1)
         if at + size <= 8 { return Two { a: low } }
         let high = self.op_int(.shl, b, 64 - at * 8, -1)
-        return Two { a: self.op(.bit_or, low, high, -1) }
+        return Two { a: self.op(.bit_or, low, high, -1), b: if size > 8 { self.op_int(.shr, b, at * 8, -1) } else { -1 } }
     }
     let rat = self.base(s)
     let r = rat.a
@@ -968,20 +964,19 @@ fn Lower.gather(mut self, r: i64, at: i64, n: i64) !alloc -> i64 {
 
 fn Lower.copy(mut self, to: Spot, from: Spot, size: i64) !alloc {
     if to == from || size == 0 { return }
-    if let .words(a, b, at) = to {
-        let xy = self.pieces(from, size)
-        let x = xy.a
-        let y = xy.b
-        if at == 0 && (size > 8 || b < 0) {
-            let _ = self.move(x, a)
-            if size > 8 { let _ = self.move(y, b) }
+    if let .words(a, b, at, all) = to {
+        let two = self.pieces(from, size)
+        if size == all {
+            let _ = self.move(two.a, a)
+            if b >= 0 { let _ = self.move(two.b, b) }
             return
         }
-        // A struct in a struct: 8 bytes at most, in pieces that do not lie across two words.
+        // A struct in a struct, in pieces that do not lie across two words.
         let done = 0
         while done < size {
-            let n = min(stride(size - done), stride(8 - (at + done) % 8))
-            let v = if done > 0 { self.op_int(.shr, x, done * 8, -1) } else { x }
+            let n = min(min(stride(size - done), stride(8 - (at + done) % 8)), stride(8 - done % 8))
+            let v = if done < 8 { two.a } else { two.b }
+            if done % 8 > 0 { v = self.op_int(.shr, v, done % 8 * 8, -1) }
             if n < 8 {
                 let d = self.reg(.word)
                 self.put(.narrow(d, v, plain(n)))
@@ -992,7 +987,7 @@ fn Lower.copy(mut self, to: Spot, from: Spot, size: i64) !alloc {
         }
         return
     }
-    if let .words(_, _, _) = from {
+    if let .words(_, _, _, _) = from {
         let xy = self.pieces(from, size)
         let x = xy.a
         let y = xy.b
@@ -1045,7 +1040,7 @@ fn Lower.wide(mut self, n: i64, to: Spot, fresh: bool) !alloc !panic -> Spot {
         .choose(c, x, y) => {
             let d = to
             if d == .nowhere {
-                d = if self.is_small(ty) { .words(self.reg(.word), if size > 8 { self.reg(.word) } else { -1 }, 0) }
+                d = if self.is_small(ty) { .words(self.reg(.word), if size > 8 { self.reg(.word) } else { -1 }, 0, size) }
                 else { .slot(self.room(size, self.u.aligns[ty], false, true), 0) }
             }
             let yes = self.block()
@@ -1068,7 +1063,7 @@ fn Lower.wide(mut self, n: i64, to: Spot, fresh: bool) !alloc !panic -> Spot {
                 let two = self.pack(parts, size)
                 let a = two.a
                 let b = two.b
-                let s: Spot = .words(a, b, 0)
+                let s: Spot = .words(a, b, 0, size)
                 if to == .nowhere { return s }
                 self.copy(to, s, size)
                 return to
@@ -1152,7 +1147,7 @@ fn Lower.own(mut self, s: Spot, n: i64) !alloc -> Spot {
         let two = self.pieces(s, size)
         let a = two.a
         let b = two.b
-        return .words(self.held(a), if b >= 0 { self.held(b) } else { -1 }, 0)
+        return .words(self.held(a), if b >= 0 { self.held(b) } else { -1 }, 0, size)
     }
     let d: Spot = .slot(self.room(size, self.u.aligns[ty], false, true), 0)
     self.copy(d, s, size)
@@ -1180,15 +1175,11 @@ fn Lower.pack(mut self, parts: Vec(Part), size: i64) !alloc -> Two {
             let b = two.b
             // Junk behind the end must not get in.
             if n < 8 { a = self.trim(a, n) } else if n > 8 && n < 16 { b = self.trim(b, n - 8) }
-            if p.at % 8 == 0 {
-                self.join(mut words, p.at, a)
-                if n > 8 { self.join(mut words, p.at + 8, b) }
-            } else {
-                self.join(mut words, p.at, a)
-                if p.at % 8 + n > 8 {
-                    let high = self.op_int(.shr, a, 64 - p.at % 8 * 8, -1)
-                    self.join(mut words, p.at / 8 * 8 + 8, high)
-                }
+            self.join(mut words, p.at, a)
+            if n > 8 { self.join(mut words, p.at + 8, b) }
+            if p.at % 8 > 0 && p.at % 8 + n > 8 {
+                let high = self.op_int(.shr, a, 64 - p.at % 8 * 8, -1)
+                self.join(mut words, p.at / 8 * 8 + 8, high)
             }
         }
     }
@@ -1561,10 +1552,10 @@ fn Lower.do_call(mut self, callee: Callee, from: i64, count: i64, ty: i64, room:
     for x in lent { let _ = self.load(.slot(x.slot, 0), x.ty, x.reg) }
     match result {
         .nothing => .nowhere
-        .word(a) => if self.u.is_wide(ty) { .words(a, -1, 0) } else { .reg(a) }
+        .word(a) => if self.u.is_wide(ty) { .words(a, -1, 0, self.u.sizes[ty]) } else { .reg(a) }
         .small(a, _) => .reg(a)
         .real(a) => .reg(a)
-        .pair(a, b) => .words(a, b, 0)
+        .pair(a, b) => .words(a, b, 0, self.u.sizes[ty])
         .memory(_) => room
     }
 }

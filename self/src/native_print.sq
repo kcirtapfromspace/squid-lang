@@ -383,20 +383,24 @@ fn Printer.result(mut self, ty: i64, code: str) !alloc !panic -> str {
     ""
 }
 
-/// C that fails to compile where a struct of the runtime is laid out otherwise than the reader thinks.
+/// C that fails to compile where a struct is laid out otherwise than the tree says, down to the last field.
 pub fn layouts(u: k.Unit) !alloc -> str {
     let out = ""
     for x in u.records {
         if x.name == "" || !x.whole { continue }
-        for f in x.fields {
-            if f.name != "pad" { out += "_Static_assert(offsetof(${x.name}, ${f.name}) == ${f.at}, \"${x.name}.${f.name}\");\n" }
-        }
-        if x.fields.any(|f| f.name == "data" && u.sizes[f.ty] == 0 || f.name == "value" && u.sizes[f.ty] == 0) { continue }
+        inside(u, x.name, "", 0, x, mut out)
+        // What has room for any number of values has no size of its own that counts.
+        if x.fields.any(|f| u.sizes[f.ty] == 0) { continue }
         out += "_Static_assert(sizeof(${x.name}) == ${x.size} && _Alignof(${x.name}) == ${x.align}, \"${x.name}\");\n"
     }
-    for x in u.outside {
-        if x.sig < 0 { continue }
-        out += "// ${x.name}\n"
-    }
     out
+}
+
+fn inside(u: k.Unit, name: str, path: str, base: i64, x: k.Record, mut out: str) !alloc {
+    for f in x.fields {
+        if f.name == "pad" { continue }
+        out += "_Static_assert(offsetof(${name}, ${path}${f.name}) == ${base + f.at}, \"${name}.${path}${f.name}\");\n"
+        if u.sizes[f.ty] > 0 { out += "_Static_assert(sizeof(((${name} *)0)->${path}${f.name}) == ${u.sizes[f.ty]}, \"${name}.${path}${f.name}\");\n" }
+        if let .some(r) = u.record_of(f.ty) { inside(u, name, "${path}${f.name}.", base + f.at, u.records[r], mut out) }
+    }
 }
