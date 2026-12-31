@@ -108,8 +108,12 @@ static bool sqx_term__read(int64_t ms, SqVec **out) {
     struct pollfd p = {0, POLLIN, 0};
     int64_t end = term_ms() + ms;
     do {
-        int r = poll(&p, 1, (int)ms);
-        if (!r) return true;
+        if (sq_stopping()) return true;
+        int r = poll(&p, 1, sq_slice((int)ms));
+        if (!r) {
+            ms = end - term_ms();
+            continue;
+        }
         if (r > 0) {
             if (p.revents & (POLLERR | POLLHUP | POLLNVAL)) return false;
             unsigned char buf[4096];

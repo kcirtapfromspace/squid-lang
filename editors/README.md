@@ -10,6 +10,23 @@ For a regular install, run `npx @vscode/vsce package` in `vscode`, then
 **Extensions → Install from VSIX**. Set `squid.compilerPath` to the absolute
 path to `squidc` if VS Code doesn't inherit your shell's path.
 
+F5 debugs the file that is open. For arguments, or a folder with several files, let **Run and Debug** create a
+`launch.json`:
+
+```json
+{
+  "type": "squid",
+  "request": "launch",
+  "name": "Squid",
+  "program": "${workspaceFolder}/src/main.sq",
+  "args": ["--port", "8080"],
+  "cwd": "${workspaceFolder}"
+}
+```
+
+The program's output is in the debug console. A line typed there goes to the program while it runs, and is
+evaluated while it is stopped.
+
 ## Zed
 
 Zed needs a language extension to register Squid and its server. This
@@ -32,6 +49,16 @@ vim.lsp.config("squid", {
 vim.lsp.enable("squid")
 ```
 
+With [nvim-dap](https://github.com/mfussenegger/nvim-dap) for the debugger:
+
+```lua
+local dap = require("dap")
+dap.adapters.squid = { type = "executable", command = "squidc", args = { "debug", "--dap" } }
+dap.configurations.squid = {
+  { type = "squid", request = "launch", name = "This file", program = "${file}", cwd = "${workspaceFolder}" },
+}
+```
+
 ## Helix
 
 In `~/.config/helix/languages.toml`:
@@ -48,4 +75,16 @@ file-types = ["sq"]
 roots = ["squid.toml"]
 comment-token = "//"
 language-servers = ["squid"]
+
+[language.debugger]
+name = "squid"
+transport = "stdio"
+command = "squidc"
+args = ["debug", "--dap"]
+
+[[language.debugger.templates]]
+name = "program"
+request = "launch"
+completion = [{ name = "file", completion = "filename" }]
+args = { program = "{0}" }
 ```

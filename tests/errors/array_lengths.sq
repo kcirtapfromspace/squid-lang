@@ -1,0 +1,56 @@
+const TEXT = "x".len()
+const SHIFT: u8 = 128 << 1
+const FAR = -9223372036854775807 - 1
+const HALF = 0.5
+const NOTHING = 0 << 63
+const LEAST = -1 << 63
+const ROUND = (1 << 40) >> 40
+
+struct Good { a: [u8; ROUND], b: [u8; SHIFT], c: [[u8; 256]; 255], d: [u8; NOTHING] }
+struct Bad { a: [u8; TEXT], b: [u8; HALF] } //~ TYP_ARRAY_LENGTH //~ TYP_ARRAY_LENGTH
+struct More { a: [u8; FAR], b: [u8; 65537] } //~ TYP_ARRAY_LENGTH //~ TYP_ARRAY_LENGTH
+struct Large { a: [u8; LEAST], b: [u8; 9223372036854775808] } //~ TYP_ARRAY_LENGTH //~ TYP_ARRAY_LENGTH
+struct Unknown { a: [u8; NOWHERE], b: [i64; Good] } //~ TYP_ARRAY_LENGTH //~ TYP_ARRAY_LENGTH
+struct Syntax { a: [u8; 1 + 1], b: [u8; -1] } //~ TYP_ARRAY_LENGTH //~ TYP_ARRAY_LENGTH
+
+enum Both { pair([u8; 65536], [u8; 65536]) } //~ TYP_TOO_WIDE
+enum One { one([u8; 65536]), none }
+struct Around { a: One } //~ TYP_TOO_WIDE
+struct Empty {}
+struct Wide<T> { a: [T; 60000] }
+struct Outer<T> { w: Wide(T) }
+struct Holds<T> { x: T }
+
+fn length(n: i64) -> [i64; n] { [0; n] } //~ TYP_ARRAY_LENGTH //~ TYP_ARRAY_LENGTH
+fn sizes(a: [i64; 8192], b: [i64; 8193], c: [[i64; 65536]; 0]) {} //~ TYP_TOO_WIDE //~ TYP_TOO_WIDE
+fn wide(a: Wide(u8), b: Wide(i64)) {} //~ TYP_TOO_WIDE
+fn outer(a: Outer(u8), b: Outer(i32)) {} //~ TYP_TOO_WIDE
+fn part(a: Outer([u8; 1]), b: Holds([i16; 60000])) {} //~ TYP_TOO_WIDE
+fn fill<T>(x: T) { let _ = [x; 50000] } //~ TYP_TOO_WIDE
+
+// Too wide only for what these are called with, and nobody wrote the type there.
+struct Behind<T> { xs: Vec([T; 9000]) }
+fn count<T>(x: [Option(T); 5000], y: T) -> i64 {
+    let _ = y
+    x.len()
+}
+fn nowhere<T>(x: T) -> Option([T; 9000]) {
+    let _ = x
+    .none
+}
+fn behind(a: Behind(u8), b: Behind(f64)) {} //~ TYP_TOO_WIDE
+
+fn nothing(a: [Empty; 65536], b: [[Empty; 65536]; 2]) {} //~ TYP_TOO_WIDE
+
+fn main() {
+    let _ = [0; 9000] //~ TYP_TOO_WIDE
+    let _ = [[0; 100]; 100] //~ TYP_TOO_WIDE
+    fill(1)
+    fill(1.to_u8())
+    let _ = count([.none; 5000], 1) //~ TYP_TOO_WIDE
+    let _ = count([.none; 5000], 1.to_u8())
+    let _ = nowhere(1.to_u64()) //~ TYP_TOO_WIDE
+    let _ = nowhere(true)
+    let w: Behind(str) = Behind { xs: [] } //~ TYP_TOO_WIDE
+    let _ = w
+}

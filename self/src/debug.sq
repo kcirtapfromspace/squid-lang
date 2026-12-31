@@ -1,0 +1,294 @@
+//! `squidc debug`: the prompt in the terminal. What it does with the program is in `session.sq`.
+import "std/io"
+import "std/native"
+import "./report"
+import "./session"
+
+const HELP = """
+    run            start it, or start it again        break 12        stop at a line, also file.sq:12
+    continue  c    go on                              break NAME      stop at the start of a function
+    next      n    to the next line                   break 12 if n > 3
+    step      s    the same, but into functions       breaks, delete N
+    finish         until this function is done        list      l     the lines around here
+    print x   p    a value: x, x.name[3], xs.len()    where     w     who called whom
+    locals         all names that can be seen here    up, down        look at the one who called
+    threads, thread N                                 quit      q
+    An empty line does the last thing again. ^C stops the program where it is.
+    """
+
+struct Prompt {
+    s: session.Session
+    /// Whether people sit in front of it.
+    live: bool
+    last: str = ""
+    /// The file and the line that `list` shows next.
+    file: i64
+    line: i64 = 0
+    /// It ran at least once.
+    ran: bool = false
+}
+
+pub fn run(x: session.Session) !alloc !env !fs !io !proc {
+    let s = x
+    s.prepare()
+    let live = native.debug_terminal(0)
+    let root = 0
+    for r in s.tables.routines { if r.name == "main" { root = r.first } }
+    let p = Prompt { s, live, file: s.tables.stops[root].at.file, line: s.lines[root] }
+    print("${s.spot(root)}: `main`. `run` starts it, `help` says what else there is.")
+    while true {
+        let _ = io.write_bytes("(squid) ".bytes())
+        let _ = io.flush()
+        let got = native.debug_line()
+        if got[0] == 'i' {
+            print("")
+            continue
+        }
+        if got[0] == 'K' {
+            print("")
+            break
+        }
+        let line = str.from_utf8_lossy(got[1..]).trim()
+        // In a terminal it is there already.
+        if !live { print(line) }
+        if line == "" { line = p.last } else { p.last = line }
+        if line == "" { continue }
+        if !p.obey(line) { break }
+    }
+    p.s.end()
+}
+
+/// Gives `false` for the end.
+fn Prompt.obey(mut self, line: str) !alloc !env !fs !io !proc -> bool {
+    let word = line
+    let rest = ""
+    if let .some(h) = line.split_once(" ") {
+        word = h.before
+        rest = h.after.trim()
+    }
+    match word {
+        "run" | "r" => self.start()
+        "continue" | "c" => self.go(.go)
+        "step" | "s" => self.go(.step)
+        "next" | "n" => self.go(.next)
+        "finish" => self.go(.finish)
+        "break" | "b" => self.set_break(rest)
+        "breaks" => self.list_breaks()
+        "delete" | "d" => self.delete(rest)
+        "print" | "p" => self.print_value(rest)
+        "locals" => self.locals()
+        "where" | "w" | "bt" | "backtrace" => self.calls()
+        "up" => self.turn(1)
+        "down" => self.turn(-1)
+        "threads" => self.threads()
+        "thread" => self.thread(rest)
+        "list" | "l" => self.list(rest)
+        "help" | "h" => print(HELP.strip_suffix("\n") ?? HELP)
+        "quit" | "q" => return false
+        _ => print("there is no command `${word}`; `help` shows what there is")
+    }
+    true
+}
+
+// ---- going on
+
+fn Prompt.start(mut self) !alloc !env !fs !io !proc {
+    if self.s.alive { print("starting again") }
+    self.ran = true
+    if let .some(why) = self.s.start(if self.live { 1 } else { 0 }) { return print("it cannot be started: ${why}") }
+    self.go(.go)
+}
+
+fn Prompt.go(mut self, how: session.Move) !alloc !env !fs !io !proc {
+    if !self.s.alive {
+        // The first step of all begins the program. Later nobody wants that from an empty line.
+        if how == .finish || self.ran { return print("the program is not running; `run` starts it") }
+        self.ran = true
+        if let .some(why) = self.s.start(if self.live { 1 } else { 0 }) { return print("it cannot be started: ${why}") }
+    }
+    let _ = io.flush()
+    if let .some(why) = self.s.go(how) { return print(why) }
+    native.debug_keys(true)
+    while true {
+        match self.s.next(-1, self.live) {
+            .output(_, bytes) => {
+                let _ = io.write_bytes(bytes)
+                let _ = io.flush()
+            }
+            .keys(bytes) => {
+                // ^C is for us; everything before it is the program's.
+                let own = bytes.index_of(3) ?? bytes.len()
+                if own > 0 { native.debug_feed(bytes[..own]) }
+                if own < bytes.len() { self.s.pause() }
+            }
+            .interrupted => self.s.pause()
+            .stopped => {
+                if self.live { let _ = io.write_bytes(self.s.printed()) }
+                native.debug_keys(false)
+                return self.tell()
+            }
+            .ended(code) => {
+                native.debug_keys(false)
+                return print(if code == 0 { "The program has ended." } else if code > 128 && code < 160 { "The program has ended: ${signal(code - 128)}." } else { "The program has ended with code ${code}." })
+            }
+            .no_keys => native.debug_feed([])
+            .quiet => {}
+        }
+    }
+}
+
+fn signal(n: i64) !alloc -> str { match n { 6 => "a trap or a panic", 9 => "it was killed", 15 => "it was asked to stop", 11 => "a fault", 10 => "a fault", _ => "signal ${n}" } }
+
+/// Why it stopped, and where.
+fn Prompt.tell(mut self) !alloc !io !proc {
+    let s = self.s
+    let who = if s.threads.len() > 1 { "thread ${s.thread}" } else { "" }
+    let why = match s.why {
+        .breakpoint => if s.hit.is_empty() { "" } else { "breakpoint ${s.hit.map(|n| "${n}").join(", ")}" }
+        .trap | .fault => session.readable(s.words[2..].join("\n"))
+        .returned => if let .some(p) = s.gave { "it gave ${self.s.shown(.place(p))}" } else { "it is done" }
+        .pause => "stopped"
+        .waiting => "stopped; it is waiting for something, or busy in the library"
+        _ => ""
+    }
+    if who + why != "" { print(who + (if who != "" && why != "" { ": " } else { "" }) + why) }
+    self.here()
+}
+
+/// The call that is being looked at, with its line.
+fn Prompt.here(mut self) !alloc !io !proc {
+    let .some(f) = self.s.at() else { return print("no function of the program is running in this thread") }
+    let at = self.s.tables.stops[f.stop].at
+    self.file = at.file
+    self.line = self.s.lines[f.stop]
+    print("${self.s.name(f.stop)} at ${self.s.spot(f.stop)}")
+    print(self.text(self.line, true))
+    self.line = max(1, self.line - 5)
+}
+
+fn Prompt.text(self, line: i64, here: bool) !alloc -> str {
+    "${if here { ">" } else { " " }}${"${line}".pad_start(5, " ")} | ${session.readable(report.line_text(self.s.diags, self.file, line))}"
+}
+
+// ---- breakpoints
+
+fn Prompt.set_break(mut self, rest: str) !alloc !io !proc {
+    let at = rest
+    let condition: Option(str) = .none
+    if let .some(h) = rest.split_once(" if ") {
+        at = h.before.trim()
+        condition = .some(h.after.trim())
+    }
+    if at == "" { return print("where? `break 12`, `break file.sq:12` or `break name`") }
+    let e = if let .some(c) = condition {
+        match session.parse(c) {
+            .err(why) => return print("the condition: ${why}")
+            .ok(x) => .some(x)
+        }
+    } else { .none }
+    match self.s.find(at, self.s.diags.files[self.file].path) {
+        .err(why) => print(why)
+        .ok(found) => {
+            let n = self.s.add(rest, found, e)
+            let line = self.s.lines[found[0]]
+            let asked = at[(at.find_last(":") ?? -1) + 1..].to_i64()
+            let slid = if let .some(l) = asked && l != line { "; line ${l} has no statement" } else { "" }
+            print("breakpoint ${n}: ${self.s.name(found[0])} at ${self.s.spot(found[0])}${slid}")
+        }
+    }
+}
+
+fn Prompt.list_breaks(self) !alloc !io {
+    if self.s.breaks.is_empty() { print("there are none") }
+    for b in self.s.breaks { print("${b.number}  ${self.s.spot(b.stops[0])}  ${b.text}  ${b.hits} time${if b.hits == 1 { "" } else { "s" }}") }
+}
+
+fn Prompt.delete(mut self, rest: str) !alloc !io !proc {
+    let n = rest.to_i64() ?? -1
+    let left = self.s.breaks.filter(|b| b.number != n)
+    if left.len() == self.s.breaks.len() { return print("there is no breakpoint ${rest}; `breaks` lists them") }
+    self.s.breaks = left
+    self.s.mark()
+}
+
+// ---- looking
+
+fn Prompt.stands(self) !io -> bool {
+    if !self.s.halted { print("the program is not running; `run` starts it") }
+    self.s.halted
+}
+
+fn Prompt.print_value(mut self, text: str) !alloc !io !proc {
+    if !self.stands() { return }
+    let e = match session.parse(text) {
+        .err(why) => return print(why)
+        .ok(x) => x
+    }
+    match self.s.value(e) {
+        .err(why) => print(why)
+        .ok(v) => print(self.s.shown(v))
+    }
+}
+
+fn Prompt.locals(mut self) !alloc !io !proc {
+    if !self.stands() { return }
+    let all = self.s.locals()
+    if all.is_empty() { print("there are no names here yet") }
+    // `print` shows more of one.
+    let longest = self.s.longest
+    self.s.longest = 300
+    for x in all { print("${x.name} = ${if x.place.at == 0 { "(moved on)" } else { self.s.shown(.place(x.place)) }}") }
+    self.s.longest = longest
+}
+
+fn Prompt.calls(mut self) !alloc !io !proc {
+    if !self.stands() { return }
+    if !self.s.held() { print("this thread is not at a statement; it may be somewhere else already") }
+    let n = self.s.depth()
+    if n == 0 { print("no function of the program is running in this thread") }
+    for i in 0..n {
+        if i == 20 && n > 25 { print("   … ${n - 25} more") }
+        if i >= 20 && i < n - 5 { continue }
+        let .some(f) = self.s.up(i) else { break }
+        print("${if i == self.s.frame { ">" } else { " " }}${"${i}".pad_start(2, " ")}  ${self.s.name(f.stop)} at ${self.s.spot(f.stop)}")
+    }
+}
+
+fn Prompt.turn(mut self, by: i64) !alloc !io !proc {
+    if !self.stands() { return }
+    let n = self.s.frame + by
+    if n < 0 { return print("this is the innermost call") }
+    if self.s.up(n).is_none() { return print("nothing of the program called this one") }
+    self.s.frame = n
+    self.here()
+}
+
+fn Prompt.threads(mut self) !alloc !io !proc {
+    if !self.stands() { return }
+    let now = self.s.thread
+    let frame = self.s.frame
+    self.s.look()
+    for t in self.s.threads {
+        let _ = self.s.select(t.number)
+        let at = if let .some(f) = self.s.at() { "${self.s.name(f.stop)} at ${self.s.spot(f.stop)}" } else { "nothing of the program" }
+        print("${if t.number == now { ">" } else { " " }} ${t.number}  ${at}${if t.held { "" } else { ", waiting or busy in the library" }}")
+    }
+    if self.s.select(now) { self.s.frame = frame }
+}
+
+fn Prompt.thread(mut self, rest: str) !alloc !io !proc {
+    if !self.stands() { return }
+    self.s.look()
+    if let .some(n) = rest.to_i64() && self.s.select(n) { self.here() } else { print("there is no thread ${rest}; `threads` lists them") }
+}
+
+fn Prompt.list(mut self, rest: str) !alloc !io !proc {
+    if let .some(n) = rest.to_i64() { self.line = max(1, n - 5) }
+    let all = self.s.diags.files[self.file].line_starts.len()
+    // The last one is behind the end of the last line.
+    if self.line >= all { return print("the file ends here") }
+    let now = if self.s.halted && let .some(f) = self.s.at() && self.s.tables.stops[f.stop].at.file == self.file { self.s.lines[f.stop] } else { 0 }
+    if self.line < 1 { self.line = 1 }
+    for n in self.line..min(all, self.line + 11) { print(self.text(n, n == now)) }
+    self.line += 11
+}

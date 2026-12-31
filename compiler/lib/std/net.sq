@@ -20,7 +20,7 @@ pub struct Conn { _h: handle, _peer: str }
 extern fn _open(host: str, mut port: i64, timeout: f64, server: bool, mut code: i64, mut peer: str) !net !alloc -> handle from "squid"
 extern fn _accept(h: handle, mut code: i64, mut peer: str) !net !alloc -> handle from "squid"
 
-/// Connects after name lookup. Timeout in seconds per address, zero waits indefinitely.
+/// Connects after name lookup, which a task group cannot interrupt. Timeout in seconds per address, zero waits indefinitely.
 pub fn connect(host: str, port: i64, timeout: f64) !net !alloc -> Result(Conn, NetError) {
     let p = port
     let code = 0

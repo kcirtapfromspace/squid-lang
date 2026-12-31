@@ -50,7 +50,7 @@ zig build --release -p ~/.local      # puts squidc in ~/.local/bin
 ```
 
 The compiler also exists in Squid, in `self/`: `squidc run self/pack.sq && squidc build self -o squidc2`. The two give
-the same C for every program. The release has the one in Squid; only that one has `squidc prove`.
+the same C for every program. The release has the one in Squid; only that one has `squidc prove` and `squidc debug`.
 
 `squidc` itself needs only a C compiler: the one that the installer brings along from 0.3.0 on, `cc`, or `$SQUID_CC`. Programs that use `std/http`, `std/sqlite`
 or `std/gzip` link libcurl, libsqlite3 or zlib; macOS has them, on Debian they are
@@ -71,6 +71,7 @@ squidc doc std/http       # what a module offers
 | `prove` | which contracts, indexes, sums and divisions can never fail, and what it could not show about the others |
 | `check` `run` `test` `build` | `check --json` for tools and models; `build -o app` makes one binary; `--target web` or `wasm` makes WebAssembly |
 | `profile` | where a program spends its time and memory, by function and line; `--folded` for flame graph viewers |
+| `debug` | holds a program at a trap, a breakpoint or a step, and shows what its variables have; `--dap` for editors |
 | `fmt` `fix` | one style; `fix` applies what the compiler is sure about, such as missing effects |
 | `lsp` | errors as you type, completion, hover, go to definition, rename (`editors/`) |
 | `add` `fetch` | packages from a path or a git tag, pinned by commit, each held to the effects you allow it |
@@ -116,8 +117,8 @@ in the documents, and puts the server under load. It passes on macOS and Linux.
 ## What is not there
 
 It is young: nobody but its makers has used it. There is no package registry and few packages, no async,
-no debugger support beyond C's, no Windows, and no graphics. WebAssembly has no threads and no network. The
-HTTP server speaks HTTP/1.1 and HTTP/2, with TLS if it has a certificate. `Mutex` can make a cycle, which leaks. `squidc prove` looks at one
+no Windows, and no graphics. WebAssembly has no threads and no network. The
+HTTP server speaks HTTP/1.1 and HTTP/2, with TLS if it has a certificate, and then HTTP/3 if asked to. `Mutex` can make a cycle, which leaks. `squidc prove` looks at one
 function at a time and cannot show "for all" and "there is"; what it leaves open is checked when the program runs.
 
 ## Documents

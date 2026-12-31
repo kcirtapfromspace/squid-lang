@@ -22,7 +22,7 @@ pub fn text(u: k.Unit) !alloc !panic -> str {
     for x in u.outside { if x.foreign != "" { p.out += p.foreign(x) } }
     for d in 0..u.data.len() { p.data(d) }
     for f in u.funcs { p.func(f) }
-    p.out += "const uint32_t sq_may = ${u.may};\nconst SqTraceName sq_trace_names[] = {\n"
+    p.out += "const uint32_t sq_may = ${u.may};\nconst char sq_limits[] = ${quoted(u.limits.bytes())};\nconst SqTraceName sq_trace_names[] = {\n"
     for f in u.funcs { if f.trace != "" { p.out += "    {${quoted(f.name.bytes())}, ${quoted(f.trace.bytes())}},\n" } }
     p.out += "    {0, 0}\n};\n"
     p.out

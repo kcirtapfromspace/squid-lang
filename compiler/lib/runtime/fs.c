@@ -428,7 +428,7 @@ static SqHandle *sqx_fs__wait_lock(SqStr path, int64_t ms, int32_t *e) {
         if (errno == EINTR) continue;
         if (!ms || errno != EWOULDBLOCK) { *e = errno; break; }
         int64_t left = end - fs_millis();
-        if (left <= 0) { *e = ETIMEDOUT; break; }
+        if (left <= 0 || sq_stopping()) { *e = ETIMEDOUT; break; }
         struct timespec delay = {0, (left < 5 ? left : 5) * 1000000};
         nanosleep(&delay, NULL);
     }

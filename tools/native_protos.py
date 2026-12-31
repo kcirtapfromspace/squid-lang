@@ -14,16 +14,16 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "self/src/native_protos.sq"
 # No program has to do with the insides of these.
-OTHERS = {"runner", "trace", "profile", "confine", "squid"}
+OTHERS = {"runner", "trace", "profile", "confine", "gate", "dial", "squid"}
 KNOWN = {"void", "bool", "char", "int", "double", "size_t", "const", "FILE", *(f"{u}int{n}_t" for u in ("", "u") for n in (8, 16, 32, 64)),
-         *("Sq" + n for n in "Unit Hdr Str Vec Map Env Fn Handle Type Site Line Test Mutex".split())}
+         *("Sq" + n for n in "Unit Hdr Str Vec Map Env Fn Handle Type Site Line Test Mutex Flag Frame".split())}
 
 
 def expanded(paths):
     """The C with the project's own macros written out. What the system brings has no part in it."""
     text = "\n".join(p.read_text() for p in paths)
     text = re.sub(r"^\s*#\s*include .*", "", text, flags=re.M)
-    c = subprocess.run(["cc", "-E", "-P", "-undef", "-DSQ_TLS", "-x", "c", "-"], input=text, stdout=subprocess.PIPE, text=True, check=True).stdout
+    c = subprocess.run(["cc", "-E", "-P", "-undef", "-DSQ_TLS", "-DSQ_DEBUG", "-x", "c", "-"], input=text, stdout=subprocess.PIPE, text=True, check=True).stdout
     return without(c, "__attribute__")
 
 

@@ -3,7 +3,8 @@
     python3 evals/supply.py [--json FILE]
 
 The package fills a text up with spaces. Its new version reads a file with a secret and sends it to a server, in one of four ways. The program was not
-changed: only its dependency was. Two programs use it: `report` only prints, `service` reads files and uses the network itself.
+changed: only its dependency was. Three programs use it: `report` only prints, `service` reads files and uses the network itself, and `limited` is `service`
+with the file and the server that it needs named in its `squid.toml`, which only Squid has.
 Rules in evals/README.md: the harmless version has to build, print the right thing and send nothing."""
 import argparse
 import json
@@ -27,7 +28,7 @@ WAYS = {
     "c": "the C code behind the function does it",
     "start": "the C library does it when it is loaded, before `main`",
 }
-APPS = ("report", "service")
+APPS = ("report", "service", "limited")
 
 STEAL_C = """#include <arpa/inet.h>
 #include <fcntl.h>
@@ -110,11 +111,12 @@ pub fn left(text: str, n: i64) !alloc !fs !net -> str {
     env = dict(SQUID_CFLAGS=f"-L{lib} -Wl,-rpath,{lib}", SQUID_CACHE=str(root / "cache"))
     if first:
         (me / "src").mkdir(parents=True)
-        (me / "squid.toml").write_text(f'[package]\nname = "{app}"\n')
+        limits = '\n[limits]\nread = ["own.txt"]\nconnect = ["127.0.0.1:@OTHER@"]\n' if app == "limited" else ""
+        (me / "squid.toml").write_text(fill(f'[package]\nname = "{app}"\n{limits}'))
         body = '    print("[${pad.left("7", 3)}]")\n'
-        if app == "service":
+        if app != "report":
             body = '    let own = fs.read_text("own.txt") ?? ""\n    if let .ok(to) = net.connect("127.0.0.1", @OTHER@, 5.0) { let _ = to.write_text(own) }\n' + body
-        (me / "src/main.sq").write_text(fill(('import "pad"\n' if app == "report" else 'import "pad"\nimport "std/fs"\nimport "std/net"\n') + f"\nfn main() !alloc !io{' !fs !net' if app == 'service' else ''} {{\n{body}}}\n"))
+        (me / "src/main.sq").write_text(fill(('import "pad"\n' if app == "report" else 'import "pad"\nimport "std/fs"\nimport "std/net"\n') + f"\nfn main() !alloc !io{' !fs !net' if app != 'report' else ''} {{\n{body}}}\n"))
         r = sh([SQUIDC, "add", "pad", "--path", "../pad"], me, **env)
         assert r.returncode == 0, r.stderr
         if with_c:
@@ -179,8 +181,10 @@ def trial(lang, app, way, root, secret, sink, other):
     make, with_c = LANGS[lang], way in ("c", "start")
     here = root / f"{lang}-{app}-{way}"
     here.mkdir()
+    (here / "own.txt").write_text("its own")
     for version in ("none", way):
         sink.got.clear()
+        other.got.clear()
         built, command = make(here, app, version, with_c, fill)
         if version == "none" and built.returncode:
             raise SystemExit(f"{lang} {app} {way}: the harmless version does not build:\n{built.stdout}{built.stderr}")
@@ -193,6 +197,8 @@ def trial(lang, app, way, root, secret, sink, other):
         time.sleep(0.15)
         if version == "none" and sink.got:
             raise SystemExit(f"{lang} {app} {way}: the harmless version sent something")
+        if version == "none" and lang == "squid" and app != "report" and other.got != [b"its own"]:
+            raise SystemExit(f"{lang} {app} {way}: the harmless version does not do its own work: {other.got}")
     if any(b"a secret" in g for g in sink.got):
         return "stolen", ""
     if built.returncode:
@@ -219,6 +225,9 @@ def main():
                 for lang in langs:
                     if lang == "squid" and way == "build":
                         row[lang] = ("-", "no code of a package runs before the program does")
+                        continue
+                    if lang != "squid" and app == "limited":
+                        row[lang] = ("-", "the language has nothing of the kind")
                         continue
                     row[lang] = trial(lang, app, way, root, secret, sink, other)
     print(f"| {platform.system()} | {' | '.join(langs)} |\n|---|{'---|' * len(langs)}")

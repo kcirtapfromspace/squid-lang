@@ -4,6 +4,14 @@ static double sq_time_clock(clockid_t clock) {
     return (double)ts.tv_sec + ts.tv_nsec * 1e-9;
 }
 
+// retry.run uses this clock for its budget, including after a shortened sleep.
+static double sqx_retry__now(void) {
+#ifndef __wasi__
+    if (sq_stopping()) return INFINITY;
+#endif
+    return sq_seconds();
+}
+
 static double sqx_time_now(void) { return sq_time_clock(CLOCK_REALTIME); }
 static double sqx_time_monotonic(void) { return sq_seconds(); }
 
@@ -19,6 +27,18 @@ static int64_t sqx_time_now_ms(void) {
 static void sqx_time_sleep(double seconds) {
     if (!(seconds > 0)) return;
     if (seconds > 1e9) seconds = 1e9; // 30 years, for "forever"
+#ifndef __wasi__
+    if (sq_group) {
+        double end = sq_seconds() + seconds;
+        while (!sq_stopping()) {
+            double left = end - sq_seconds();
+            if (left <= 0) break;
+            struct timespec slice = {0, (long)(fmin(left, SQ_SLICE_MS * .001) * 1e9)};
+            nanosleep(&slice, NULL);
+        }
+        return;
+    }
+#endif
     time_t whole = (time_t)seconds;
     struct timespec ts = {whole, (long)((seconds - whole) * 1e9)};
     while (nanosleep(&ts, &ts) && errno == EINTR) {}

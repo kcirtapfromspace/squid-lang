@@ -129,6 +129,19 @@ with tempfile.TemporaryDirectory() as tmp:
         if build.returncode == 0:
             check("concurrent output", subprocess.run([tmp / out]).returncode == 9)
 
+    # A new file each time. A Mac kills a program whose file was written over, and also the old one that still runs.
+    running = None
+    for i in range(6):
+        (tmp / "again.sq").write_text(f'import "std/io"\n\nfn main() !io !alloc {{\n    eprint("ready")\n    let _ = io.read_line()\n    print("{"x" * (i % 2 * 3000)}{i}")\n}}\n')
+        squidc("build", "again.sq", "-o", "again", cwd=tmp)
+        new = subprocess.Popen([tmp / "again"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        check("built over a program that runs", new.stderr.readline() == "ready\n", f"build {i}: {new.poll()}")
+        if running:
+            said = running.communicate("\n", timeout=30)[0]
+            check("a program goes on when it is built again", running.returncode == 0 and said.endswith(f"{i - 1}\n"), f"build {i}: {running.returncode} {said[-20:]!r}")
+        running = new
+    running.communicate("\n", timeout=30)
+
     # The filter must write before stdin is available, then flush once at EOF.
     (tmp / "attached.sq").write_text('''import "std/proc"
 fn main() !alloc !io !proc -> Result(i64) {
@@ -258,12 +271,27 @@ fn main() !io !panic { print(Tree { depth: 4211 }.visit()) }
     (tmp / "deep.sq").write_text("fn f(n: i64) -> i64 { f(n + 1) + 1 }\nfn main() !io { print(f(0)) }\n")
     deep = squidc("run", "deep.sq", cwd=tmp, want=-11)
     check("signal stack trace", "trap: stack overflow" in deep and "  from f (" in deep, deep)
+    # The largest array in every frame.
+    (tmp / "deep.sq").write_text("fn f(n: i64) -> i64 {\n    let a = [n; 8192]\n    a[(n * 7) & 8191] += 1\n    f(n + 1) + a[(n * 3) & 8191]\n}\nfn main() !io { print(f(0)) }\n")
+    deep = squidc("run", "deep.sq", cwd=tmp, want=-11)
+    check("a stack full of arrays", "trap: stack overflow" in deep and "  from f (" in deep, deep)
 
     # Fixes.
     (tmp / "fix.sq").write_text('fn add(mut xs: Vec(i64)) { xs.push(1) }\n\nfn main() {\n    let xs = [1];\n    let unused = 2\n    add(xs)\n    print("${xs}")\n}\n')
     squidc("fix", "fix.sq", cwd=tmp)
     want = 'fn add(mut xs: Vec(i64)) !alloc { xs.push(1) }\n\nfn main() !alloc !io {\n    let xs = [1]\n    let _unused = 2\n    add(mut xs)\n    print("${xs}")\n}\n'
     check("fix", (tmp / "fix.sq").read_text() == want, (tmp / "fix.sq").read_text())
+
+    # How many elements an array should have is not for `fix` to say.
+    short = "fn f(a: [i64; 3]) -> i64 { a[0] }\n\nfn main() !io { print(f([1, 2])) }\n"
+    (tmp / "short.sq").write_text(short)
+    said = squidc("fix", "short.sq", cwd=tmp, want=1)
+    check("fix leaves the length of an array alone", (tmp / "short.sq").read_text() == short and "`[i64; 3]` has 3 elements, and here are 2" in said, said)
+    (tmp / "sizes.sq").write_text("const HIDDEN = 3\npub const SHOWN = 4\npub fn three() -> [u8; HIDDEN] { [1; HIDDEN] }\n")
+    (tmp / "uses.sq").write_text('import "./sizes"\n\nfn f(a: [i64; sizes.SHOWN]) -> i64 { a[3] }\n\nfn main() !io { print(f([5; 4]) + sizes.three()[2].to_i64()) }\n')
+    check("the length of an array from another file", squidc("run", "uses.sq", cwd=tmp) == "6\n")
+    (tmp / "uses.sq").write_text('import "./sizes"\n\nfn f(a: [i64; sizes.HIDDEN]) -> i64 { a[0] }\n\nfn main() !io { print(f([5; 3])) }\n')
+    check("a private one", "NAM_PRIVATE" in squidc("check", "uses.sq", cwd=tmp, want=1))
 
     # A package that says what it does, and one held to less.
     package(tmp, "geo", 'pub fn area(w: i64, h: i64) -> i64 { w * h }\n\npub fn shout(x: str) !io { print(x) }\n')
@@ -394,6 +422,16 @@ fn main() !io !alloc {
             check("an endless loop", False, f"{how}: {p}")
         except subprocess.TimeoutExpired:
             pass
+
+    # Built again while it runs: both go on, the old one and the new.
+    def waits(word):
+        (tmp / "waits.sq").write_text(f'import "std/io"\n\nfn main() !alloc !io {{\n    eprint("{word}")\n    let _ = io.read_line()\n}}\n')
+        squidc("build", "waits.sq", "-o", "waits", cwd=tmp)
+        p = subprocess.Popen(["./waits"], cwd=tmp, stdin=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        return p, p.stderr.readline().strip()
+    both = [waits("old"), waits("new")]
+    for p, _ in both: p.communicate("\n")
+    check("a program is built again while it runs", [(said, p.returncode) for p, said in both] == [("old", 0), ("new", 0)], [(said, p.returncode) for p, said in both])
 
     import json
     check("sample data", "3 passed" in squidc("test", HERE / "samples.sq", cwd=tmp))

@@ -378,6 +378,16 @@ fn main() !io !net !fs !thread !env !time !alloc !panic -> Result(unit) {
         return .ok
     }
 
+    if mode == "group" {
+        // A stop is a timeout: a socket opened in a group goes on after it, but not from the middle of a message.
+        let s = task.group(|mut _| ws.connect_with(url, ws.Connect { ca: ca }))?
+        s.set_timeout(5.0)?
+        let r = task.group_within(0.05, |mut _| s.receive())
+        print("${r}")
+        print("${s.receive()}")
+        return .ok
+    }
+
     // Short waits until something else comes than a time that is over.
     if mode == "impatient" {
         let s = ws.connect(url)?
@@ -1464,6 +1474,12 @@ def test_client_against_raw_python_server(client_bin: str, tmp: Path):
         conn.sendall(frame[4:])
         time.sleep(0.1)
 
+    def late_message(conn):
+        do_server_handshake(conn)
+        time.sleep(0.25)
+        conn.sendall(build_frame(1, b"slow"))
+        time.sleep(0.1)
+
     def reads(rate):
         def handler(conn):
             # A large auto-tuned loopback window can buffer the entire message
@@ -1479,6 +1495,10 @@ def test_client_against_raw_python_server(client_bin: str, tmp: Path):
         return handler
 
     for use_tls in (False, True) if ssl else (False,):
+        late = '.err(read timed out)\n.ok(.some(.text("slow")))'
+        assert run_client(late_message, "group", use_tls=use_tls) == late
+        cut = run_client(slow_message, "group", use_tls=use_tls).split("\n")
+        assert cut[0] == ".err(read timed out in the middle of a message)" and cut[1].startswith((".err(", ".ok(.none)")), cut
         assert run_client(echo_once, "late_send", use_tls=use_tls) == '.some(.text("late"))'
         # A slow reader is not cut off, one that has stopped is, and in time.
         ok, took = run_client(reads(1500000), "slow_send", "1.2", use_tls=use_tls).split()

@@ -1,0 +1,80 @@
+// What a contract says of an array is what it was, also when it was large, changed, or changed on the way out.
+import "std/json"
+
+struct Room { seats: [str; 2] = ["free", "free"], sizes: [i64; 0] = [] }
+
+fn finish(mut a: [i64; 16]) -> [i64; 16]
+    ensures result == old(a)
+    ensures old(a).len() == 16
+    ensures a[0] == 99
+{
+    defer { a[0] = 99 }
+    a
+}
+
+fn change(mut a: [i64; 16], before: [i64; 16]) -> i64 {
+    a[0] = 5
+    before[0]
+}
+
+fn turned(before: [i64; 16], mut a: [i64; 16]) -> i64 {
+    a[0] = 6
+    before[0]
+}
+
+fn part(mut x: i64, all: [i64; 16]) -> i64 {
+    x = 7
+    all[1]
+}
+
+fn sorted(a: [i64; 4]) -> bool {
+    let i = 1
+    while i < a.len()
+        invariant i <= a.len()
+    {
+        if a[i - 1] > a[i] { return false }
+        i += 1
+    }
+    true
+}
+
+fn insert(mut a: [i64; 4], x: i64)
+    requires sorted(a)
+    ensures sorted(a)
+{
+    a[0] = x
+    for i in 1..4 {
+        if a[i - 1] > a[i] {
+            let y = a[i]
+            a[i] = a[i - 1]
+            a[i - 1] = y
+        }
+    }
+}
+
+fn main() !io !alloc -> Result(unit) {
+    let a = [3; 16]
+    let b = finish(mut a)
+    print("${a[0]} ${a[1]} ${b[0]}")
+    print("${change(mut a, a)} ${a[0]}")
+    print("${turned(a, mut a)} ${a[0]}")
+    print("${part(mut a[1], a)} ${a[1]}")
+    let four: [i64; 4] = [1, 3, 5, 7]
+    insert(mut four, 6)
+    print(four)
+    match four {
+        [x, y, ..] => {
+            four[0] = 99
+            print("${x} ${y} ${four[0]}")
+        }
+    }
+    let [first, .., last] = four
+    four[0] = 1
+    print("${first} ${last}")
+    print(json.decode<Room>("{}")?)
+    print(json.decode<Room>("{\"seats\": [\"a\", \"b\"], \"sizes\": []}")?)
+    for text in ["{\"seats\": null}", "{\"seats\": []}", "{\"seats\": [\"a\", \"b\", \"c\"]}", "{\"sizes\": [1]}", "{\"seats\": \"a\"}"] {
+        if let .err(e) = json.decode<Room>(text) { print(e) }
+    }
+    .ok
+}

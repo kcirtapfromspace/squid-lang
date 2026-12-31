@@ -89,7 +89,10 @@ pub const Node = struct {
         lambda: *const Body,
         struct_new: []const FieldInit,
         enum_new: struct { variant: u32, args: []const *const Node },
+        /// `[a, b]`: a `Vec` or an array, as the type says.
         vec_new: []const *const Node,
+        /// An array with this in every place.
+        repeat: *const Node,
         neg: *const Node,
         not: *const Node,
         bit_not: *const Node,
@@ -151,7 +154,7 @@ pub fn walk(n: *const Node, ctx: anytype) void {
             walk(x.obj, ctx);
             walk(x.index, ctx);
         },
-        .cell, .neg, .not, .bit_not => |x| walk(x, ctx),
+        .cell, .neg, .not, .bit_not, .repeat => |x| walk(x, ctx),
         .call => |c| for (c.args) |a| walk(a.node, ctx),
         .call_value => |c| {
             walk(c.callee, ctx);

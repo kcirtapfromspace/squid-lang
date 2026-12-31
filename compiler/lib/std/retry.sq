@@ -28,9 +28,11 @@ pub fn transient(status: i64) -> bool {
     match status { 408 | 425 | 429 | 500 | 502 | 503 | 504 => true, _ => false }
 }
 
+extern fn _now() !time -> f64 from "squid"
+
 /// Passes a one-based attempt number. The predicate decides whether to retry.
 pub fn run<T, E>(o: Options, call: fn(i64) !any -> Result(T, E), again: fn(E) !any -> bool) !rand !time -> Result(T, Failure(E)) {
-    with_clock(o, call, again, || time.monotonic(), |s| time.sleep(s), |n| rand.int(0, n))
+    with_clock(o, call, again, || _now(), |s| time.sleep(s), |n| rand.int(0, n))
 }
 
 /// As run, with monotonic seconds, sleep in seconds and a draw in [0,n).

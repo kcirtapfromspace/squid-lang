@@ -29,7 +29,7 @@ static void net_drop(SqHandle *h) {
     NetSocket *s = (void *)h;
 #ifdef SQ_TLS
     if (s->tls) {
-        curl_easy_cleanup(s->tls);
+        tls_cleanup(s->tls);
         curl_slist_free_all(s->route);
         pthread_mutex_destroy(&s->io);
     } else
@@ -42,7 +42,7 @@ static void net_drop(SqHandle *h) {
 }
 static SqStr sqx_net__message(int64_t e) {
     char buf[256];
-    const char *p = e < 0 ? gai_strerror((int)(e + 10000)) : sq_errno_text((int)e, buf, sizeof buf);
+    const char *p = e == SQ_LIMITED ? "the limits of this program do not name that address" : e < 0 ? gai_strerror((int)(e + 10000)) : sq_errno_text((int)e, buf, sizeof buf);
     return sq_str_lossy(p, strlen(p));
 }
 static int net_ms(double s) { return s >= 0 && s <= INT_MAX / 1000.0 ? (s == 0 ? -1 : (int)ceil(s * 1000)) : -2; }
@@ -53,6 +53,20 @@ static int net_flags(int fd) {
 static int net_wait(int fd, short events, int ms) {
     struct pollfd p = {fd, events, 0};
     int r;
+    if (sq_group) {
+        double end = sq_seconds() + ms * .001;
+        for (;;) {
+            if (sq_stopping()) return ETIMEDOUT;
+            r = poll(&p, 1, sq_slice(ms));
+            if (r > 0) return 0;
+            if (r < 0 && errno != EINTR) return errno;
+            if (ms >= 0) {
+                double left = end - sq_seconds();
+                if (left <= 0) return ETIMEDOUT;
+                ms = (int)ceil(left * 1000);
+            }
+        }
+    }
     do r = poll(&p, 1, ms);
     while (r < 0 && errno == EINTR);
     return r > 0 ? 0 : r == 0 ? ETIMEDOUT : errno;
@@ -114,52 +128,13 @@ static int net_unsent(int fd) {
 }
 static int net_open(SqStr host, int64_t *port, int ms, bool server, int *out) {
     if ((uint64_t)*port > 65535 || ms == -2) return EINVAL;
-    char service[8];
-    snprintf(service, sizeof service, "%d", (int)*port);
+    if (!server && sq_stopping()) return ETIMEDOUT;
     char *name = sq_cstr(host);
     if (!name) return EINVAL;
-    struct addrinfo hints = {.ai_socktype = SOCK_STREAM, .ai_flags = AI_NUMERICSERV}, *list;
-    int e = getaddrinfo(name, service, &hints, &list);
+    int at = (int)*port;
+    const int e = sq_dial(name, &at, ms, false, server, out);
+    *port = at;
     free(name);
-    if (e) return e - 10000;
-    e = EADDRNOTAVAIL;
-    for (struct addrinfo *a = list; a; a = a->ai_next) {
-        int type = SOCK_STREAM;
-#ifdef __linux__
-        type |= SOCK_CLOEXEC;
-#endif
-        int fd = socket(a->ai_family, type, 0);
-        if (fd < 0) {
-            e = errno;
-            continue;
-        }
-        e = net_flags(fd);
-        if (!e && server) {
-            int one = 1;
-            struct sockaddr_storage addr;
-            socklen_t n = sizeof addr;
-            if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) < 0 ||
-                bind(fd, a->ai_addr, a->ai_addrlen) < 0 || listen(fd, SOMAXCONN) < 0 ||
-                getsockname(fd, (void *)&addr, &n) < 0)
-                e = errno;
-            else
-                *port = ntohs(addr.ss_family == AF_INET ? ((struct sockaddr_in *)&addr)->sin_port
-                                                        : ((struct sockaddr_in6 *)&addr)->sin6_port);
-        } else if (!e && connect(fd, a->ai_addr, a->ai_addrlen) < 0) {
-            e = errno;
-            if (e == EINPROGRESS || e == EINTR) {
-                e = net_wait(fd, POLLOUT, ms);
-                socklen_t n = sizeof e;
-                if (!e && getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &n) < 0) e = errno;
-            }
-        }
-        if (!e) {
-            *out = fd;
-            break;
-        }
-        close(fd);
-    }
-    freeaddrinfo(list);
     return e;
 }
 static SqHandle *sqx_net__open(SqStr host, int64_t *port, double timeout, bool server, int64_t *code, SqStr *peer) {
@@ -214,7 +189,7 @@ static SqHandle *sqx_net__tls(SqStr host, int64_t port, double timeout, SqStr ca
         s->fd = -1;
         sq_handle_drop(&s->h);
     }
-    if (tls) curl_easy_cleanup(tls);
+    if (tls) tls_cleanup(tls);
     curl_slist_free_all(route);
     return NULL;
 }

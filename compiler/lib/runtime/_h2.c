@@ -533,8 +533,8 @@ static bool mux_through(HttpStream *s) {
     for (;;) {
         int64_t how = m->fd < 0 ? 2 : mux_write(m, s->id, NULL, false);
         if (how != 1) return how == 0;
-        if (http_stopping(m->s)) return false;
-        mux_wait(m, 1000);
+        if (http_stopping(m->s) || sq_stopping()) return false;
+        mux_wait(m, sq_slice(1000));
     }
 }
 static int mux_stream_write(HttpStream *s, SqVec *bytes) {
@@ -556,8 +556,8 @@ static bool mux_stream_wait(HttpStream *s, int64_t until) {
     for (;;) {
         alive = !s->ended && !http_stopping(m->s) && m->fd >= 0 && mux_write(m, s->id, NULL, false) != 2;
         int64_t left = until - http_now();
-        if (!alive || left <= 0) break;
-        mux_wait(m, left < 1000 ? left : 1000);
+        if (!alive || left <= 0 || sq_stopping()) break;
+        mux_wait(m, sq_slice(left < 1000 ? (int)left : 1000));
     }
     pthread_mutex_unlock(&m->lock);
     return alive;

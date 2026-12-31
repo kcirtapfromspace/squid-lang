@@ -1,0 +1,23 @@
+fn fact(n: i64) -> i64 {
+    if n <= 1 { return 1 }
+    let below = fact(n - 1)
+    n * below
+}
+
+fn twice<T: Show>(x: T) !alloc -> str {
+    let one = "${x}"
+    one + one
+}
+
+fn main() !alloc !io {
+    let f = fact(4)
+    print(f)
+    let base = 10
+    let ys = [1, 2].map(|y| {
+        let z = y + base
+        z * 2
+    })
+    print(ys)
+    print(twice(5))
+    print(twice("ab"))
+}

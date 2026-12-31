@@ -1,0 +1,19 @@
+// The index comes first, then the value, and the check is right before the write.
+fn at(i: i64) !io !alloc -> i64 {
+    print("index ${i}")
+    i
+}
+
+fn main() !io !alloc {
+    let a = [0; 3]
+    a[at(2)] = {
+        print("value")
+        7
+    }
+    print(a)
+    a[at(-1)] += {
+        print("value")
+        7
+    }
+    print("not here")
+}

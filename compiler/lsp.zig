@@ -696,6 +696,10 @@ const Items = struct {
         var view = x.s;
         view.arena = b.a;
         const owner = switch (view.types.kind(ty)) {
+            .array => {
+                try b.add("len", 2);
+                return b.add("to_vec", 2);
+            },
             .vec => "Vec",
             .map => "HashMap",
             else => view.showPlain(ty),

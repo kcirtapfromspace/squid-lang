@@ -7,6 +7,20 @@
 - **No C compiler to install.** The installer fetches one, LLVM as the Zig project builds it (50 MB, from ziglang.org), and `squidc` uses it for every program that needs no library of the system. `SQUID_CC` and `CC` still come first.
   `cc` is still needed for programs with curl, SQLite, zlib, PostgreSQL or C libraries of your own, for `--sanitize` and for `squidc profile`. `SQUID_LLVM=no` leaves it out.
 - **What compiled with 0.2.0 compiles with this one**, as it is or after `squidc fix`: 156 programs and 1,402 signatures of the library are checked with every change. `docs/book/15-packages.md` says what is promised from now on and what is not.
+- **Tasks that end together.** `task.group(|mut g| ...)` returns when every thread started in it has ended. Once it has its result, by the last line, `return` or `?`, it asks the rest to stop; `group_within(seconds, ...)` also does so
+  when time is up. A stopped task sees what it sees when a time limit has passed, so there is nothing new to handle.
+- **Arrays of fixed size.** `[i64; 4]` is a type: four numbers that lie in the value itself, in a struct for instance, with no memory of their own. `[0; 4]` makes one. A trie with two links in each node takes 1.04 times as long as the same in Rust,
+  and three to four times as long when a `Vec` holds the links.
+- **A debugger.** `squidc debug app.sq` holds a program at a line, at a function or when a condition is true, goes on by lines, and shows variables by their names, as `print` would. A trap stops at your line, with everything still there.
+  It works with threads, and in VS Code, Neovim and other editors that speak the Debug Adapter Protocol (`editors/README.md`). `docs/book/08-tests.md` has a session.
+- **Limits: folders, ports and hosts.** `!fs` was every file and `!net` every address. `[limits]` in `squid.toml` now names what may be read, written, listened on and connected to, and `std/limits` does the same once the arguments are read.
+  It holds C code too. If the kernel cannot hold a program to them, it does not start. `docs/book/15-packages.md` and `docs/confinement.md` say more, also about what a Mac cannot do.
+- **Fixed: on a Mac, C code in a program without any rights could still get out**: type a command into the terminal it was started from, mount a network drive, reach the keyboard and the mouse, and have a service of the system fetch an address.
+- **Fixed: on a Mac, building over a program that was running killed it**, and often the new one as well. `squidc build` puts a new file in the place of the old one now, and what runs goes on undisturbed.
+- **Fixed: a call could read memory that it had just given back.** `f(mut a, a?)` with a list or text in the `Option` worked on what was left of it once `f` had changed `a`, and could give a wrong answer without a word. **0.2.0 has this mistake.**
+  Until you have a newer one, write `let x = a?` on a line of its own before the call.
+- Fixed: generic code calls the method of the trait, also where the type has one of the same name by itself. Such a program may print something else now.
+- Fixed: functions of the library that start with `_` could be called by their full name.
 
 ## 0.2.0 (2026-12-30)
 

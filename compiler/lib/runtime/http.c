@@ -59,8 +59,10 @@ static bool http_line(SqStr *out, const SqType *t, char *f, bool server) {
 }
 
 static pthread_mutex_t http_pool_lock = PTHREAD_MUTEX_INITIALIZER;
-static CURL *http_pool[8];
+static struct { CURL *curl; CURLM *multi; } http_pool[8]; // The connections are kept in `multi`.
 static int http_count;
+/// The connections in there are from when the program could reach what it could at this turn.
+static int http_pool_turn;
 
 typedef struct {
     CURL *curl;
@@ -119,8 +121,10 @@ static int64_t sqx_http__send(SqStr url, SqStr method, SqVec *headers, SqVec *bo
     struct curl_slist *list = NULL;
     long status = 0;
     int ms = net_ms(timeout);
+    const int turn = sq_net_turn;
     CURLcode rc = tls_start();
     CURL *c = NULL;
+    CURLM *multi = NULL;
     if (rc) goto done;
     if (!u || !m || !http_token(m, method.len) || ms <= 0 || limit < 0 || !http_value(u, url.len) ||
         (strncasecmp(u, "http://", 7) && strncasecmp(u, "https://", 8))) {
@@ -146,13 +150,21 @@ static int64_t sqx_http__send(SqStr url, SqStr method, SqVec *headers, SqVec *bo
         list = next;
     }
     pthread_mutex_lock(&http_pool_lock);
-    if (http_count) c = http_pool[--http_count];
+    if (turn != http_pool_turn) {
+        while (http_count) {
+            curl_easy_cleanup(http_pool[--http_count].curl);
+            curl_multi_cleanup(http_pool[http_count].multi);
+        }
+        http_pool_turn = turn;
+    }
+    if (http_count) c = http_pool[--http_count].curl, multi = http_pool[http_count].multi;
     pthread_mutex_unlock(&http_pool_lock);
-    if (!c) c = curl_easy_init();
-    if (!c) {
+    if (!c) c = curl_easy_init(), multi = curl_multi_init();
+    if (!c || !multi) {
         rc = CURLE_FAILED_INIT;
         goto done;
     }
+    curl_multi_setopt(multi, CURLMOPT_MAXCONNECTS, 5L); // As many as an easy handle keeps by itself.
     d.curl = c;
 #define HTTP_SET(k, v)                                                                                               \
     do {                                                                                                             \
@@ -192,22 +204,32 @@ static int64_t sqx_http__send(SqStr url, SqStr method, SqVec *headers, SqVec *bo
         }
     }
 #undef HTTP_SET
-    rc = curl_easy_perform(c);
+    TlsGate gate;
+    rc = tls_gate(&gate, c, NULL, ms);
+    if (!rc) {
+        rc = tls_perform(c, multi);
+        if (!rc) curl_multi_remove_handle(multi, c);
+    }
+    const char *why = tls_gate_done(&gate, c, rc);
+    if (!d.error) d.error = why;
     if (!rc) rc = curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
     long spoken = 0;
     if (!rc && !curl_easy_getinfo(c, CURLINFO_HTTP_VERSION, &spoken))
         *version = spoken == CURL_HTTP_VERSION_1_0 ? 10 : spoken == CURL_HTTP_VERSION_2_0 ? 20 : spoken == 30 ? 30 : 11;
 done:
-    if (c) {
+    if (c && multi) {
         curl_easy_reset(c);
         pthread_mutex_lock(&http_pool_lock);
-        if (http_count < 8) {
-            http_pool[http_count++] = c;
+        if (http_count < 8 && turn == sq_net_turn) {
+            http_pool[http_count].curl = c;
+            http_pool[http_count++].multi = multi;
             c = NULL;
+            multi = NULL;
         }
         pthread_mutex_unlock(&http_pool_lock);
-        if (c) curl_easy_cleanup(c);
     }
+    if (c) curl_easy_cleanup(c);
+    if (multi) curl_multi_cleanup(multi);
     curl_slist_free_all(list);
     free(u);
     free(m);
@@ -273,6 +295,7 @@ typedef struct {
 } HttpCalls;
 struct HttpServer {
     SqHandle h;
+    SqGroup *group; // Borrowed until run has joined workers and takeovers.
     int fd, threads, idle;
     int64_t limit;
     HttpCertificate *certificate;
@@ -401,6 +424,8 @@ static void sqx_http__speaks(SqHandle *h, bool three, SqFn start, SqFn feed, SqF
 static SqStr sqx_http__quic(SqHandle *h, int64_t port) {
     HttpServer *s = (void *)h;
     if (!s->certificate) return SQ_LIT("HTTP/3 needs a certificate");
+    // Its one socket can send to any address, so it would undo a limit to certain ports, whoever opens it.
+    if (sq_gated()) return SQ_LIT("HTTP/3 is not there in a program with a limited network; leave out `http3: true`");
     SqStr why = SQ_LIT("");
     s->quic = s->certificate->calls->quic(s, &why);
     char text[64];
@@ -1033,6 +1058,7 @@ static int http_takeovers_init(HttpServer *s) {
 }
 static void *http_takeover_thread(void *arg) {
     HttpTakeover *t = arg;
+    sq_group = t->server->group;
     HttpTakeovers *ts = t->server->takeovers;
     void *stack = sq_guard_stack();
     // It may have got its turn only now.
@@ -1238,12 +1264,12 @@ static bool sqx_http__stream_wait(SqHandle *h, double seconds) {
     bool alive = false;
     while (http_stream_alive(s)) {
         int64_t left = until - http_now();
-        if (left <= 0) {
+        if (left <= 0 || sq_stopping()) {
             alive = true;
             break;
         }
         struct pollfd p[] = {{s->owner->fd, POLLIN, 0}, {s->stop_fd, POLLIN, 0}};
-        if (poll(p, 2, left > INT_MAX ? INT_MAX : (int)left) < 0 && errno != EINTR) break;
+        if (poll(p, 2, sq_slice(left > INT_MAX ? INT_MAX : (int)left)) < 0 && errno != EINTR) break;
         if (p[1].revents) break;
     }
     pthread_rwlock_unlock(&s->wait);
@@ -1276,6 +1302,7 @@ static int http_stream_send(HttpStream *s, const char *data, size_t len) {
         if (errno == EINTR) continue;
         if (errno != EAGAIN) return errno;
         int64_t left = until - http_now();
+        if (sq_stopping()) return ETIMEDOUT;
         if (!pending) pending = net_unsent(fd);
         if (left <= 0) {
             // As for ordinary replies, count progress within the kernel send buffer.
@@ -1286,7 +1313,7 @@ static int http_stream_send(HttpStream *s, const char *data, size_t len) {
             continue;
         }
         struct pollfd p[] = {{fd, POLLIN | POLLOUT, 0}, {s->stop_fd, POLLIN, 0}};
-        if (poll(p, 2, (int)left) < 0 && errno != EINTR) return errno;
+        if (poll(p, 2, sq_slice((int)left)) < 0 && errno != EINTR) return errno;
         if (p[1].revents || (p[0].revents && !http_stream_alive(s))) return EPIPE;
     }
     return 0;
@@ -1748,6 +1775,7 @@ static void *http_worker(void *arg) {
     HttpWorker *w = arg;
     HttpServer *s = w->s;
     void *stack = sq_guard_stack();
+    sq_group = s->group;
     HttpEvent events[256];
     pthread_mutex_lock(&w->lock);
     bool more = false;
@@ -1820,6 +1848,10 @@ static void http_accept_all(HttpServer *s) {
     struct pollfd p = {s->fd, POLLIN, 0};
     double planned = sq_seconds();
     for (int often = 0; !http_stopping(s); often -= often > 0) {
+        if (sq_stopping()) {
+            s->stop = true;
+            break;
+        }
         double now = sq_seconds();
         if (now - planned > 0.1) {
             http_plan(s, now - planned);
@@ -1844,6 +1876,7 @@ static int64_t sqx_http__run(SqHandle *h, SqVec *fields, SqFn handler, const SqT
     (void)fields;
     HttpServer *s = (void *)h;
     if (atomic_exchange(&s->started, true)) return EALREADY;
+    s->group = sq_group;
     s->handler = handler;
     s->field = t;
     int e = http_takeovers_init(s);

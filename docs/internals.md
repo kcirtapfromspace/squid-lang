@@ -110,11 +110,17 @@ moving means copying the bits and zeroing the source.
 - Arguments go borrowed. So `len(xs)` costs no counting.
 - A read of a variable stays C text until something later in the same expression could change that variable.
   Then it is copied first (`Fun.steady`). There are no references in the language, so "could change it" is a
-  look at the tree: an assignment to the variable, or a `mut` argument rooted in it (`Mutates`).
+  look at the tree: an assignment to the variable, or a `mut` argument rooted in it (`Mutates`). A field, an element
+  and what `a?` gives still belong to the variable (`root`).
 - `for` and `match` look into their subject in place, unless the body can change it.
 - A place such as `xs[i].name` is worked out in two steps: the indexes in reading order, then, after the right
   side, the address. Taking the address gives every buffer on the way a single holder (`sq_vec_own`), so no
   address is ever kept while other code runs.
+- An array is a struct in C with the elements in it (`struct { int64_t a[4]; }`), so a copy is an assignment. A value
+  with one in it is not copied only to be looked at: it is borrowed by its address (`Fun.pointer`), and above 64 bytes
+  it goes to a function as a `const T *` (`Gen.byPointer`). In `f(a, change(mut a))` that would show the new `a`, so
+  there it is copied before, like any other value. While an array with counted parts is filled, what is not
+  there yet is zero.
 - Counts are plain until `sq_threads` is set, atomic after. That happens before the first thread exists.
 - Freeing goes 100 values deep by recursion; the rest waits in a list (`sq_later`), so a long chain cannot run
   out of stack.
@@ -195,14 +201,39 @@ millisecond, on Linux each thread has a timer that counts its processor time. It
 writes the addresses into a file that `profile.zig` reads afterwards, so a program may end in any way.
 `sq_profile_note` counts things other than time; without `SQ_PROFILE` it is nothing.
 
+## The debugger
+
+Only the compiler in Squid has `squidc debug`. There are two processes. The program is generated with `Options.debug`: each function of
+the program and its packages has an `SqFrame` with the number of the statement it is at and the addresses of its variables, and before
+each statement a byte is tested (`sq_debug_at`). The library has nothing of it. Without the option the C is what it always was.
+`runtime/debug.c`, included with `-DSQ_DEBUG`, parks the threads and has one of its own that answers over a socket: arm these stops, go
+on, who is there, which frames, copy this memory, show this value. It knows no lines and no names.
+
+All of those are in `squidc`: `stops.sq` is the table that `codegen.sq` fills, `session.sq` reads values by the descriptors that the
+program has for `print`, `debug.sq` is the prompt and `dap.sq` the protocol for editors. `runtime/native.c` starts the program, on a
+pseudo-terminal of its own so that ^C and typed lines go where they are meant to.
+
+- A stop's number is all that generated code stores, so what can be seen where is worked out in `codegen.sq`: `reveal` when a name has
+  its value, `hide` when the value moves on, `withdraw` before a frame gives its variables back. Whoever adds a way out of a scope or a
+  way to bind a name has to think of these; `tests/debug.py` walks through `tests/run` and reads every name at every step.
+- `next` compares the numbers that calls get when they begin, not how deep they are: a function that has ended and another one in its
+  place are not the same.
+- A fault (stack overflow, a bad pointer) is told of by the signal handler, which takes no lock. Nothing of the program runs after that,
+  so values are read but no `show` is called.
+- `tests/debug/X.txt` is a session as it looks; `python3 tests/debug.py --write` writes them again. Look at the difference.
+
 ## Held to its signature
 
-`may()` in `codegen.zig`, and in `codegen.sq`, sums up what `main` says and what the program contains in six bits, `sq_may`. `runtime/confine.c`, compiled at the end of each native
+`may()` in `codegen.zig`, and in `codegen.sq`, sums up what `main` says and what the program contains in ten bits, `sq_may`, and beside it stand the limits of `squid.toml` as text, `sq_limits`. `runtime/confine.c`, compiled at the end of each native
 program, makes a seccomp filter and Landlock rules from them, or a sandbox profile on a Mac. What users see is in [confinement.md](confinement.md).
 
 - On Linux with glibc it runs from `.preinit_array`, before the start code of any library. musl ignores that, so there `main` begins with it, and a Mac has nothing like it.
 - What a libc needs to live is found out by trying: after a change run `tests/confine.py` on macOS, with glibc and with musl, and once in a container whose seccomp profile
   refuses `landlock_*`.
+- `runtime/gate.c` is there only if the program has limits (`sq_may >= 64`), and always in the runner. The gate is a process that starts before anything is given up, and ends when the program's end of a socket is closed. It opens connections:
+  each wish goes over a pair of sockets of its own, whose other end the program sends there, and the connection comes back the same way. curl gets it from `tls_gate` in `tls.c`. `dial.c` is what both the gate and an unlimited program connect with.
+- On a Mac a process has one sandbox for its life. So for `limits.files` and `limits.network` the profile allows files and TCP to whoever holds an *extension*; the program begins with one for everything, and gives it back. Narrow ones for folders come from a second gate, which makes them once.
+- `tests/confine/older.c` makes a new kernel say that its Landlock is an old one.
 - `SQ_LAST_CALL` is the newest Linux system call that was looked at. Look at the new ones before you raise it.
 
 ## Native traps
@@ -310,6 +341,7 @@ becomes a JavaScript error and ends the instance, because its memory may be half
 | `std.py` | the `test` blocks inside each module of the library: its proof and its examples |
 | `fuzz.py` | random programs about reading and changing values, against a model |
 | `flow.py` | random programs about order: early exits, `defer`, `?`, `&&`, `match` inside other expressions |
+| `lengths.py` | constants that are lengths of arrays, which the compiler works out before it checks anything: random expressions against a model and against the same in a running function |
 | `regex.py` | random patterns and texts, against Python's `re` |
 | `cli.py` `lsp.py` | every command and exit code; the language server's answers |
 | `self.py` | the compiler in Squid against the one in Zig, and against itself |
@@ -318,6 +350,7 @@ becomes a JavaScript error and ends the instance, because its memory may be half
 | `http_stress.py` | the server under load, with broken and slow clients, and when it stops |
 | `http2.py` | HTTP/2: what the rules say, what an attacker would try, random frames, and other people's clients |
 | `https.py` | the same server with a certificate: the cases of `http_stress.py` and `ws.py` over TLS, and handshakes that go wrong |
+| `debug.py` | sessions with `squidc debug` from a pipe, a terminal and an editor; the programs of `tests/run` do not notice it |
 | `profile.py` | `squidc profile` names the function and the line that a program was made to be slow in |
 | `wasm.py` | the programs of `tests/run` print the same under WebAssembly, and `pub fn`s called from Node; skipped without a compiler for it and Node |
 | `postgres.py` | `std/postgres` against a real server that it starts, and against a false one that breaks off or falls silent; skipped without PostgreSQL |

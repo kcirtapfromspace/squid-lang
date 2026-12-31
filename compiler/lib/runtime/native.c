@@ -597,41 +597,367 @@ static int nb_nameless(NbBuild *b, SqStr dir) {
     return -1;
 }
 
-static SqStr sqx_native_start(SqStr runner, SqStr dir, SqVec *image, int64_t may, SqVec *args) {
-    NbBuild b = {0};
+/// The runner, and what goes to it by descriptors: the machine code and what it may do. Without an image it is the program itself.
+typedef struct {
+    int policy[2], image;
+    char **argv;
+} NbStart;
+
+static bool nb_prepare(NbBuild *b, NbStart *s, SqStr runner, SqStr dir, SqVec *image, int64_t may, SqStr limits, SqVec *args) {
+    int64_t n = sq_vec_len(args);
+    char **given = nb_args(b, args);
+    *s = (NbStart){{-1, -1}, -1, nb_alloc(b, (size_t)(n + 4) * sizeof(char *))};
+    s->argv[0] = nb_fmt(b, "%.*s", (int)runner.len, runner.ptr);
+    if (!sq_vec_len(image)) {
+        // The name comes from the runner's place: `args` begins with one too.
+        memcpy(s->argv, given, (size_t)n * sizeof *given);
+        s->argv[0] = nb_fmt(b, "%.*s", (int)runner.len, runner.ptr);
+        return true;
+    }
     uint64_t words[2] = {0x31594c4f505153ULL, (uint64_t)may}; // "SQPOLY1"
-    int policy[2] = {-1, -1};
-    int fd = nb_nameless(&b, dir);
-    bool ok = fd >= 0 && !pipe(policy);
-    if (ok) {
-        policy[0] = nb_above(policy[0]);
-        policy[1] = nb_above(policy[1]);
-        ok = policy[0] >= 0 && policy[1] >= 0 && write(policy[1], words, sizeof words) == sizeof words;
-    }
+    s->image = nb_nameless(b, dir);
+    if (s->image < 0 || pipe(s->policy)) return false;
+    s->policy[0] = nb_above(s->policy[0]);
+    s->policy[1] = nb_above(s->policy[1]);
+    if (s->policy[0] < 0 || s->policy[1] < 0 || write(s->policy[1], words, sizeof words) != sizeof words ||
+        (limits.len && write(s->policy[1], limits.ptr, (size_t)limits.len) != limits.len)) return false;
     const char *p = (const char *)image->data;
-    for (int64_t left = sq_vec_len(image); ok && left > 0;) {
-        ssize_t n = write(fd, p, (size_t)left);
-        if (n < 0 && errno == EINTR) continue;
-        ok = n > 0;
-        p += n;
-        left -= n;
+    for (int64_t left = sq_vec_len(image); left > 0;) {
+        ssize_t k = write(s->image, p, (size_t)left);
+        if (k < 0 && errno == EINTR) continue;
+        if (k <= 0) return false;
+        p += k;
+        left -= k;
     }
-    if (ok && lseek(fd, 0, SEEK_SET) == 0 && !close(policy[1])) {
-        policy[1] = -1;
-        int64_t n = sq_vec_len(args);
-        char **given = nb_args(&b, args), **argv = nb_alloc(&b, (size_t)(n + 4) * sizeof *argv);
-        argv[0] = nb_fmt(&b, "%.*s", (int)runner.len, runner.ptr);
-        argv[1] = nb_fmt(&b, "%d", policy[0]);
-        argv[2] = nb_fmt(&b, "%d", fd);
-        memcpy(argv + 3, given, (size_t)n * sizeof *argv);
+    if (lseek(s->image, 0, SEEK_SET) || close(s->policy[1])) return false;
+    s->policy[1] = -1;
+    s->argv[1] = nb_fmt(b, "%d", s->policy[0]);
+    s->argv[2] = nb_fmt(b, "%d", s->image);
+    memcpy(s->argv + 3, given, (size_t)n * sizeof *given);
+    return true;
+}
+
+static void nb_unprepare(NbStart *s) {
+    int e = errno;
+    if (s->image >= 0) close(s->image);
+    if (s->policy[0] >= 0) close(s->policy[0]);
+    if (s->policy[1] >= 0) close(s->policy[1]);
+    errno = e;
+}
+
+static SqStr sqx_native_start(SqStr runner, SqStr dir, SqVec *image, int64_t may, SqStr limits, SqVec *args) {
+    NbBuild b = {0};
+    NbStart s;
+    if (nb_prepare(&b, &s, runner, dir, image, may, limits, args)) {
         sq_flush(0);
-        execv(argv[0], argv);
+        execv(s.argv[0], s.argv);
     }
+    nb_unprepare(&s);
     const char *why = strerror(errno);
-    if (fd >= 0) close(fd);
-    if (policy[0] >= 0) close(policy[0]);
-    if (policy[1] >= 0) close(policy[1]);
     nb_free(&b);
     return sq_str_lossy(why, strlen(why));
 }
+#endif
+
+// ---- a program under the debugger: self/src/debug.sq
+#ifndef SQ_HOST
+#include <poll.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <termios.h>
+
+/// One at a time. `in` is what the program reads; with a terminal of its own that is the same as `out`, and `far` its other end.
+static struct {
+    pid_t pid;
+    int talk, in, out, err, far;
+    char *queue; // for `in`
+    size_t queued;
+    int64_t owed; // so much was printed before the message that is there, or -1 if there is none
+    struct termios mine;
+    bool raw;
+    struct winsize size;
+} nd = {.talk = -1, .in = -1, .out = -1, .err = -1, .far = -1, .owed = -1};
+static volatile sig_atomic_t nd_stopped;
+static int nd_bell[2] = {-1, -1}; // A signal right before we begin to wait has to end the waiting.
+
+static void nd_on_signal(int sig) {
+    if (sig == SIGINT) nd_stopped = 1;
+    if (sig == SIGINT || sig == SIGWINCH) {
+        int e = errno;
+        if (write(nd_bell[1], "", 1) < 0) {}
+        errno = e;
+        return;
+    }
+    // Whoever ends us gets the terminal back as it was. The program notices by itself.
+    if (nd.raw) tcsetattr(0, TCSANOW, &nd.mine);
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static const int nd_signals[] = {SIGINT, SIGWINCH, SIGTERM, SIGHUP, SIGQUIT};
+
+static void nd_listen(void) {
+    if (nd_bell[0] >= 0 || pipe(nd_bell)) return;
+    for (int i = 0; i < 2; i++) {
+        fcntl(nd_bell[i], F_SETFL, O_NONBLOCK);
+        fcntl(nd_bell[i], F_SETFD, FD_CLOEXEC);
+    }
+    struct sigaction sa = {.sa_handler = nd_on_signal};
+    for (int i = 0; i < 5; i++) sigaction(nd_signals[i], &sa, 0);
+}
+
+/// Whether ^C has come since we asked.
+static bool nd_interrupted(void) {
+    char all[64];
+    while (read(nd_bell[0], all, sizeof all) > 0) {}
+    if (!nd_stopped) return false;
+    nd_stopped = 0;
+    return true;
+}
+
+static void nd_shut(int *fd) {
+    if (*fd >= 0) close(*fd);
+    *fd = -1;
+}
+
+/// What the terminal does with keys: all of them go to the program, or lines come to us.
+static void sqx_native_debug_keys(bool raw) {
+    if (raw == nd.raw || nd.far < 0) return;
+    if (raw && tcgetattr(0, &nd.mine)) return;
+    struct termios t = nd.mine;
+    if (raw) cfmakeraw(&t);
+    if (raw) nd.raw = true; // Before it is, for `nd_on_signal`.
+    while (tcsetattr(0, TCSADRAIN, &t) && errno == EINTR) {}
+    nd.raw = raw;
+}
+
+/// Takes the program away and gives how it ended: its code, or 128 and the signal.
+static int64_t sqx_native_debug_end(void) {
+    sqx_native_debug_keys(false);
+    int64_t code = -1;
+    if (nd.pid > 0) {
+        int status;
+        // With all that it has started: it began a group of its own.
+        if (kill(-nd.pid, SIGKILL)) kill(nd.pid, SIGKILL);
+        while (waitpid(nd.pid, &status, 0) < 0 && errno == EINTR) {}
+        code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+        nd.pid = 0;
+    }
+    if (nd.in != nd.out) nd_shut(&nd.in);
+    nd.in = -1;
+    nd_shut(&nd.talk);
+    nd_shut(&nd.out);
+    nd_shut(&nd.err);
+    nd_shut(&nd.far);
+    free(nd.queue);
+    nd.owed = -1;
+    nd.queue = 0;
+    nd.queued = 0;
+    return code;
+}
+
+/// A terminal: our end and the program's. Not `openpty`, which older systems have in a library of its own.
+static bool nd_terminal(int ends[2]) {
+    ends[0] = nb_above(posix_openpt(O_RDWR | O_NOCTTY));
+    if (ends[0] < 0 || grantpt(ends[0]) || unlockpt(ends[0])) return false;
+    const char *name = ptsname(ends[0]);
+    return name && (ends[1] = nb_above(open(name, O_RDWR | O_NOCTTY))) >= 0;
+}
+
+static void nd_size(bool tell) {
+    struct winsize w;
+    if (nd.far < 0 || ioctl(0, TIOCGWINSZ, &w) || !memcmp(&w, &nd.size, sizeof w)) return;
+    nd.size = w;
+    ioctl(nd.far, TIOCSWINSZ, &w);
+    if (tell && nd.pid > 0) kill(nd.pid, SIGWINCH);
+}
+
+/// `how`: 0 shares our output and reads nothing, 1 gets a terminal of its own, 2 gets pipes. Gives why not, or nothing.
+static SqStr sqx_native_debug_start(SqStr runner, SqStr dir, SqVec *image, int64_t may, SqStr limits, SqVec *args, SqStr cwd, int64_t how) {
+    NbBuild b = {0};
+    NbStart s;
+    int talk[2] = {-1, -1}, in[2] = {-1, -1}, out[2] = {-1, -1}, err[2] = {-1, -1};
+    sqx_native_debug_end();
+    nd_listen();
+    signal(SIGPIPE, SIG_IGN);
+    bool ok = nb_prepare(&b, &s, runner, dir, image, may, limits, args) && !socketpair(AF_UNIX, SOCK_STREAM, 0, talk);
+    if (ok) ok = (talk[1] = nb_above(talk[1])) >= 0;
+    if (ok && how == 0) ok = (in[0] = open("/dev/null", O_RDONLY | O_CLOEXEC)) >= 0;
+    if (ok && how == 1) ok = nd_terminal(out);
+    if (ok && how == 2) ok = !pipe(in) && !pipe(out) && !pipe(err);
+    if (ok) {
+        if (how == 1) in[0] = err[1] = out[1];
+        char *fd = nb_fmt(&b, "%d", talk[1]), *to = nb_fmt(&b, "%.*s", (int)cwd.len, cwd.ptr);
+        // Whoever else is started must not have our ends, or nobody would notice that we are gone.
+        int ours[] = {talk[0], in[1], out[0], err[0], how == 1 ? out[1] : -1};
+        for (int i = 0; i < 5; i++) if (ours[i] >= 0) fcntl(ours[i], F_SETFD, FD_CLOEXEC);
+        sq_flush(0);
+        nd.pid = fork();
+        if (!nd.pid) {
+            // No terminal is in charge of it, so that ^C and ^Z are ours.
+            setsid();
+            for (int i = 0; i < 5; i++) signal(nd_signals[i], SIG_DFL);
+            signal(SIGPIPE, SIG_DFL);
+            if (in[0] >= 0) dup2(in[0], 0);
+            if (out[1] >= 0) dup2(out[1], 1);
+            if (err[1] >= 0) dup2(err[1], 2);
+            if (how == 2) {
+                close(in[0]);
+                close(out[1]);
+                close(err[1]);
+            }
+            setenv("SQUID_DEBUG_FD", fd, 1);
+            if (*to && chdir(to)) _exit(127);
+            execv(s.argv[0], s.argv);
+            _exit(127);
+        }
+        ok = nd.pid > 0;
+    }
+    const char *why = ok ? "" : strerror(errno);
+    nb_unprepare(&s);
+    nd_shut(&talk[1]);
+    if (how != 1) {
+        nd_shut(&in[0]);
+        nd_shut(&out[1]);
+        nd_shut(&err[1]);
+    }
+    nd.talk = talk[0];
+    nd.out = out[0];
+    nd.in = how == 1 ? out[0] : in[1];
+    nd.err = err[0];
+    nd.far = how == 1 ? out[1] : -1;
+    if (nd.in >= 0) fcntl(nd.in, F_SETFL, O_NONBLOCK);
+    if (how == 1 && ok) {
+        // What it leaves as it is has to look like ours.
+        struct termios t;
+        if (!tcgetattr(0, &t)) tcsetattr(nd.far, TCSANOW, &t);
+        memset(&nd.size, 0, sizeof nd.size);
+        nd_size(false);
+    }
+    nb_free(&b);
+    if (!ok) sqx_native_debug_end();
+    return sq_str_lossy(why, strlen(why));
+}
+
+static bool sqx_native_debug_send(SqVec *bytes) {
+    const char *p = bytes ? bytes->data : 0;
+    for (int64_t left = sq_vec_len(bytes); left > 0;) {
+        ssize_t n = nd.talk < 0 ? -1 : write(nd.talk, p, (size_t)left);
+        if (n < 0 && errno == EINTR && nd.talk >= 0) continue;
+        if (n <= 0) return false;
+        p += n;
+        left -= n;
+    }
+    return true;
+}
+
+/// For the program to read. It may take its time, so this waits here. Nothing at all is the end of it.
+static void sqx_native_debug_feed(SqVec *bytes) {
+    if (nd.in < 0) return;
+    size_t n = (size_t)sq_vec_len(bytes);
+    if (!n && nd.far < 0) return nd_shut(&nd.in);
+    char *more = n ? realloc(nd.queue, nd.queued + n) : 0;
+    if (!more) return;
+    nd.queue = more;
+    memcpy(more + nd.queued, bytes->data, n);
+    nd.queued += n;
+}
+
+static void sqx_native_debug_signal(int64_t sig) { if (nd.pid > 0) kill(nd.pid, sig == 15 ? SIGTERM : SIGKILL); }
+
+static SqVec *nd_event(char kind, const void *p, size_t n) {
+    SqVec *v = sq_vec_with((int64_t)n + 1, &sq_t_u8);
+    v->data[0] = kind;
+    if (n) memcpy(v->data + 1, p, n);
+    v->len = (int64_t)n + 1;
+    return v;
+}
+
+/// Waits for whatever comes first, and says by its first byte what it is: `o` and `e` what the program printed, `m` what it has
+/// told us, `k` keys (only if `keys`), `K` no more of them, `i` for ^C, `x` it has ended, `t` nothing for `ms` milliseconds.
+/// What was printed before a message comes before it. Only that: another thread may print without end.
+static SqVec *sqx_native_debug_wait(int64_t ms, bool keys) {
+    char buf[1 << 16];
+    for (;;) {
+        if (nd_interrupted()) return nd_event('i', 0, 0);
+        nd_size(true);
+        struct pollfd all[6] = {
+            {.fd = nd.out, .events = (short)(POLLIN | (nd.queued && nd.in == nd.out ? POLLOUT : 0))}, {.fd = nd.err, .events = POLLIN},
+            {.fd = nd.talk, .events = POLLIN}, {.fd = keys ? 0 : -1, .events = POLLIN},
+            {.fd = nd.queued && nd.in != nd.out ? nd.in : -1, .events = POLLOUT}, {.fd = nd_bell[0], .events = POLLIN}};
+        int n = poll(all, 6, (int)ms);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return nd_event('t', 0, 0);
+        }
+        if (!n) return nd_event('t', 0, 0);
+        if (all[3].revents) {
+            ssize_t k = read(0, buf, sizeof buf);
+            if (k < 0 && errno == EINTR) continue;
+            return k > 0 ? nd_event('k', buf, (size_t)k) : nd_event('K', 0, 0);
+        }
+        if (all[2].revents && nd.owed < 0) {
+            nd.owed = 0;
+            for (int i = 0, k; i < 2; i++) if (all[i].fd >= 0 && !ioctl(all[i].fd, FIONREAD, &k)) nd.owed += k;
+        }
+        for (int i = 0; i < 2 && nd.owed; i++) {
+            if (!(all[i].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+            ssize_t k = read(all[i].fd, buf, sizeof buf);
+            if (k > 0 && nd.owed > 0) nd.owed = nd.owed > k ? nd.owed - k : 0;
+            if (k > 0) return nd_event(i ? 'e' : 'o', buf, (size_t)k);
+            if (k < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+            if (i) nd_shut(&nd.err);
+            else {
+                if (nd.in == nd.out) nd.in = -1;
+                nd_shut(&nd.out);
+            }
+        }
+        if ((all[0].revents | all[4].revents) & POLLOUT && nd.queued) {
+            ssize_t k = write(nd.in, nd.queue, nd.queued);
+            if (k > 0) {
+                nd.queued -= (size_t)k;
+                memmove(nd.queue, nd.queue + k, nd.queued);
+            } else if (errno != EAGAIN && errno != EINTR) nd.queued = 0;
+        } else if (all[4].revents) nd.queued = 0;
+        if (all[2].revents) {
+            nd.owed = -1;
+            ssize_t k = read(nd.talk, buf, sizeof buf);
+            if (k > 0) return nd_event('m', buf, (size_t)k);
+            if (k < 0 && errno == EINTR) continue;
+            nd_shut(&nd.talk);
+            return nd_event('x', 0, 0);
+        }
+    }
+}
+
+/// The program is about to end by itself. Gives how, once it has.
+static int64_t sqx_native_debug_ended(void) {
+    int status, code = -1;
+    if (nd.pid > 0) {
+        while (waitpid(nd.pid, &status, 0) < 0 && errno == EINTR) {}
+        nd.pid = 0;
+        code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+    }
+    return code;
+}
+
+/// One line of ours, byte by byte, as what follows may be for the program. `i`: ^C instead. `K`: there are no more.
+static SqVec *sqx_native_debug_line(void) {
+    char line[4096], c;
+    size_t n = 0;
+    nd_listen();
+    for (;;) {
+        struct pollfd all[2] = {{.fd = 0, .events = POLLIN}, {.fd = nd_bell[0], .events = POLLIN}};
+        if (poll(all, 2, -1) < 0 && errno != EINTR) return nd_event('K', 0, 0);
+        if (nd_interrupted()) return nd_event('i', 0, 0);
+        if (!all[0].revents) continue;
+        ssize_t k = read(0, &c, 1);
+        if (k < 0 && errno == EINTR) continue;
+        if (k <= 0 && !n) return nd_event('K', 0, 0);
+        if (k <= 0 || c == '\n') return nd_event('k', line, n);
+        if (n < sizeof line) line[n++] = c;
+    }
+}
+
+static bool sqx_native_debug_terminal(int64_t fd) { return isatty((int)fd); }
 #endif

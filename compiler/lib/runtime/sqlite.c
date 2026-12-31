@@ -201,7 +201,7 @@ static int sql_rows(sqlite3_stmt *s, const SqType *t, SqVec **rows, bool one, Sq
                 if (!name) return SQLITE_NOMEM;
                 if (!strcmp(name, t->fields[i].name)) {
                     if (!sql_supported(t->fields[i].type, true))
-                        return sql_field_error(msg, "unsupported field: ", t->fields[i].name);
+                        return sql_field_error(msg, t->fields[i].type->kind == SQ_ARRAY ? "a column needs a `Vec(u8)`, not an array: " : "unsupported field: ", t->fields[i].name);
                     cols[i] = j;
                     given |= UINT64_C(1) << i;
                     break;

@@ -2,6 +2,7 @@
 
 extern fn _read(line: bool, max: i64, mut bytes: Vec(u8)) !io !alloc -> bool from "squid"
 
+/// A group stop cannot wake a read from standard input.
 /// One line without LF or CRLF, replacing invalid UTF-8. None at EOF or on failure.
 pub fn read_line() !io !alloc -> Option(str) {
     let bytes: Vec(u8) = []

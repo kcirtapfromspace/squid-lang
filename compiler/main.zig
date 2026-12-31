@@ -30,6 +30,7 @@ const usage =
     \\                                  --confined: stop where the system cannot hold it to what `main` says; --unconfined
     \\    run, test, build              --sanitize (address, undefined, leaks) or --sanitize=thread (native)
     \\  squidc profile [PATH] [-- ARGS]  where the time goes     --folded FILE for a flame graph viewer; --json
+    \\  squidc debug [PATH] [-- ARGS]  hold it, step, look inside  --dap for editors
     \\  squidc fmt [PATHS]            lay the code out           --check only says which files differ
     \\  squidc fix [PATH]             apply the fixes that `check` suggests
     \\  squidc doc std/NAME [ITEM]    what a module offers       also ./file.sq; alone it lists the modules
@@ -177,6 +178,11 @@ const App = struct {
         if (options.target == .native) try c.appendSlice(app.a, noInclude(project.trace_c));
         try c.appendSlice(app.a, noInclude(project.runtime_c));
         if (options.lines) try c.appendSlice(app.a, noInclude(project.profile_c));
+        const dials = for (p.modules.items) |m| {
+            if (std.mem.eql(u8, m.name, "std/net") or std.mem.eql(u8, m.name, "std/postgres")) break true;
+        } else false;
+        if (options.target == .native and (dials or out.may >= 64)) try c.appendSlice(app.a, noInclude(project.dial_c));
+        if (out.may >= 64) try c.appendSlice(app.a, noInclude(project.gate_c));
         if (options.target == .native) try c.appendSlice(app.a, noInclude(project.confine_c));
         try c.appendSlice(app.a, "\n// native modules\n");
         const runtime_end = c.items.len;
@@ -1081,6 +1087,7 @@ fn run(init: std.process.Init) !void {
     else if (is(cmd, "run")) try app.cmdRun() //
     else if (is(cmd, "test")) try app.cmdTest() //
     else if (is(cmd, "prove")) App.fatal("this is the compiler that builds the first one; `prove` is in the compiler written in Squid: squidc build self --release -o squidc", .{})
+    else if (is(cmd, "debug")) App.fatal("this is the compiler that builds the first one; `debug` is in the compiler written in Squid: squidc build self --release -o squidc", .{})
     else if (is(cmd, "profile")) try app.cmdProfile() //
     else if (is(cmd, "version") or is(cmd, "--version")) return Io.File.stdout().writeStreamingAll(init.io, "squidc " ++ version ++ "\n") //
     else if (is(cmd, "help") or is(cmd, "--help")) return Io.File.stdout().writeStreamingAll(init.io, app.diags.print(usage, .{version})) //

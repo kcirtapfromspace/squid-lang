@@ -1,0 +1,4 @@
+["", "x"]
+tests/run/trap_order5.sq:8:13: trap: index 2 is out of range; the length is 2
+  in main
+exit 134

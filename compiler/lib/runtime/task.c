@@ -33,6 +33,11 @@ static void sq_task_sleep(double seconds) {
 static SqHandle *sqx_task__spawn(SqFn f SQ_UNUSED, const SqSite *site) { sq_trap(site, "threads do not work in WebAssembly"); }
 static void sqx_task__join(SqHandle *h SQ_UNUSED, const SqSite *site) { sq_trap(site, "threads do not work in WebAssembly"); }
 static int64_t sqx_task_cores(void) { return 1; }
+static bool sqx_task_stopping(void) { return false; }
+static SqHandle *sqx_task__begin(bool limited SQ_UNUSED, double seconds SQ_UNUSED) { return NULL; }
+static void sqx_task__finish(SqHandle *h SQ_UNUSED) {}
+static void sqx_task__stop(SqHandle *h SQ_UNUSED) {}
+static void sqx_task__current(SqHandle *h SQ_UNUSED, const SqSite *site SQ_UNUSED) {}
 
 typedef struct {
     SqHandle h;
@@ -113,33 +118,46 @@ static void sq_task_cond(pthread_cond_t *c) {
     pthread_condattr_destroy(&a);
 #endif
 }
-/// False once `until` has come.
+/// False on stop or timeout. After a slice the caller checks its predicate again.
 static bool sq_task_wait(pthread_cond_t *c, pthread_mutex_t *lock, double until) {
+    bool sliced = false;
+    if (sq_group) {
+        if (sq_stopping()) return false;
+        double next = sq_seconds() + SQ_SLICE_MS * .001;
+        if (until > next) {
+            until = next;
+            sliced = true;
+        }
+    }
 #ifdef __APPLE__
     double t = until - sq_seconds();
-    if (t <= 0) return false;
+    if (t <= 0) return sliced;
 #else
     double t = until;
 #endif
     struct timespec ts = {(time_t)t, (long)((t - floor(t)) * 1e9)};
 #ifdef __APPLE__
-    return pthread_cond_timedwait_relative_np(c, lock, &ts) != ETIMEDOUT;
+    return pthread_cond_timedwait_relative_np(c, lock, &ts) != ETIMEDOUT || sliced;
 #else
-    return pthread_cond_timedwait(c, lock, &ts) != ETIMEDOUT;
+    return pthread_cond_timedwait(c, lock, &ts) != ETIMEDOUT || sliced;
 #endif
 }
 
 // ---- threads
 
-typedef struct {
+typedef struct SqTask {
     SqHandle h;
     pthread_t thread;
+    struct SqTask *next;
     pthread_mutex_t lock;
     bool joined;
+    _Atomic bool over; // Known in a group only.
     int64_t id;
 } SqTask;
 typedef struct {
     SqFn f;
+    SqGroup *group;
+    SqTask *task; // In a group, which keeps it until the thread has ended.
     int64_t id;
 } SqTaskStart;
 /// Of the task this thread runs; 0 elsewhere. The system gives a `pthread_t` to a new thread as soon as
@@ -155,13 +173,44 @@ static void sq_task_drop(SqHandle *h) {
 static void *sq_task_main(void *p) {
     SqFn f = ((SqTaskStart *)p)->f;
     sq_task_id = ((SqTaskStart *)p)->id;
+    sq_group = ((SqTaskStart *)p)->group;
+    SqTask *t = ((SqTaskStart *)p)->task;
     free(p);
     void *stack = sq_guard_stack();
     ((void (*)(SqEnv *))f.fn)(f.env);
     sq_fn_drop(f);
     sq_unguard_stack(stack);
     sq_tasks--;
+    if (t) t->over = true;
     return 0;
+}
+static void sqx_task__join(SqHandle *h, const SqSite *site);
+/// Takes a task into the group. A server can go through millions of them, so the ones that have ended leave now and then.
+static void sq_group_add(SqGroup *g, SqTask *t, const SqSite *site) {
+    SqTask *over = NULL;
+    sq_retain(&t->h.h);
+    pthread_mutex_lock(&g->lock);
+    t->next = g->first;
+    g->first = t;
+    if (++g->tasks >= g->look_at) {
+        for (SqTask **at = &g->first, *x; (x = *at);) {
+            if (!x->over) {
+                at = &x->next;
+                continue;
+            }
+            *at = x->next;
+            x->next = over;
+            over = x;
+            g->tasks--;
+        }
+        g->look_at = g->tasks < 32 ? 64 : g->tasks * 2;
+    }
+    pthread_mutex_unlock(&g->lock);
+    for (SqTask *x; (x = over);) {
+        over = x->next;
+        sqx_task__join(&x->h, site);
+        sq_handle_drop(&x->h);
+    }
 }
 static SqHandle *sqx_task__spawn(SqFn f, const SqSite *site) {
     if (!sq_threads) sq_threads = true; // Once: other threads read it without a lock.
@@ -170,7 +219,7 @@ static SqHandle *sqx_task__spawn(SqFn f, const SqSite *site) {
     static _Atomic int64_t last;
     t->id = ++last;
     SqTaskStart *start = sq_alloc(sizeof *start);
-    *start = (SqTaskStart){f, t->id};
+    *start = (SqTaskStart){f, sq_group, sq_group ? t : NULL, t->id};
     sq_retain((SqHdr *)f.env);
     sq_tasks++;
     pthread_attr_t a;
@@ -178,6 +227,7 @@ static SqHandle *sqx_task__spawn(SqFn f, const SqSite *site) {
     pthread_attr_setstacksize(&a, 8 << 20);
     if (pthread_create(&t->thread, &a, sq_task_main, start)) sq_trap(site, "the system cannot start another thread");
     pthread_attr_destroy(&a);
+    if (sq_group) sq_group_add(sq_group, t, site);
     return &t->h;
 }
 static void sqx_task__join(SqHandle *h, const SqSite *site) {
@@ -191,6 +241,44 @@ static void sqx_task__join(SqHandle *h, const SqSite *site) {
 static int64_t sqx_task_cores(void) {
     long n = sysconf(_SC_NPROCESSORS_ONLN);
     return n < 1 ? 1 : n;
+}
+
+// ---- Groups
+
+static bool sqx_task_stopping(void) { return sq_stopping(); }
+static void sq_group_drop(SqHandle *h) {
+    pthread_mutex_destroy(&((SqGroup *)h)->lock);
+    free(h);
+}
+static SqHandle *sqx_task__begin(bool limited, double seconds) {
+    SqGroup *g = sq_handle_new(sizeof *g, sq_group_drop);
+    pthread_mutex_init(&g->lock, NULL);
+    g->parent = sq_group;
+    if (limited) {
+        if (seconds > 0) g->until = sq_task_until(seconds);
+        else g->stop = true;
+    }
+    sq_group = g;
+    return &g->h;
+}
+static void sqx_task__current(SqHandle *h, const SqSite *site) {
+    if ((SqGroup *)h != sq_group) sq_trap(site, "spawn outside the current group");
+}
+static void sqx_task__stop(SqHandle *h) { ((SqGroup *)h)->stop = true; }
+static void sqx_task__finish(SqHandle *h) {
+    SqGroup *g = (SqGroup *)h;
+    g->stop = true;
+    // A child may add another child while we join it. Only members can append.
+    for (;;) {
+        pthread_mutex_lock(&g->lock);
+        SqTask *t = g->first;
+        if (t) g->first = t->next;
+        pthread_mutex_unlock(&g->lock);
+        if (!t) break;
+        sqx_task__join(&t->h, sq_site);
+        sq_handle_drop(&t->h);
+    }
+    sq_group = g->parent;
 }
 
 // ---- Channel
@@ -228,8 +316,11 @@ static SqHandle *sqx_task__channel(int64_t room, SqVec *shape SQ_UNUSED, const S
 static bool sqx_task__send(SqHandle *h, const void *x, const SqType *t) {
     SqChannel *c = (SqChannel *)h;
     pthread_mutex_lock(&c->lock);
-    while (c->n == c->room && !c->closed) pthread_cond_wait(&c->taken, &c->lock);
-    bool ok = !c->closed;
+    while (c->n == c->room && !c->closed) {
+        if (!sq_group) pthread_cond_wait(&c->taken, &c->lock);
+        else if (!sq_task_wait(&c->taken, &c->lock, INFINITY)) break;
+    }
+    bool ok = !c->closed && c->n < c->room;
     if (ok) {
         memcpy(c->ring + (c->first + c->n++) % c->room * t->size, x, t->size);
         sq_retain_as(t, x);
@@ -244,8 +335,8 @@ static bool sqx_task__receive(SqHandle *h, double seconds, SqVec **out, const Sq
     double until = sq_task_until(seconds);
     pthread_mutex_lock(&c->lock);
     while (c->n == 0 && !c->closed)
-        if (seconds < 0) pthread_cond_wait(&c->sent, &c->lock);
-        else if (!sq_task_wait(&c->sent, &c->lock, until)) break;
+        if (seconds < 0 && !sq_group) pthread_cond_wait(&c->sent, &c->lock);
+        else if (!sq_task_wait(&c->sent, &c->lock, seconds < 0 ? INFINITY : until)) break;
     bool ok = c->n > 0;
     if (ok) {
         memcpy((*out)->data + (*out)->len++ * t->size, c->ring + c->first * t->size, t->size);

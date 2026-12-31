@@ -5,6 +5,7 @@
 #include "hash.c"
 #include "io.c"
 #include "json.c"
+#include "limits.c"
 #include "native.c"
 #include "net.c"
 #include "proc.c"

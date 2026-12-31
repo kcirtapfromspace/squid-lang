@@ -758,6 +758,11 @@ def refused(root):
     source = https.HELD.replace(", certificate: .some(c)", ", http3: true").replace("let pems =", "let _ =").replace("    let c = http.certificate(pems[0], pems[1])?\n", "")
     r = subprocess.run([https.build(root, source, "bare")], input=b"", capture_output=True)
     assert r.returncode == 1 and b"HTTP/3 needs a certificate" in r.stderr, r
+    # One socket sends to everybody, so it is not for a program that may reach only some.
+    source = https.LIMITED.replace("certificate: .some(c)", "certificate: .some(c), http3: true")
+    assert source != https.LIMITED
+    r = subprocess.run([https.project(root, source, "limited3")[0]], cwd=root, input=b"", capture_output=True)
+    assert r.returncode == 1 and b"HTTP/3 is not there in a program with a limited network" in r.stderr, r
     # Somebody else has that port of UDP.
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         s.bind(("127.0.0.1", 0))

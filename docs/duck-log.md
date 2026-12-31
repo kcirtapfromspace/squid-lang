@@ -19641,3 +19641,480 @@ were kept, confine, docs, libs, libs_media, libs_services, std, audit, postgres,
 tls, ws and http_stress. This sandbox denies local sockets, writing under the
 home directory for confine, and downloading Unicode data for libs_media.
 With squidc-self the same 14 of 26 suites passed in 123 s under the lock.
+### Round 24, tasks that end together: built by Codex, reviewed by Claude
+
+The sandbox had refused every listener, so the coordinator ran what needs one. What came of the review:
+
+- *A group kept each of its threads until its own end.* 6,000 tasks that had ended and that nobody joined held 6,004 stacks and 99 MB. A server lives in a group for months. Those that have ended leave now whenever their number has doubled: 37 stacks, 2.6 MB.
+- *A request in a group opened a connection of its own*, 20 for 20, since its curl handle was new each time. Handles are kept in pairs now, inside of groups and outside: one connection.
+- *A test expected too much.* A WebSocket whose time runs out in the middle of a message is closed, today as before; between two messages it goes on. Both are tested now.
+- The first form of the test for the threads waited for a line that `print` had kept back.
+- *Is the server slower?* By the clock it seemed so, by up to 19 % on a computer that others were using. By the processor's count of instructions it is not:
+  26,530 for each request before and 26,469 after, with 32 at a time, and 46,460 and 46,731 with one (three runs each).
+
+Codex's account:
+
+Who owns a thread? The innermost group on the calling thread, including for plain
+spawn and map workers. Outside a group nothing changes. Group.spawn checks that
+the receiver is current. A copied group can signal stop later but cannot reopen
+a scope. A group owns a reference to each thread handle, never its result.
+Return a Task and join it later as often as usual. Join always waits, even on
+stop. There is no substitute value of T.
+
+When does it end? The callback runs in the group too. A deferred finish sets
+stop, drains the list one join at a time outside its lock, then restores the
+parent. Only members can add work, so once the last join returns nobody can
+append. A thread borrows the group until then. Nested groups borrow their
+parents and check atomic stop flags up the chain. Deadlines use monotonic time.
+A failed result only matters when the callback returns it.
+
+How to wake? Bound grouped waits to 10 ms and recheck, including after a
+condition timeout. A stop between check and sleep costs one slice at most
+plus scheduling. This costs up to 100 wakeups/s per blocked thread but no
+descriptors, timer threads, registration locks or races over waiter lifetime.
+Keep ordinary waits intact. Drive grouped curl transfers with the multi API.
+Ready channel values and set events still win. Locks, foreign calls including
+blocking DNS, and unlimited process waits can hold up exit. No forced unwind.
+
+#### Review and checks
+
+The sandbox refused the separate Codex CLI. A read-only Codex reviewer checked
+the design and diff. Took the points about retaining the original handle across
+a mutable callback, publishing only after pthread_create, full channels, timers,
+HTTP workers and takeover threads, and retry budgets. Kept Event for signals
+with a separate lifetime. Map already joins and now inherits its caller's group.
+Blocking library calls can
+still take longer than one slice.
+
+Median of seven runs of the same ungrouped build on Apple silicon, before and
+after, in ms: 500,000 integers over a 64-place channel between two threads
+44.55 to 42.96, 50 maps of 10,000 integers adding one 139.07 to 134.30.
+No claim of a speedup. The sandbox refused listen for http_stress. Run that,
+ws and tls outside it, including with ThreadSanitizer. The old compiler rejected
+each new program and gave NAM_UNKNOWN instead of TGT_NO_THREADS on Wasm.
+Disabling grouped sleep in generated C also made the first check hang past 1 s.
+
+### Round 24, arrays of fixed size: built by a Claude agent, reviewed by Codex and by the coordinator
+
+What the coordinator added:
+
+- *How bad is `f(mut a, a?)` in 0.2.0?* `tests/alias.py` puts together every place that can hold a list, every way to read it and a call that takes it away meanwhile: 350 ways, right in all of them now,
+  under the sanitizer and in our own machine code. 0.2.0 knows no arrays; of the 294 ways without them it gets 8 wrong, all of the form `x?` as an argument by itself. It prints -6 for 43 and says nothing.
+  The cause is one missing line in `root`, which says what variable a value lies in.
+- The random programs had not found it since none of them hands over `x?` and `mut x` in one call. That is what the new test is for.
+- One program that mixes arrays with maps, closures, threads, JSON and patterns: the same by C, under the sanitizer, with `squidc build` and in our own machine code.
+
+The agent's account:
+
+`[T; N]`, on the branch `arrays`. What it is for the one who writes programs stands in `docs/book/03-types.md`; how the
+generated code treats it in `docs/internals.md`. Here is why it is so, what the reviews said, and what was measured.
+
+#### The design
+
+- **Bytes in the value.** In C it is `struct { T a[N]; }`: no header, no count, no pointer. With N = 0 it is one byte
+  that nobody reads. Types are interned by element and length.
+- **The length is a number or the name of a constant**, 0 to 65,536. Not `SIZE * 2` in place; a `const` for it works.
+  The length is needed before anything is checked, so `constants.zig` / `constants.sq` work out constants made of whole
+  numbers by themselves (`known`), with the types and the overflow of the running program. What would stop the program,
+  or needs more than an `i64` on the way, has no value, and then the message says so. `tests/lengths.py` holds this
+  against a model and against functions with the same expressions.
+- **A known constant is written as a number** in the C now. That was free once the value was there.
+- **A value with an array in it has 65,536 bytes at most.** What an enum holds is measured, its tag comes on top, so
+  `Option([u8; 65536])` works. Only types with an array in them are looked at; nothing that compiled before is refused.
+- **`[a, b]` is an array only where the type is known.** So no program changes its meaning. `[x; N]` always is one.
+- **Reading in place.** A value with an array in it is looked at where it is (`Fun.pointer`), and above 64 bytes it goes
+  to a function as `const T *`. One helper decides that for the definition, the prototype, thunks, closures, `show` and
+  every caller (`Gen.byPointer`). If something later in the expression, or the call itself, changes the variable, the
+  value is copied first, as for every other value.
+- **Order.** `a[i] = v`: index, value, check, write. As for lists.
+- **Equality** compares bytes only for whole numbers. Structs have gaps, and floats have two zeros.
+- **Patterns.** The number of elements is checked by the compiler. Whether everything is covered is worked out only for
+  the positions that some pattern names, so `[.., 0]` on 65,536 elements costs nothing.
+- **`squidc prove`** knows `a.len()` is N, also for a parameter, after a write and after a `mut` call.
+- `squidc fix` does nothing about arrays. It would have to know that a `Vec` never grows.
+
+#### What the review of the design changed
+
+Codex read the design before the code. Taken:
+
+- the exact arithmetic of the evaluator (mine passed no type into the right side of a shift, and refused valid zeros),
+- one place that decides about `const T *`, and the two callers I had missed: `show` and the special case of `fold`,
+- the pointer is taken where the value is read, not where it is used, so that `f(rows[i], change(mut i))` is right,
+- one byte for N = 0, a bound for the payload of an enum, `memcmp` only for whole numbers,
+- `PAT_ARITY` also in `match`, coverage by position, `sq_finite` through arrays, zero before a counted array is filled,
+- `f<[i64; 2]>(a)` in the parser, equal lengths in `infer`, a test of the evaluator against a model, a test of recursion.
+
+Not taken: warnings about large frames, and any promise about the stack beyond 64 KiB for a value. A stack that is full
+stops the program with a message, in C, in our own machine code and on WebAssembly (tested with 64 KiB in each frame).
+No array moves to the heap by itself.
+
+#### What the review of the code found
+
+Three times the service that Codex runs on stopped a request as a possible security matter: for the design, for the code,
+and for the repairs, after it had read for a while. Its message asks to put the question in other words. That was done,
+in smaller parts, about programs that print the wrong thing, and all of them were answered: the design, the code in three
+parts, and the repairs in two.
+
+**Older than arrays, and fixed here:**
+
+1. **`f(mut a, a?)` read freed memory**, with a plain `Option(Vec(i64))`. The value of `a?` lies in `a`, and nobody knew:
+   `root` stopped at the `?`. The call set `a` to `.none`, and its other argument was gone. `tests/run/borrowed_try.sq`;
+   the sanitizer reports `heap-use-after-free` with the compiler from before this branch. **0.2.0 has this.**
+2. **`Vec._reorder(mut xs, order)` could be called from a program.** Functions that the library keeps to itself were only
+   closed as methods, not by their full name, and this one believes its indexes. `tests/errors/hidden.sq`.
+3. **Generic code called the wrong method** when a type had one of the same name as the trait: with
+   `impl Cost for str { fn len(self) ... }`, `x.len()` in `fn f<T: Cost>(x: T)` was the length of the text. Now it is the
+   trait's. `tests/run/trait_names.sq`. This changes what such a program prints.
+4. In `put(mut a[i], b[i])` and `a[i] += b[i]` with texts the program stopped at `a[i]` when both indexes were wrong. It
+   is `b[i]` now. `tests/run/trap_order4.sq` to `6`.
+5. An element that is nothing was not looked for: `xs[5]` on an empty `Vec(unit)`, as a statement, went on.
+   `tests/run/trap_unit.sq`.
+
+**Mistakes of this branch, fixed:**
+
+6. `let [a, .., b] = [1; 2]` was refused: a `..` that stands for nothing lost the elements after it.
+7. Types that are too wide only for what a generic function is called with were not refused: `[Option(T); 5000]` with
+   `T = i64`, `Vec([T; 9000])` in a struct.
+8. `a[1 + 2]` and `a[-N]` were left to the running program.
+9. An empty struct was counted with no bytes, and has one.
+10. `0 << 63` was no length, `[0; 9223372036854775808]` was reported with another number, and two hints led nowhere
+   (`.filled`, `.append`).
+11. Weak tests: `flow.py` never got to a write into an array in its first 200 programs, the test of floats in `prove.py`
+    could not fail, the property tests at the end of the random programs never ran, and nobody checked that what has no
+    value as a constant really stops the program.
+12. The first repair of point 3 remembered the trait by the place in the source, and a default of a generic struct
+    (`f: fn(T) -> i64 = |a| a.len()`) could be looked at by somebody else before, or for other bounds after. Now each
+    struct's defaults are checked by themselves before anybody uses them. `tests/run/trait_defaults.sq`.
+
+**Not taken:**
+
+- `if c { [1, 2] } else { [1; 2] }` is refused, and the other way round it works. The first branch decides, as with
+  numbers. Say the type.
+- `struct Stop { children: [Stop; 0] }` is endless. Rust says the same.
+- The tag of an enum does not count (see above; the book says it now).
+- `struct Box<T> { f: fn([T; 9000]) -> i64 }` may be named with `T = i64`. The function that would go in there is refused.
+- What happens if the library has no `Vec._from_array`: the library is part of the compiler.
+
+#### What was found on the way
+
+- Chains of constants are worked out without recursion now; 20,000 of them were too many for the stack of `squidc-self`.
+- Two mistakes put into the generator on purpose were not noticed by the random programs at first. One of them is why
+  `tests/run/arrays_late.sq` and `x_late` in `fuzz.py` exist. The other one, the order of two traps, only the written
+  tests see: the model does not know which of two traps comes first.
+
+#### Speed
+
+Three programs of our own, each in Squid and in Rust with the same algorithm, none of them from `evals/`. `squidc build`
+against `rustc -O -C overflow-checks=on -C codegen-units=1`, five rounds, alternating, user time, on an M-series Mac that
+had other work to do as well (a load of about 5). Best round of each, and the median of the five ratios; two runs.
+
+| | Squid | Rust | best / best | median |
+|---|---:|---:|---:|---:|
+| `bits`: a trie, two links in the node, `[i64; 2]` | 0.220 / 0.202 s | 0.212 / 0.194 s | 1.04 / 1.04 | 1.07 / 1.04 |
+| `nibbles`: a trie, 16 links, `[i64; 16]` | 0.271 / 0.209 s | 0.249 / 0.193 s | 1.09 / 1.08 | 1.07 / 1.09 |
+| `turns`: products of 4×4 matrices by value | 0.212 / 0.210 s | 0.212 / 0.210 s | 1.00 / 1.00 | 1.00 / 1.00 |
+| `bits` with a `Vec` for the two links | 0.861 / 0.613 s | | | |
+
+The goal was 1.10. In `nibbles` the loop over the array is the same as Rust's, instruction for instruction; what is left
+is in filling a `Vec(u8)`. With a `Vec` for the links the same trie takes three to four times as long. An earlier run
+under a load of 40 gave the same ratios (1.00, 1.11, 1.02) and times three times as long.
+
+`evals/heldout2/prefixes.sq` was not touched and not measured again. It has its links in a `Vec`, so nothing changes for
+it until somebody writes it with an array, and then it is no blind trial any more.
+
+The compiler itself takes as long as before (`check` of `self`: 0.05 s, five times each). The C of the 45 programs in
+`evals/` differs from before; in the one that was looked at (`sort`) only in the library itself and its line numbers.
+
+#### Tests
+
+- `tests/all.py`: 26 of 26 with `squidc`, 26 of 26 with `squidc-self`. `tests/self.py compare`: 295 of 295 programs the
+  same, with the C for WebAssembly, for browsers and of the tests.
+- `tests/native.py 150 9000`: all of it by way of our own machine code, without falling back.
+- `tests/native_read.py`: nothing refused.
+- `tests/kept.py` from `v1` (what 0.2.0 compiled still compiles), with both compilers of this branch: 156 programs, 1402
+  signatures, 0 exceptions. It has no program that points 2 or 3 above would change.
+- Random programs beyond the default ones: some 1,500 in all, with both compilers and both ways, none wrong at the end.
+- Each new test was seen to fail: with the compiler from before, or with a mistake put in on purpose.
+
+### Round 24, the debugger: built by a Claude agent, reviewed by Codex and by the coordinator
+
+What the coordinator added:
+
+- *Arrays.* The debugger and the arrays were built side by side and knew nothing of each other. A session with nested arrays, a parameter that is handed over by its address, an array in an `Option` and one without elements
+  (`tests/debug/arrays.sq`) gives the same by both ways to machine code. The programs of `tests/run` with arrays are stepped through as well: 336 checks.
+- `backtrace` in full, beside `where` and `bt`: it was the first thing the reviewer typed.
+- The part inside of the program was read for what somebody else could do with it: it talks over a pair of sockets that `squidc` has opened, and listens nowhere.
+
+The agent's account:
+
+#### Design
+
+Two processes. `squidc` has the sources, the tables and both faces; the program has a stop at each statement, a list of its calls for each
+thread, and one thread more that answers over a socket. It knows nothing of lines, names or types.
+
+| | |
+|---|---|
+| `self/src/codegen.sq`, "for the debugger" | the stops, and which names have a value where (`Options.debug`) |
+| `self/src/stops.sq` | the tables that this fills |
+| `compiler/lib/runtime/debug.c` | holding, stepping and answering, in the program; only with `SQ_DEBUG` |
+| `compiler/lib/runtime/native.c`, last part | starts the program, feeds it, waits for whatever comes first |
+| `self/src/session.sq` | values, breakpoints, conditions |
+| `self/src/debug.sq`, `self/src/dap.sq` | the prompt; the Debug Adapter Protocol |
+
+Decisions, with the reason for each:
+
+- **All threads stop when one does**, each at its next statement; one that waits in the library stays there. What is shown must not change while
+  one reads it, a `Mutex` included; the prompt is not overrun by output; and what a race looks like is still there. While one thread steps the
+  others run, or a step over `join` would never end.
+- **The library is one step.** It runs at full speed, and a trap in it is shown at the line that called it.
+- **Values are read from outside**, by the descriptors that `print` uses, so a value whose memory is broken cannot break the debugger. Only a type
+  with its own `show` is shown by the program itself; that is given up after 2 seconds at its next statement, and never done after a fault.
+- **The program gets a terminal of its own.** So what is typed at the prompt never goes to the program and the other way round, also while a
+  thread of the program is in the middle of reading; ^C is ours. Commands from a pipe leave the program an empty input.
+- **`next` goes by the number of the call**, not by its depth: a function that has ended and another one in its place are different.
+- **The program ends when `squidc` is gone.**
+
+#### First review by Codex, of the design: 42 findings
+
+Taken: names are withdrawn before what they name goes away, on every way out and again after each `defer` (1, 2, 3); a value that moves on hides its
+name (4, 11); names of a `let` pattern appear only when they are bound (5); guards have a place of their own (6); loops stop each round (7, 8);
+"stopped" is a state with one owner, and a breakpoint of a thread that only waited is not lost (14 to 17); nothing is flushed with a lock held (18); a
+fault takes no lock (19); numbers for calls (23); a frame is off the list before "it gave" (24); atomic flags (26); guarded reading by pages (28);
+nothing the program says is trusted (29); a handshake (32); descriptors and signals (33, 35); a terminal of its own (36); `terminate` lets the program
+tidy up (37); arrays without elements (38).
+
+Not taken:
+
+- *Do not call `show`* (20, 41). Then a `Decimal` or a date would look other than with `print`, which the brief asks for. It is limited as said above.
+- *Layouts from the compiler instead of the program's descriptors* (30). A second description of the same thing would have to be kept right for
+  two ways to machine code. What is read is checked instead.
+- *A wait that times out proves nothing* (15). It does not claim to: the prompt says "waiting for something, or busy in the library".
+- *The runtime's text must not change* (39). See "Same C" below.
+
+#### Second review, of the code: 28 findings
+
+Ten with the greatest effect, all repaired and each with a test that fails without the repair unless it says otherwise:
+
+1. A stop that came while `squidc` waited for an answer was thrown away. (`editor_busy`)
+2. A stack overflow while a breakpoint was being told of hung the program. I had just found the same by trying it. Now the stack is probed before
+   anything is locked. The compiler had shrunk the first version of the probe from 48 KB to 48 bytes. (`deep_condition`)
+3. Conditions worked with texts cut for display: `s.len() == 10000` was false for such a text. (`texts`)
+4. `finish` wrote into the frame of a thread that might be running. Now a flag of the program says that calls have to report their end.
+5. The program's `show` could be given a value of a running thread. Now only of one that is held; otherwise the fields are shown. (no test)
+6. After a `show` that nobody waited for any longer the program could go on under it. Now going on waits for it. (tried by hand, no test: takes 10 s)
+7. Changing the breakpoints of one file removed those of all others for a moment. (`editor_busy`)
+8. The terminal stayed raw after `SIGTERM` or `SIGHUP`. (`ended_by_others`)
+9. A thread that prints without end kept messages and keys from being read. Now the bytes that were there before a message are counted. (`editor_noise`)
+10. A program in a folder named `std` had no stops, and the prompt trapped. (`folder_std`)
+
+Also: `pausing` atomic (3), `who` after the end of a thread (5), the text of a fault (8), limits for tables and maps from a broken program (11, 12), NaN
+(15), keys before ^C in one piece (18), editors that count from 0, UTF-16 columns (20), parts of a list or struct (21), half a character at the end
+(23), "it gave" only for its own thread (24), a thread that is gone (25), nonsense for a length (26), no work for the scopes when nobody debugs (28).
+My own find on the way: ^C could be lost while a condition was being looked at.
+
+Not taken, or only in part:
+
+- *`show` left in the middle leaks what it had* (7). True. Squid has no unwinding, a trap ends a program. It is memory of a program that is being
+  debugged, and nothing else is wrong afterwards.
+- *Quitting leaves processes that the program has started* (17). Those in its group now end too. `proc.run` makes a group for each, which ^C under
+  `squidc run` does not reach either.
+- *`allThreadsStopped` is not true for a thread that waits in the library* (22). An editor that is told so shows no stack for it, and it is held as soon
+  as it comes back.
+- *Long lists are cut at 1,000 when an editor asks for all* (21). The rest is said to be there ("500 more"). An editor that asks by parts gets all.
+- *The C is not the same byte for byte* (27). See below.
+
+#### Same C
+
+What is generated from a program is byte for byte what it was, and the compiler in Zig, which knows nothing of the debugger, still gives the
+same (`tests/self.py compare`). The text of the runtime that stands in front of it is longer: two type names in `squid.h` that nobody else uses, and
+three places in `squid.c` between `#ifdef SQ_DEBUG` and `#endif`, as the profiler has them. After the preprocessor only the type names are left.
+
+#### How it was tested
+
+`tests/debug.py` (in `tests/all.py`): 9 written sessions; a terminal (waiting for input, ^C, single keys, the end of `squidc` by others); threads; an
+editor; the sessions in the book; every program of `tests/run` with the same output, the same messages and the same end as without; and 120 steps
+through each of them with every name read at every step. All of it twice, by our own machine code and by way of C.
+
+"See each test fail": 33 things were broken on purpose, each in a copy. 27 were noticed at once. For four the tests were rewritten and notice it now
+(names during a long drop, output without an end of line, a thread that ends while it steps, the probe of the stack). One change only made `next`
+slower, which no test is for. For the last one, output that never ends, I found no way to make the old behaviour fail for certain.
+
+Rights: `sq_may` is the same with and without the debugger for the 67 programs of `tests/run`, `examples`, `self` and `site`.
+
+By hand: the extension in a real VS Code (F5 without a `launch.json`, a condition, a step, a trap, output, stop); a web server with a breakpoint in its
+handler; `squidc debug self`; on Alpine, with the settings from `editors/README.md`, Neovim 0.12 with nvim-dap (condition, step, trap, output) and Helix
+25.07 (start, breakpoint, stop; no further, its keys were hard to press from a script).
+
+Found on the way by running it elsewhere: on Intel with glibc the value of a `Mutex` was read 8 bytes too far (by way of C only); and under emulation, so
+slowly that it showed, ^C right before `squidc` began to wait was not noticed until the next key.
+
+On a machine with much to do: a thread told of its stop before it counted as held, and a value then came by its fields and not by its own `show`
+(`editor_at_once`, which failed every time before the repair).
+
+With nothing but the installer (`tools/install.sh`, in bare containers with musl and with glibc, no `cc`, `gcc` or `clang` in them): all of
+`tests/debug.py`. `squidc` alone, without the LLVM that the installer fetches and without `cc`, cannot debug, as it cannot `run` either: the runner has to
+be built once.
+
+#### Numbers
+
+On an M-series Mac with other work going on (load 8 to 14), the best of five, two rounds. "Ours" is our own machine code, "C" is by way of C with `-O1`.
+
+| | `run`, ours | `debug`, ours | | `run`, C | `debug`, C | |
+|---|---|---|---|---|---|---|
+| calls (`fib(36)`) | 0.061 s | 0.174 s | 2.8 times | 0.036 s | 0.159 s | 4.5 times |
+| loops (a sieve) | 0.078 s | 0.170 s | 2.2 times | 0.073 s | 0.144 s | 2.0 times |
+| words (text, lists, a map) | 0.031 s | 0.034 s | 1.1 times | 0.024 s | 0.027 s | 1.1 times |
+
+The other round, with more load, gave 3.8 and 6.1 times for the calls. That is a program that does nothing but call.
+
+Until the prompt is there: one line 0.007 s (C 0.005 s), the compiler itself 0.45 s (C 0.16 s, from the cache). The first time of all, with an empty
+cache: one line 1.2 s (C 0.5 s), the compiler 1.8 s (C 4.1 s); after an installation in a container 1.9 s. `run` has the same first time, but the installer
+has it behind it already. It could do the same for `debug`.
+
+A condition that does not hold costs about 65 µs each time, since `squidc` answers it: 20,000 times 1.3 s. In a hot loop that is slow.
+
+Without the debugger: programs are what they were. `squidc` itself retires 0.2 to 1.9 % more instructions than before (C of the compiler +0.6 %, C of `site`
++1.6 %, `run` of one line +1.5 %, `help` +1.9 %). In time that is below what I can tell from noise.
+
+#### What it does not do
+
+- Change a value, call a function, watch a value, stop in a test (`squidc test`), attach to a program that runs, WebAssembly.
+- Step into the library. `const`s of the program cannot be printed.
+- The prompt has no history and no editing of the line. A program that uses the whole screen draws over the prompt.
+- Threads that wait in the library show their values field by field, without their own `show`.
+- Zed needs an extension for any debugger, and the one for VS Code is not published: it is installed from `editors/vscode`.
+
+### Round 24, limits: built by a Claude agent, reviewed by Codex and by the coordinator
+
+What the coordinator found and added:
+
+- **Three ways out on a Mac, in 0.2.0 as well.** Looking for a way around the limits, the second reader found ways around everything: C code in a program that was "confined: no other programs; no network; no files" typed a command
+  into the terminal, which the shell ran afterwards (TIOCSTI); had the kernel mount a network drive; and opened the way to the keyboard and mouse. The profile begins with `(allow default)`, so whatever nobody has thought of is allowed.
+  The test had an attempt to type. It ran without a terminal, failed for that reason, and the test took it for something that this machine never allows. It has a terminal of its own now, and on a Mac it is a failure if typing and
+  mounting do not work *without* the sandbox. **A test that something is refused has to show first that it would work.**
+- *Together with tasks that end.* A stopped task lets go of a connection that waits in the gate, and of a request over HTTP. A host that never answers holds it for 0.51 s with a limit of 0.5 s, not for 20.
+- *Together with the debugger.* `squidc debug` starts programs by itself and would have started them without their limits. It hands them over now. Tried in one program with all three, built and run in five ways, on macOS and Linux.
+- *Rebuilding a program that runs.* The agent and the coordinator found the same mistake independently; see the changelog. In 60 rebuilds with the released compiler, the running program died 30 times and the new one did not start 30 times; now neither happens.
+- Read and found sound: that descriptors go only to whoever asked, that the gate checks names by itself, redirects and pooled connections of curl, the stand-in addresses for PostgreSQL.
+
+The agent's account:
+
+#### Design, round 1
+
+The question: `!fs` is every file and `!net` every address. How does a program get less, held by the kernel?
+
+1. **`[limits]` in the program's `squid.toml`**: `read`, `write` (files or folders), `listen` (ports), `connect` (`"host:port"`, `"*:443"`, `"*"`).
+   `read` and `write` belong together, and so do `listen` and `connect`: if one of a pair is there, the other is empty when it is missing. What is
+   written wrongly is an error of the build; what is not there on the machine stops the start.
+2. **`std/limits`**, once the arguments are read: `limits.files(read, write)`, `limits.network(listen, connect)`. Each works once and only takes away. Together with
+   squid.toml, what both allow is left.
+3. If the kernel cannot hold what `[limits]` says, the program does not start, with or without `--confined`. Somebody who writes a limit down counts on it. The call gives
+   an error instead, and the program decides. Where something was already given up and the rest fails, the program stops: a half is what nobody asked for.
+4. **Linux, files**: a Landlock layer. seccomp refuses what Landlock does not see (modes, owners, times, attributes). Later calls use a second layer, for all
+   threads (Landlock 8), or for the only one.
+5. **macOS, files**: rules in the one profile that a process can have. A second `sandbox_init` is refused, so the later call works by *extensions*: the profile allows
+   files only to whoever holds one; the program begins with a wide one and gives it back. Narrow ones for named folders are made by the *gate*.
+6. **The gate**: a small second process, started before the program gives anything up. It makes those extensions, once; and it opens connections (steps 2 and 3).
+   Hosts have no other way: neither kernel knows names.
+7. The limits travel to the runner in the policy pipe, never in the image.
+8. A program that may start others is held to its limits and to nothing else; what it starts inherits them.
+
+#### What Codex said to it, and what became of it
+
+Taken:
+- State exactly when a later call is complete, and for whom: when it returns, for every thread, also those that were there before. Tested with one.
+- Say what a partial failure does: everything is checked first; after the first step that cannot be undone, a failure stops the program.
+- Keep the promise at the start and the promise of the later call apart in the documents, with the exception for code that a library runs when it is loaded (musl, macOS).
+- Define a host as a name in DNS, not as an address and not as somebody proven by TLS; a folder as the folder itself, not its name.
+- Publish what stays readable next to the limits. Say that `write` does not let a program read.
+- Tests: missing and empty and everything are three things; both orders; children before and after; old Landlock versions; glibc, musl, macOS.
+
+Refused:
+- To leave the later call out of the first release. Arguments are what most tools are limited by; the task asks for it.
+- To fork once instead of twice. With one, a library that waits for any child finds one it never started. The second costs 0.3 ms at the start.
+
+#### What was measured or tried before building
+
+macOS 27.0.1:
+- A second `sandbox_init`: "Operation not permitted". An identical one returns 0 and changes nothing.
+- Extensions of a made-up class work with `(allow … (extension "class"))`. They have to be made before `sandbox_init` and consumed after it. Released, they are gone for all threads and
+  for programs started later. Their text works again for whoever kept it, so it is wiped.
+- `sandbox_extension_issue_file_to_process` makes one for a folder that only one process can use, from another process.
+- `getcwd` opens the working folder. Without the right to read it, SQLite cannot open anything. So the names in the working folder can be seen.
+- Under `(deny network*)`, sockets from another process work.
+
+Linux (7.2, Landlock 10):
+- Landlock without its flag for all threads binds one thread. With musl, a library's thread from before `main` was free: this was so before the limits, for programs without `!fs` too.
+  Fixed for both; on kernels before Landlock 8 such a program is told that it cannot be held.
+- To start a program is to read it: `/bin` and `/sbin` are readable for programs that may start others.
+
+#### Ports and hosts
+
+How it was built, as far as it is not in `docs/internals.md`:
+
+- The kernel's part is only this: no `connect`, `bind`, `listen`, no datagrams, no sockets with a path. Landlock's rules for ports (ABI 4) would have added nothing: a port without a host is no limit worth
+  much, and what is allowed is opened by the gate. So a limit on the network needs seccomp alone.
+- Every wish goes over its own pair of sockets, so that one slow host does not hold up other threads. Both sides keep their copy of a descriptor until the other has it: macOS can lose one in
+  flight if the sender closes first.
+- What the gate hands over is a connected socket, and Linux lets one connect it again. So `connect` is refused for those too, and so is the flag for opening while sending.
+- A host is compared as text (or as a number), before the lookup. To compare addresses afterwards would let any name through that points at an allowed address, and refuse hosts whose addresses change.
+- A program with `limits.network` has only TCP from the start on Linux, since nothing takes an open socket for datagrams back.
+- libpq opens its own connections and cannot be given one. On Linux the program's `connect` stands before that of the C library; it recognises the stand-in addresses that we gave libpq, and asks the gate.
+  On a Mac the names of a library are bound to the library that they come from, so this does not work; there `localhost` is a rule of the sandbox.
+
+Found by the tests, and mended:
+
+- A pooled HTTP connection from before `limits.network` was used again after it. Now the pool starts over.
+- `socketpair` for datagrams gives an end that can write to any socket with a path. It is refused where those are closed.
+- `trustd` on a Mac fetches what a certificate names, for whoever asks. Only programs with `!net` reach it now.
+- A rule for `localhost` cannot be taken back. So a program that calls `limits.network` does not get it. Found while writing it down; the test failed before the repair.
+- The gate closed 65,536 descriptors one by one: `limits.network` took 11.5 ms on Linux and 16.9 on a Mac, now 0.65 and 7.9.
+
+#### The code, reviewed
+
+Codex read it (30 December). It declined to look for ways around the limits, so that part is my own reading of the code, plus the attempts in `tests/confine`. **Nobody else has looked for them.**
+
+What I found:
+- **To listen, the gate looked up any name**, and the question for `the-secret.somebody.example` goes to somebody. Now it takes an address or `localhost`. Attempt 16 in `reach.c`; it got through in seven places of the test before the repair.
+- An empty line in a list from the program would have made the gate read far out of bounds, and end. Seen in the code, not tried.
+- Without Landlock, an administrator's program could have opened the gate's memory in the moment before the gate forbade it. It does so from its first moment now. What remains is in the documents.
+
+What Codex found, all taken:
+- Whoever asked got no answer if the gate could not start another thread, and waited for ever.
+- With 512 slow connections at once the gate did not notice that the program had ended. (`poll` without asking for input does not report it on a Mac; sending nothing does.)
+- The time limit of an HTTP request did not cover the gate's lookup. Tested with a gate that is stopped.
+- The second `fork` could fail unseen; two descriptors stayed open after a failure; two threads could get each other's message; the second of two calls at once was told "it holds" before it did.
+- `read = [123]`, `"[abc]:443"` and `"127.1:443"` were taken for good.
+- Four sentences in the documents promised too much.
+
+A second round looked at the repairs. Taken: the time limit did not count the wait for room when very many ask at once; one descriptor still stayed open after a failure; a Mac's `inet_pton` took `01.2.3.4`, which `[limits]`
+refuses; a very long time limit for PostgreSQL turned into none; a failed `build` left its new file behind; the test could stop another run's gate; three sentences in the documents.
+From the third of these came a suspicion that was wrong: that the gate compares `0177.0.0.1` as one address and connects to another. macOS, glibc and musl each read it the same way in both functions, though not the same way as
+each other. The gate now compares with the function that it connects with, so that nothing depends on it.
+
+Refused: to leave out the include of `poll.h` in `gate.c` because `dial.c` has it. A name for the new file of `build` that cannot be taken already: it has the number of the process in it.
+
+What does not hold, or not well:
+
+- On a Mac, a library that starts Network.framework (or anything else that does not survive `fork`) from its start code makes the gate end at the first name that it looks up. Then there are no connections.
+  The way out would be to start the program's own file again as the gate; then the libraries' start code would run inside the gate, which is worse.
+- PostgreSQL on a Mac: `localhost` only.
+- The code before `main` on musl and on a Mac, as everywhere in `docs/confinement.md`.
+
+#### By the way
+
+`squidc build -o` of the compiler in Squid wrote into the old file. If that program still ran, a Mac killed both (10 of 10 times the new one, 9 the old one). The suite met it once, because a gate lives a moment longer
+than its program. Now a new file takes the place of the old one, as with the compiler in Zig; `tests/cli.py` has it.
+
+### Round 24, what GitHub's machines said to the debugger and the limits
+
+Green here, red there, for four reasons, none of them in what is shipped:
+
+- The debugger's tests took for granted that a program is at the next line a moment after it has printed something. They now send ^C until it is there, and look at the terminal until it is as before. Tried with one processor, and with four
+  copies at once.
+- `limits.files` on Linux before Landlock 9: such a program has no sockets with a path from its start, as `docs/confinement.md` says. The test expected them. It pretended to have the kernels 1 to 7, GitHub has the 8th, and the machine here
+  the 10th. It pretends to have 1 to 9 now and says which attempt it was.
+- `tests/native_machine.py` did not know the names in `debug.c`.
+- A link in the guide that goes up by two folders was turned into one that leads nowhere. The website had not been built since "what compiled with 0.2.0"; only the other fifteen jobs had been looked at.
+
+So before a push: `tests/all.py`, `tests/self.py compare`, `tests/native_machine.py` and `squidc run site -- build`.

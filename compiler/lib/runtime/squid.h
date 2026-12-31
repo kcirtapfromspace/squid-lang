@@ -214,7 +214,7 @@ static inline void *sq_block_grow(void *p, size_t n) { return sq_realloc(p, n <=
 
 typedef struct SqStr SqStr;
 
-enum { SQ_UNIT, SQ_BOOL, SQ_I8, SQ_I16, SQ_I32, SQ_I64, SQ_U8, SQ_U16, SQ_U32, SQ_U64, SQ_F64, SQ_STR, SQ_PTR, SQ_HANDLE, SQ_VEC, SQ_MAP, SQ_STRUCT, SQ_ENUM, SQ_FN };
+enum { SQ_UNIT, SQ_BOOL, SQ_I8, SQ_I16, SQ_I32, SQ_I64, SQ_U8, SQ_U16, SQ_U32, SQ_U64, SQ_F64, SQ_STR, SQ_PTR, SQ_HANDLE, SQ_VEC, SQ_MAP, SQ_STRUCT, SQ_ENUM, SQ_FN, SQ_ARRAY };
 
 typedef struct {
     const char *name;
@@ -338,6 +338,8 @@ static inline void sq_str_drop(SqStr s) {
 }
 /// Whether `n` bytes are the same. Most texts are short, and a call to `memcmp` costs more than they do.
 bool sq_bytes_eq(const char *a, const char *b, size_t n);
+/// Of arrays of whole numbers, whose size the compiler knows.
+static inline bool sq_same(const void *a, const void *b, size_t n) { return memcmp(a, b, n) == 0; }
 static inline bool sq_str_eq(SqStr a, SqStr b) { return a.len == b.len && (a.ptr == b.ptr || sq_bytes_eq(a.ptr, b.ptr, (size_t)a.len)); }
 int sq_str_cmp(SqStr a, SqStr b);
 extern uint64_t sq_salt;
@@ -483,6 +485,11 @@ static inline int64_t sqx_bytes_same(const SqVec *a, int64_t i, const SqVec *b, 
     while (n < max && x[n] == y[n]) n++;
     return n;
 }
+/// An index into an array of `n`.
+static inline int64_t sq_at(int64_t i, int64_t n, const SqSite *site) {
+    if (SQ_UNLIKELY((uint64_t)i >= (uint64_t)n)) sq_trap_index(site, i, n);
+    return i;
+}
 static inline void *sq_vec_at(const SqVec *v, int64_t i, uint32_t size, const SqSite *site) {
     if (SQ_UNLIKELY((uint64_t)i >= (uint64_t)sq_vec_len(v))) sq_trap_index(site, i, sq_vec_len(v));
     return (void *)(v->data + i * size);
@@ -606,6 +613,22 @@ static inline void sq_fn_drop(SqFn f) {
     if (f.env && sq_release(&f.env->h)) sq_free_deep(f.env, f.env->drop, 0);
 }
 
+// ---- for `squidc debug` (debug.c)
+
+/// One for each statement: whether to stop there.
+typedef _Atomic uint8_t SqFlag;
+typedef struct SqFrame SqFrame;
+/// A call of one of the program's own functions.
+struct SqFrame {
+    SqFrame *up;
+    SqFrame **top;
+    void **vars;
+    uint64_t id;
+    int64_t first;
+    int64_t count;
+    int64_t at;
+};
+
 // ---- C objects shared by count: locks, sockets, databases
 
 typedef struct SqHandle {
@@ -706,10 +729,42 @@ SQ_FROM_F64(uint8_t, u8, -1.0, 256.0) SQ_FROM_F64(uint16_t, u16, -1.0, 65536.0) 
 
 // ---- the program
 
+// The enclosing group outlives the callback and every thread it starts.
+#ifndef __wasi__
+typedef struct SqGroup {
+    SqHandle h;
+    struct SqGroup *parent;
+    struct SqTask *first;
+    int64_t tasks, look_at; // How many there are, and with how many to look for those that have ended.
+    pthread_mutex_t lock;
+    _Atomic bool stop;
+    double until;
+} SqGroup;
+extern _Thread_local SqGroup *sq_group;
+bool sq_stopping(void);
+enum { SQ_SLICE_MS = 10 };
+static inline int sq_slice(int ms) {
+    return sq_group && (ms < 0 || ms > SQ_SLICE_MS) ? SQ_SLICE_MS : ms;
+}
+#endif
+
 extern int sq_argc;
 extern char **sq_argv;
 void sq_start(int argc, char **argv);
 void sq_confine(void);
+const char *sq_narrow_files(const char *limits);
+const char *sq_narrow_net(const char *limits);
+/// Opens a connection, or listens. In a program whose network is limited, `sq_gated`, another process does it.
+/// `ms` is for each address, or there with `all` for everything, the lookup of the name included.
+int sq_dial(const char *host, int *port, int ms, bool all, bool server, int *out);
+bool sq_gated(void);
+/// Grows when the program gives up addresses. A connection from before is not used for something new.
+extern _Atomic int sq_net_turn;
+enum { SQ_LIMITED = 1 << 20, SQ_LIMITS_ROOM = 8192 };
+/// The bits of `sq_may`.
+enum { SQ_MAY_FILES = 1, SQ_MAY_NET = 2, SQ_MAY_PROGRAMS = 4, SQ_MAY_LOCAL = 8, SQ_MAY_SIGNAL = 16, SQ_HAS_C = 32,
+    // `[limits]` in squid.toml says something about files, about the network; and `std/limits` can do that later.
+    SQ_LIMIT_FILES = 64, SQ_LIMIT_NET = 128, SQ_NARROW_FILES = 256, SQ_NARROW_NET = 512 };
 int sq_finish(int code);
 typedef struct {
     const char *name;

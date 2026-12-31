@@ -28,6 +28,7 @@ extern fn _reason(code: i32) !alloc -> str from "squid"
 extern fn _timeout(code: i32) -> bool from "squid"
 
 /// Runs without a shell. The timeout in seconds applies to the process group.
+/// A task group stop acts like a timeout only when a limit was given.
 pub fn Command.run(self: Command) !proc !alloc -> Result(Output, ProcError) {
     self._execute(false, |_, mut _| false)
 }

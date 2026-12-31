@@ -1,0 +1,25 @@
+struct Node { next: [i64; 2] = [-1, -1], names: [str; 2] = ["a", "b"] }
+
+fn walk(grid: [[i64; 3]; 2], mut n: Node, big: [f64; 40], none: [str; 0]) !alloc -> i64 {
+    n.next[1] = grid[1][2]
+    let sum = 0
+    for i, row in grid {
+        for x in row {
+            sum += x
+        }
+        n.names[i] = "row ${i}"
+    }
+    let maybe: Option([Vec(i64); 2]) = .some([[1], []])
+    match maybe {
+        .some([first, ..]) => { sum += first[0] }
+        .none => {}
+    }
+    sum + n.next[1] + big.len() + none.len()
+}
+
+fn main() !io !alloc {
+    let n = Node {}
+    print(walk([[1, 2, 3], [4, 5, 6]], mut n, [0.5; 40], []))
+    let at = n.next[1]
+    print(n.names[at])
+}

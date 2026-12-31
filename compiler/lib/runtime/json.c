@@ -496,6 +496,20 @@ static bool json_read(Json *j, int64_t i, void *p, const SqType *t) {
         }
         return true;
     }
+    case SQ_ARRAY: {
+        if (c != '[') break;
+        if (a[i].count != t->n) {
+            sq_str_append(&j->message, SQ_LIT("expected "));
+            sq_show_i64(&j->message, t->n);
+            sq_str_append(&j->message, t->n == 1 ? SQ_LIT(" element, found ") : SQ_LIT(" elements, found "));
+            sq_show_i64(&j->message, a[i].count);
+            return false;
+        }
+        int64_t n = 0;
+        for (int64_t k = i + 1; k < a[i].next; k = a[k].next, n++)
+            if (!json_read(j, k, (char *)p + n * t->elem->size, t->elem)) return json_index_error(j, n);
+        return true;
+    }
     case SQ_MAP:
         if (c == '{') return json_map(j, i, p, t);
         break;
@@ -627,14 +641,16 @@ static void json_write(JsonWriter *w, const void *p, const SqType *t, int depth)
         w->error = "nesting exceeds 200";
         return;
     }
-    bool array = t->kind == SQ_VEC;
+    bool array = t->kind == SQ_VEC || t->kind == SQ_ARRAY;
     json_char(w, array ? '[' : '{');
     int64_t count = 0;
     if (array) {
-        SqVec *v = *(SqVec *const *)p;
-        for (int64_t i = 0; i < sq_vec_len(v); i++) {
+        const SqVec *v = t->kind == SQ_VEC ? *(SqVec *const *)p : NULL;
+        const char *data = v ? v->data : p;
+        int64_t n = v ? v->len : t->n;
+        for (int64_t i = 0; i < n; i++) {
             json_line(w, depth + 1, count++ != 0);
-            json_write(w, v->data + i * t->elem->size, t->elem, depth + 1);
+            json_write(w, data + i * t->elem->size, t->elem, depth + 1);
         }
     } else if (t->kind == SQ_MAP) {
         SqMap *m = *(SqMap *const *)p;

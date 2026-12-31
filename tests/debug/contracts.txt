@@ -1,0 +1,44 @@
+contracts.sq:16: `main`. `run` starts it, `help` says what else there is.
+(squid) break half if n == 7
+breakpoint 1: half at contracts.sq:5
+(squid) run
+3
+breakpoint 1
+half at contracts.sq:5
+>    5 |     let r = n / 2
+(squid) print n
+7
+(squid) next
+half at contracts.sq:6
+>    6 |     r
+(squid) print r
+3
+(squid) next
+trap: an `ensures` contract is broken
+half at contracts.sq:3
+>    3 |     ensures result * 2 == n
+(squid) locals
+n = 7
+result = 3
+(squid) where
+> 0  half at contracts.sq:3
+  1  main at contracts.sq:20
+(squid) continue
+contracts.sq:3:13: trap: an `ensures` contract is broken
+  in half
+  from main
+The program has ended: a trap or a panic.
+(squid) break grow
+breakpoint 2: grow at contracts.sq:12
+(squid) run
+breakpoint 2
+grow at contracts.sq:12
+>   12 |     let by = if n > 5 { 2 } else { 1 }
+(squid) next
+grow at contracts.sq:13
+>   13 |     n += by
+(squid) print by
+1
+(squid) print n
+5
+(squid) quit

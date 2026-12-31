@@ -37,7 +37,7 @@ MODES = {
     "wasm": ["build", "--emit-c", "--target", "wasm"],
     "web": ["build", "--emit-c", "--target", "web"],
 }
-SUITES = ("run", "std", "cli", "docs", "regex", "fuzz", "flow", "threads", "libs", "libs_numbers", "libs_services", "term", "libs_media", "libs_packing", "audit", "prove", "prove_fuzz", "http_stress", "ws", "tls", "postgres")
+SUITES = ("run", "std", "cli", "docs", "regex", "fuzz", "flow", "lengths", "alias", "threads", "libs", "libs_numbers", "libs_services", "term", "libs_media", "libs_packing", "audit", "prove", "prove_fuzz", "http_stress", "ws", "tls", "postgres", "debug")
 
 
 class Failure(Exception):
@@ -92,6 +92,7 @@ PROBES = {
     "markdown": 'render("")',
     "merkle": 'root_of([])',
     "jwt": 'verify("", [], jwt.Options { now: 0 })',
+    "limits": 'files([], [])',
     "uuid": 'v4()',
     "semver": 'parse("1.0.0")',
     "snappy": 'decompress([])',

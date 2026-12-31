@@ -1,0 +1,9 @@
+// A constant that is wrong by itself is not said to be a wrong length, too.
+const WRONG: i64 = "x" //~ TYP_MISMATCH
+const FIRST = SECOND
+const SECOND = FIRST //~ CST_CYCLE
+
+fn main() {
+    let _ = [0; WRONG]
+    let _ = [0; FIRST]
+}

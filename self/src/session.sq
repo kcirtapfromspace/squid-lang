@@ -1,0 +1,943 @@
+//! A program that `squidc debug` holds: when it goes on, where it is, and what its variables have.
+//!
+//! The program knows numbers of stops and addresses (runtime/debug.c). What they mean is here. Nothing that it says is taken
+//! on trust: it could be the very program that somebody wants to have a careful look at.
+import "std/native"
+import "./diag"
+import "./parser"
+import "./stops"
+import "./tree"
+
+/// What runtime/debug.c calls them.
+const SET = 1
+const CLEAR = 2
+const RESUME = 3
+const PAUSE = 4
+const THREADS = 5
+const FRAMES = 6
+const PEEK = 7
+const SHOW = 8
+const HELLO = 1
+const STOPPED = 2
+const REPLY = 3
+const BREAK = 1
+const LINE = 4
+const PAGE = 4096
+/// So many of them are kept. A program can have more memory than we.
+const PAGES = 16384
+
+const TEXT = 11
+const HANDLE = 13
+const VEC = 14
+const MAP = 15
+const STRUCT = 16
+const ENUM = 17
+const ARRAY = 19
+
+/// How far it may go: until something holds it, to the next statement, to the next one of this function or of one that called
+/// it, or until this function is done.
+pub enum Move { go, step, next, finish }
+
+pub enum Why { start, breakpoint, step, pause, waiting, trap, fault, returned }
+
+pub enum Event {
+    stopped
+    /// Whether it is an error message, and what the program printed.
+    output(bool, Vec(u8))
+    /// What came on our own input, and that nothing more will.
+    keys(Vec(u8))
+    no_keys
+    interrupted
+    ended(i64)
+    quiet
+}
+
+pub struct Break {
+    number: i64
+    /// As it was asked for.
+    text: str
+    condition: Option(tree.Expr) = .none
+    stops: Vec(i64)
+    hits: i64 = 0
+}
+
+pub struct Thread { number: i64, at: i64, held: bool }
+
+/// A call. `vars` has the addresses of its variables.
+pub struct Frame { at: i64, id: i64, vars: i64, stop: i64 }
+
+/// Something in the program's memory, and its type there.
+pub struct Place { at: i64, ty: i64 }
+
+pub enum Value { place(Place), int(i64), big(u64), float(f64), text(str), truth(bool) }
+
+pub struct Part { name: str, place: Place }
+
+struct Field { name: str, offset: i64, boxed: bool, ty: i64, hollow: i64 }
+struct Variant { name: str, fields: Vec(Field) }
+struct Type {
+    kind: i64
+    size: i64 = 0
+    name: str = "?"
+    /// It has a `show` of its own.
+    own: bool = false
+    fields: Vec(Field) = []
+    variants: Vec(Variant) = []
+    elem: i64 = 0
+    value: i64 = 0
+    /// How many elements an array has.
+    n: i64 = 0
+}
+
+pub struct Session {
+    /// The program, or the runner with its machine code.
+    program: str
+    dir: str = ""
+    image: Vec(u8) = []
+    may: i64 = 0
+    limits: str = ""
+    args: Vec(str)
+    /// The folder that it runs in, if not ours.
+    cwd: str = ""
+    /// About how many bytes of a value are shown.
+    longest: i64 = LONGEST
+    tables: stops.Tables
+    diags: diag.Diags
+    /// The line of each stop.
+    lines: Vec(i64) = []
+    breaks: Vec(Break) = []
+    numbers: i64 = 0
+    alive: bool = false
+    halted: bool = false
+    /// Why it stopped, with the breakpoint or what the trap says: where it is, the function, and the words.
+    why: Why = .start
+    hit: Vec(i64) = []
+    words: Vec(str) = []
+    /// What a function gave when it was done, in the thread that stopped.
+    gave: Option(Place) = .none
+    who: i64 = 0
+    threads: Vec(Thread) = []
+    thread: i64 = 0
+    frame: i64 = 0
+    _frames: Vec(Frame) = []
+    _more: i64 = 0
+    _in: Vec(u8) = []
+    _queue: Vec(Event) = []
+    /// Stops that came while we waited for an answer.
+    _told: Vec(Message) = []
+    _gone: bool = false
+    /// How often we have looked for its last words.
+    _tail: i64 = 0
+    _pausing: bool = false
+    /// The stops that the program knows as breakpoints.
+    _marked: HashMap(i64, bool) = HashMap.new()
+    _types: i64 = 0
+    /// Where a `Mutex` has the type of its value, and the value.
+    _mutex: Vec(i64) = [0, 0]
+    _known: HashMap(i64, Type) = HashMap.new()
+    _pages: HashMap(i64, Vec(u8)) = HashMap.new()
+    /// The last order to go on, for a breakpoint whose condition does not hold.
+    _order: Vec(i64) = []
+    _finishing: i64 = -1
+}
+
+struct Message { kind: i64, a: i64, b: i64, bytes: Vec(u8) }
+
+fn put(mut out: Vec(u8), n: i64) !alloc {
+    let rest = n
+    for _ in 0..8 {
+        out.push((rest & 255).to_u8())
+        rest = rest >> 8
+    }
+}
+
+/// `size` bytes at `i`, the lowest first.
+fn number(b: Vec(u8), i: i64, size: i64) -> i64 {
+    let n = 0
+    for k in 0..size { n = n.wrapping_mul(256).wrapping_add(b[i + size - 1 - k].to_i64()) }
+    n
+}
+
+pub fn Session.prepare(mut self) !alloc { for s in self.tables.stops { self.lines.push(self.diags.pos(s.at.file, s.at.start).line) } }
+
+pub fn Session.file(self, stop: i64) -> str { self.diags.files[self.tables.stops[stop].at.file].path }
+
+pub fn Session.name(self, stop: i64) -> str { self.tables.routines[self.tables.stops[stop].routine].name }
+
+/// `app.sq:12`
+pub fn Session.spot(self, stop: i64) !alloc -> str { "${self.file(stop)}:${self.lines[stop]}" }
+
+// ---- talking
+
+fn Session.send(self, words: Vec(i64)) !alloc !proc -> bool {
+    let out: Vec(u8) = []
+    for w in words { put(mut out, w) }
+    native.debug_send(out)
+}
+
+/// The next whole message, if it is all there.
+fn Session.message(mut self) !alloc !proc -> Option(Message) {
+    if self._in.len() < 32 { return .none }
+    let n = number(self._in, 24, 8)
+    if n < 0 || n > 1 << 20 {
+        // Whatever this is, it is not our side of the debugger any more.
+        native.debug_signal(9)
+        self._in.clear()
+        return .none
+    }
+    if self._in.len() < 32 + n { return .none }
+    let m = Message { kind: number(self._in, 0, 8), a: number(self._in, 8, 8), b: number(self._in, 16, 8), bytes: self._in[32..32 + n] }
+    self._in = self._in[32 + n..]
+    .some(m)
+}
+
+/// What else can come is put by.
+fn Session.heard(mut self, e: Vec(u8)) !alloc {
+    let rest = e[1..]
+    match e[0] {
+        'm' => self._in.extend(rest)
+        'o' => self._queue.push(.output(false, rest))
+        'e' => self._queue.push(.output(true, rest))
+        'k' => self._queue.push(.keys(rest))
+        'K' => self._queue.push(.no_keys)
+        'i' => self._queue.push(.interrupted)
+        'x' => { self._gone = true }
+        _ => {}
+    }
+}
+
+/// What the program's side answers, or nothing if it cannot.
+fn Session.ask(mut self, q: Vec(i64)) !alloc !io !proc -> Option(Vec(u8)) {
+    if !self.alive || self._gone || !self.send(q) { return .none }
+    while !self._gone {
+        if let .some(m) = self.message() {
+            if m.kind == REPLY { return if m.a > 0 { .some(m.bytes) } else { .none } }
+            if m.kind == STOPPED { self._told.push(m) }
+            continue
+        }
+        let e = native.debug_wait(10000, false)
+        // Its side of the debugger waits for nobody. If it says nothing, it is broken.
+        if e[0] == 't' || self._queue.len() > 100000 { native.debug_signal(9) }
+        self.heard(e)
+    }
+    .none
+}
+
+/// Waits for whatever comes first. `keys` also takes what comes on our own input.
+pub fn Session.next(mut self, ms: i64, keys: bool) !alloc !io !proc -> Event {
+    while true {
+        if !self._queue.is_empty() { return self._queue.remove(0) }
+        if let .some(m) = if self._told.is_empty() { self.message() } else { .some(self._told.remove(0)) } {
+            if m.kind == STOPPED && self.stopped(m) { return .stopped }
+            continue
+        }
+        if self._gone {
+            // What it printed last is still on its way. Others that it has started may go on for ever.
+            let e = native.debug_wait(50, false)
+            self._tail += 1
+            if e[0] == 't' || self._tail > 64 {
+                self.alive = false
+                self.halted = false
+                self._gone = false
+                self._in = []
+                return .ended(native.debug_ended())
+            }
+            self.heard(e)
+            continue
+        }
+        let e = native.debug_wait(ms, keys)
+        if e[0] == 't' { return .quiet }
+        self.heard(e)
+    }
+}
+
+/// What it printed right before it stopped and a terminal has not handed over yet.
+pub fn Session.printed(mut self) !alloc !io !proc -> Vec(u8) {
+    let out: Vec(u8) = []
+    for _ in 0..100 {
+        let e = native.debug_wait(2, false)
+        if e[0] != 'o' {
+            self.heard(e)
+            break
+        }
+        out.extend(e[1..])
+    }
+    out
+}
+
+// ---- going on
+
+/// `how`: 0 shares our output, 1 has a terminal of its own, 2 has pipes. Then it waits before its first statement. Gives why not.
+pub fn Session.start(mut self, how: i64) !alloc !env !fs !io !proc -> Option(str) {
+    self.end()
+    let why = native.debug_start(self.program, self.dir, self.image, self.may, self.limits, self.args, self.cwd, how)
+    if why != "" { return .some(why) }
+    self.alive = true
+    while !self._gone {
+        if let .some(m) = self.message() {
+            if m.kind != HELLO || m.a != self.tables.stops.len() { break }
+            self._types = m.b
+            if m.bytes.len() == 16 { self._mutex = [number(m.bytes, 0, 8), number(m.bytes, 8, 8)] }
+            self.halted = true
+            self.why = .start
+            self.mark()
+            self.look()
+            return .none
+        }
+        self.heard(native.debug_wait(-1, false))
+    }
+    self.end()
+    .some("the program did not start")
+}
+
+pub fn Session.end(mut self) !proc {
+    self.alive = false
+    self.halted = false
+    self._gone = false
+    self._in = []
+    self._queue = []
+    self._told = []
+    self._tail = 0
+    self._pausing = false
+    self._marked = HashMap.new()
+    self._known = HashMap.new()
+    self._pages = HashMap.new()
+    self._frames = []
+    self.threads = []
+    let _ = native.debug_end()
+}
+
+pub fn Session.pause(mut self) !alloc !proc {
+    self._pausing = true
+    let _ = self.send([PAUSE, 0, 0, 0])
+}
+
+/// Bits for these stops, those next to each other at once.
+fn Session.bits(self, op: i64, bit: i64, list: Vec(i64)) !alloc !proc {
+    if list.is_empty() { return }
+    let ranges: Vec(i64) = []
+    for i in list {
+        let n = ranges.len()
+        if n > 0 && ranges[n - 2] + ranges[n - 1] == i { ranges[n - 1] += 1 } else { ranges.extend([i, 1]) }
+    }
+    let q = [op, bit, ranges.len() / 2, 0]
+    q.extend(ranges)
+    let _ = self.send(q)
+}
+
+fn Session.none_of(self, bit: i64) !alloc !proc { let _ = self.send([CLEAR, bit, 1, 0, 0, self.tables.stops.len()]) }
+
+/// Tells the program what has changed about the breakpoints. It may be running, so those that stay must not go for a moment.
+pub fn Session.mark(mut self) !alloc !proc {
+    if !self.alive { return }
+    let all: HashMap(i64, bool) = HashMap.new()
+    for b in self.breaks { for i in b.stops { all[i] = true } }
+    let old = self._marked
+    self.bits(SET, BREAK, all.keys().filter(|i| !old.contains(i)))
+    self.bits(CLEAR, BREAK, old.keys().filter(|i| !all.contains(i)))
+    self._marked = all
+}
+
+/// From the frame that is being looked at. Gives why not.
+pub fn Session.go(mut self, how: Move) !alloc !io !proc -> Option(str) {
+    let mode = match how { .go => 0, .step => 1, .next => 2, .finish => 3 }
+    let order = [RESUME, mode, 0, 0]
+    let frame = self.at()
+    self._finishing = -1
+    if how != .go && let .some(f) = frame {
+        let .some(t) = self.threads.find(|t| t.number == self.thread) else { return .some("that thread is gone") }
+        let r = self.tables.stops[f.stop].routine
+        if how == .finish {
+            if self.up(self.frame + 1).is_none() { return .some("nothing of the program called `${self.name(f.stop)}`; use `continue`") }
+            self._finishing = r
+        } else {
+            self.none_of(LINE)
+            let same: Vec(i64) = []
+            let routine = self.tables.routines[r]
+            for i in routine.first..routine.first + routine.count { if self.tables.stops[i].routine == r && self.lines[i] == self.lines[f.stop] { same.push(i) } }
+            self.bits(SET, LINE, same)
+        }
+        order = [RESUME, mode, t.at, f.id]
+    } else if how == .step || how == .next {
+        // Before the first statement, or in a thread that has none of ours: the next one of anybody's.
+        let .some(t) = self.threads.find(|t| t.number == self.thread) else { return .some("that thread is gone") }
+        order = [RESUME, 1, t.at, 0]
+    } else if how == .finish { return .some("there is nothing to finish") }
+    self._order = order
+    self.resume()
+    .none
+}
+
+fn Session.resume(mut self) !alloc !proc {
+    self.halted = false
+    self._pages = HashMap.new()
+    self._frames = []
+    let _ = self.send(self._order)
+}
+
+/// It has stopped. Not so if it is at a breakpoint whose condition does not hold.
+fn Session.stopped(mut self, m: Message) !alloc !io !proc -> bool {
+    self.halted = true
+    self.why = match m.a { 2 => .breakpoint, 3 => .step, 4 => .pause, 5 => .waiting, 6 => .trap, 7 => .fault, 8 => .returned, _ => .start }
+    self.hit = []
+    self.words = []
+    self.gave = .none
+    let extra = if m.bytes.len() >= 8 { number(m.bytes, 0, 8) } else { 0 }
+    if m.bytes.len() > 8 { self.words = str.from_utf8_lossy(m.bytes[8..]).split("\n") }
+    self.look()
+    let _ = self.select(m.b)
+    self.who = m.b
+    let pausing = self._pausing
+    self._pausing = false
+    if self.why == .returned && self._finishing >= 0 {
+        let ty = self.tables.routines[self._finishing].result
+        if ty >= 0 && extra != 0 { self.gave = .some(Place { at: extra, ty: self.type_number(ty) }) }
+    }
+    if self.why != .breakpoint { return true }
+    let .some(f) = self.at() else { return true }
+    let held = extra != 0 || pausing
+    for i, b in self.breaks {
+        if !b.stops.contains(f.stop) { continue }
+        if let .some(c) = b.condition && let .ok(v) = self.value(c) && let .ok(yes) = self.truth(v) && !yes { continue }
+        self.breaks[i].hits += 1
+        self.hit.push(b.number)
+        held = true
+    }
+    if !held { self.resume() }
+    if held && pausing && self.hit.is_empty() { self.why = .pause }
+    held
+}
+
+// ---- threads and calls
+
+/// Asks anew who is where. One that is not held may be somewhere else by now.
+pub fn Session.look(mut self) !alloc !io !proc {
+    self.threads = []
+    let b = self.ask([THREADS, 0, 0, 0]) ?? []
+    for i in 0..b.len() / 32 { self.threads.push(Thread { number: number(b, i * 32, 8), at: number(b, i * 32 + 8, 8), held: number(b, i * 32 + 16, 8) != 0 }) }
+    if !self.threads.any(|t| t.number == self.thread) { self.thread = if let .some(t) = self.threads.first() { t.number } else { 0 } }
+}
+
+pub fn Session.select(mut self, n: i64) !alloc -> bool {
+    if !self.threads.any(|t| t.number == n) { return false }
+    self.thread = n
+    self.frame = 0
+    self._frames = []
+    self._more = 0
+    true
+}
+
+pub fn Session.held(self) !alloc -> bool { self.threads.any(|t| t.number == self.thread && t.held) }
+
+/// The call `n` levels out from the innermost one.
+pub fn Session.up(mut self, n: i64) !alloc !io !proc -> Option(Frame) {
+    let .some(t) = self.threads.find(|t| t.number == self.thread) else { return .none }
+    while self._frames.len() <= n && (self._more != 0 || self._frames.is_empty()) {
+        // For a condition the innermost one is enough.
+        let b = self.ask([FRAMES, t.at, self._more, if n == 0 { 1 } else { 256 }]) ?? []
+        self._more = 0
+        if b.is_empty() { break }
+        for i in 0..b.len() / 48 {
+            let f = Frame { at: number(b, i * 48, 8), stop: number(b, i * 48 + 8, 8), id: number(b, i * 48 + 16, 8), vars: number(b, i * 48 + 24, 8) }
+            if f.stop < 0 || f.stop >= self.tables.stops.len() || self._frames.len() > 1000000 { return self._frames.get(n) }
+            self._frames.push(f)
+            self._more = number(b, i * 48 + 32, 8)
+        }
+    }
+    self._frames.get(n)
+}
+
+/// The call that is being looked at.
+pub fn Session.at(mut self) !alloc !io !proc -> Option(Frame) { self.up(self.frame) }
+
+/// How many calls there are.
+pub fn Session.depth(mut self) !alloc !io !proc -> i64 {
+    let _ = self.up(1000000)
+    self._frames.len()
+}
+
+// ---- memory
+
+/// `n` bytes of the program, if it has them.
+fn Session.peek(mut self, at: i64, n: i64) !alloc !io !proc -> Option(Vec(u8)) {
+    if at <= 0 || n < 0 || n > 1 << 24 || at > 1 << 62 { return .none }
+    let out: Vec(u8) = []
+    let i = at
+    while i < at + n {
+        let page = i - i % PAGE
+        if !self._pages.contains(page) {
+            if self._pages.len() >= PAGES { self._pages = HashMap.new() }
+            let b = self.ask([PEEK, page, PAGE, 0])?
+            if b.len() != PAGE { return .none }
+            self._pages[page] = b
+        }
+        let from = i - page
+        let to = min(PAGE, from + at + n - i)
+        out.extend(self._pages[page][from..to])
+        i += to - from
+    }
+    .some(out)
+}
+
+fn Session.word(mut self, at: i64, size: i64) !alloc !io !proc -> Option(i64) { .some(number(self.peek(at, size)?, 0, size)) }
+
+/// Text that ends with a zero. No name is longer than this.
+fn Session.name_at(mut self, at: i64) !alloc !io !proc -> str {
+    let out: Vec(u8) = []
+    for i in 0..1000 {
+        let c = self.word(at.wrapping_add(i), 1) ?? 0
+        if c == 0 { break }
+        out.push(c.to_u8())
+    }
+    str.from_utf8_lossy(out)
+}
+
+fn Session.type_number(mut self, n: i64) !alloc !io !proc -> i64 { self.word(self._types.wrapping_add(8 * n), 8) ?? 0 }
+
+/// What the program has written down of a type: `SqType` in runtime/squid.h.
+fn Session.type_at(mut self, at: i64) !alloc !io !proc -> Type {
+    if let .some(t) = self._known.get(at) { return t }
+    let t = Type { kind: -1 }
+    if let .some(b) = self.peek(at, 104) {
+        t = Type { kind: number(b, 0, 4), size: number(b, 4, 4), name: self.name_at(number(b, 8, 8)), own: number(b, 48, 8) != 0, elem: number(b, 80, 8), value: number(b, 88, 8) }
+        let n = number(b, 56, 4)
+        if t.kind == ARRAY { t.n = n }
+        if t.kind == STRUCT { t.fields = self.fields_at(number(b, 64, 8), n) }
+        if t.kind == ENUM && n <= 65536 {
+            let list = number(b, 72, 8)
+            let all = 0
+            for i in 0..n {
+                let name = self.name_at(self.word(list.wrapping_add(24 * i), 8) ?? 0)
+                let count = self.word(list.wrapping_add(24 * i + 8), 4) ?? 0
+                all += count
+                if all > 65536 { break }
+                let fields = self.fields_at(self.word(list.wrapping_add(24 * i + 16), 8) ?? 0, count)
+                t.variants.push(Variant { name, fields })
+            }
+        }
+    }
+    self._known[at] = t
+    t
+}
+
+fn Session.fields_at(mut self, at: i64, n: i64) !alloc !io !proc -> Vec(Field) {
+    let out: Vec(Field) = []
+    if n > 65536 { return out }
+    for i in 0..n {
+        let .some(b) = self.peek(at.wrapping_add(32 * i), 32) else { return out }
+        out.push(Field { name: self.name_at(number(b, 0, 8)), offset: number(b, 8, 4), boxed: b[12] != 0, ty: number(b, 16, 8), hollow: number(b, 24, 8) })
+    }
+    out
+}
+
+// ---- values
+
+/// How many elements of a list are shown, and about how many bytes of a value unless somebody wants less.
+const ELEMENTS = 100
+const LONGEST = 4000
+/// The longest text that is compared with another one.
+const LARGEST = 1 << 24
+
+/// As `print` shows it inside of a list, but no longer than anybody would read.
+pub fn Session.shown(mut self, v: Value) !alloc !io !proc -> str {
+    match v {
+        .place(p) => {
+            let out = ""
+            self.write(mut out, p, 0)
+            readable(out)
+        }
+        .int(n) => "${n}"
+        .big(n) => "${n}"
+        .float(x) => "${x}"
+        .text(s) => readable(quoted(self.cut(s)))
+        .truth(b) => "${b}"
+    }
+}
+
+/// No more of it than is asked for, in whole characters.
+fn Session.cut(self, s: str) !alloc -> str {
+    if s.len() <= self.longest { return s }
+    let n = self.longest
+    while n > 0 && s.byte(n) & 0xc0 == 0x80 { n -= 1 }
+    s[..n] + "…"
+}
+
+fn quoted(s: str) !alloc -> str {
+    let list = "${[s]}"
+    list[1..list.len() - 1]
+}
+
+/// Nothing in it that a terminal takes for an order.
+pub fn readable(s: str) !alloc -> str {
+    if s.bytes().all(|c| c >= 32 && c != 127) { return s }
+    let out: Vec(u8) = []
+    for c in s.bytes() { if c >= 32 && c != 127 || c == '\n' { out.push(c) } else { out.extend("\\u{${c.to_hex()}}".bytes()) } }
+    str.from_utf8_lossy(out)
+}
+
+fn Session.write(mut self, mut out: str, p: Place, deep: i64) !alloc !io !proc {
+    let t = self.type_at(p.ty)
+    if deep > 50 {
+        out += "…"
+        return
+    }
+    // In a thread that runs, this may be something else by now, and then the program's own code must not work with it.
+    if t.own && self.why != .fault && self.held() && let .some(b) = self.ask([SHOW, p.ty, p.at, 0]) {
+        out += self.cut(str.from_utf8_lossy(b))
+        return
+    }
+    if let .some(q) = self.guarded(p, t) {
+        out += "Mutex("
+        self.write(mut out, q, deep + 1)
+        out += ")"
+    } else if t.kind == STRUCT {
+        out += (if let .some(h) = t.name.split_once("(") { h.before } else { t.name }) + " {"
+        for i, f in t.fields {
+            if out.len() > self.longest {
+                out += ", …"
+                break
+            }
+            out += if i > 0 { ", " } else { " " } + f.name + ": "
+            self.write(mut out, self.inside(p, f), deep + 1)
+        }
+        out += " }"
+    } else if t.kind == ENUM {
+        let .some(v) = t.variants.get(self.word(p.at, 4) ?? -1) else {
+            out += "<not readable>"
+            return
+        }
+        out += "." + v.name
+        if v.fields.is_empty() || v.fields.len() == 1 && self.type_at(v.fields[0].ty).kind == 0 { return }
+        for i, f in v.fields {
+            if out.len() > self.longest {
+                out += ", …"
+                break
+            }
+            out += if i > 0 { ", " } else { "(" }
+            self.write(mut out, self.inside(p, f), deep + 1)
+        }
+        out += ")"
+    } else if t.kind == VEC || t.kind == ARRAY || t.kind == MAP {
+        let n = self.count(p) ?? 0
+        out += if t.kind == MAP { "{" } else { "[" }
+        for i in 0..n {
+            if i == ELEMENTS || i > 0 && out.len() > self.longest {
+                out += ", … ${n - i} more"
+                break
+            }
+            if i > 0 { out += ", " }
+            if t.kind == MAP {
+                self.write(mut out, self.key(p, i), deep + 1)
+                out += ": "
+            }
+            self.write(mut out, self.element(p, i), deep + 1)
+        }
+        out += if t.kind == MAP { "}" } else { "]" }
+    } else {
+        out += match self.simple(p, t, self.longest + 4) {
+            .some(.int(n)) => "${n}"
+            .some(.big(n)) => "${n}"
+            .some(.float(x)) => "${x}"
+            .some(.truth(b)) => "${b}"
+            .some(.text(s)) => quoted(self.cut(s))
+            _ => match t.kind { 0 => "()", 18 => "<fn>", 13 => "<handle>", _ => "<not readable>" }
+        }
+    }
+}
+
+/// What is in a `Mutex`. Nobody changes it while all threads are held.
+fn Session.guarded(mut self, p: Place, t: Type) !alloc !io !proc -> Option(Place) {
+    if !t.name.starts_with("Mutex(") || t.fields.len() != 1 || self.type_at(t.fields[0].ty).kind != HANDLE { return .none }
+    let at = self.word(p.at, 8)?
+    .some(Place { at: at.wrapping_add(self._mutex[1]), ty: self.word(at.wrapping_add(self._mutex[0]), 8)? })
+}
+
+/// A number, a text or a truth value: what can be worked with here. No more than `most` bytes of a text.
+fn Session.simple(mut self, p: Place, t: Type, most: i64) !alloc !io !proc -> Option(Value) {
+    match t.kind {
+        1 => .some(.truth(self.word(p.at, 1)? != 0))
+        2 | 3 | 4 | 5 => {
+            let size = 1 << (t.kind - 2)
+            let n = self.word(p.at, size)?
+            .some(.int(if size < 8 && n >> (8 * size - 1) != 0 { n - (1 << (8 * size)) } else { n }))
+        }
+        6 | 7 | 8 => .some(.int(self.word(p.at, 1 << (t.kind - 6))?))
+        9 | 10 => {
+            let b = self.peek(p.at, 8)?
+            let n: u64 = 0
+            for i in 0..8 { n = n << 8 | b[7 - i].to_u64() }
+            .some(if t.kind == 10 { .float(f64.from_bits(n)) } else if n >> 63 == 0 { .int(n.to_i64()) } else { .big(n) })
+        }
+        11 => {
+            let n = self.word(p.at.wrapping_add(16), 8)?
+            .some(.text(str.from_utf8_lossy(if n == 0 { [] } else { self.peek(self.word(p.at.wrapping_add(8), 8)?, min(n, most))? })))
+        }
+        _ => .none
+    }
+}
+
+/// A field, also where it is in a block of its own.
+fn Session.inside(mut self, p: Place, f: Field) !alloc !io !proc -> Place {
+    if !f.boxed { return Place { at: p.at.wrapping_add(f.offset), ty: f.ty } }
+    let box = self.word(p.at.wrapping_add(f.offset), 8) ?? 0
+    Place { at: if box == 0 { f.hollow } else { box.wrapping_add(8) }, ty: f.ty }
+}
+
+/// How many elements a list, an array or a map has.
+pub fn Session.count(mut self, p: Place) !alloc !io !proc -> Option(i64) {
+    let t = self.type_at(p.ty)
+    let kind = t.kind
+    if kind == ARRAY { return .some(t.n) }
+    if kind != VEC && kind != MAP { return .none }
+    let at = self.word(p.at, 8)?
+    if at == 0 { return .some(0) }
+    let n = self.word(at.wrapping_add(if kind == VEC { 16 } else { 8 }), 8)?
+    if n < 0 { .none } else { .some(n) }
+}
+
+fn Session.key(mut self, p: Place, i: i64) !alloc !io !proc -> Place { self.slot(p, i, true) }
+
+/// Of a list, or what a map has for its `i`th key.
+pub fn Session.element(mut self, p: Place, i: i64) !alloc !io !proc -> Place { self.slot(p, i, false) }
+
+fn Session.slot(mut self, p: Place, i: i64, key: bool) !alloc !io !proc -> Place {
+    let t = self.type_at(p.ty)
+    if t.kind == ARRAY { return Place { at: p.at.wrapping_add(i.wrapping_mul(self.type_at(t.elem).size)), ty: t.elem } }
+    let at = self.word(p.at, 8) ?? 0
+    if t.kind == VEC { return Place { at: at.wrapping_add(32).wrapping_add(i.wrapping_mul(self.type_at(t.elem).size)), ty: t.elem } }
+    // `SqMap`: the entries are in the order in which they came.
+    let entry = at.wrapping_add(64).wrapping_add(i.wrapping_mul(self.word(at.wrapping_add(44), 4) ?? 0))
+    if key { Place { at: entry, ty: t.elem } } else { Place { at: entry.wrapping_add(self.word(at.wrapping_add(40), 4) ?? 0), ty: t.value } }
+}
+
+/// What a value is made of, for whoever wants to open it: `most` of them from `from` on.
+pub fn Session.parts(mut self, p: Place, from: i64, most: i64) !alloc !io !proc -> Vec(Part) {
+    let t = self.type_at(p.ty)
+    let out: Vec(Part) = []
+    if let .some(q) = self.guarded(p, t) { return if from == 0 { [Part { name: "value", place: q }] } else { [] } }
+    if t.kind == STRUCT { for f in t.fields { out.push(Part { name: f.name, place: self.inside(p, f) }) } }
+    if t.kind == ENUM && let .some(v) = t.variants.get(self.word(p.at, 4) ?? -1) {
+        for i, f in v.fields { if self.type_at(f.ty).kind != 0 { out.push(Part { name: "${i}", place: self.inside(p, f) }) } }
+    }
+    if !out.is_empty() { return out[min(from, out.len())..min(out.len(), from + min(most, out.len()))] }
+    let n = self.count(p) ?? 0
+    for i in from..min(n, from + min(most, n)) {
+        let name = if t.kind == MAP { self.shown(.place(self.key(p, i))) } else { "[${i}]" }
+        out.push(Part { name, place: self.element(p, i) })
+    }
+    out
+}
+
+pub fn Session.type_name(mut self, p: Place) !alloc !io !proc -> str { self.type_at(p.ty).name }
+
+/// The names that can be seen in the call, the outermost first, each with where its value is: 0 if that has moved on.
+pub fn Session.locals(mut self) !alloc !io !proc -> Vec(Part) {
+    let .some(f) = self.at() else { return [] }
+    let out: Vec(Part) = []
+    for v in self.tables.visible(self.tables.stops[f.stop].scope) {
+        if out.any(|x| x.name == v.name) { continue }
+        out.push(Part { name: v.name, place: Place { at: self.word(f.vars.wrapping_add(8 * v.slot), 8) ?? 0, ty: self.type_number(v.ty) } })
+    }
+    out.reverse()
+    out
+}
+
+// ---- expressions: names, fields, indexes, `len()`, and what is needed to compare them
+
+pub fn parse(text: str) !alloc -> Result(tree.Expr, str) {
+    let source = "const it = ${text}\n"
+    let d = diag.Diags { files: [diag.File { path: "", source, line_starts: diag.line_starts(source) }] }
+    let m = parser.parse(mut d, 0)
+    if let .some(e) = d.list.first() { return .err(e.message) }
+    if m.decls.len() == 1 && let .constant(c) = m.decls[0].kind { .ok(c.value) } else { .err("this is not an expression") }
+}
+
+pub fn Session.value(mut self, e: tree.Expr) !alloc !io !proc -> Result(Value, str) {
+    match e.kind {
+        .int(n) => .ok(if n >> 63 == 0 { .int(n.to_i64()) } else { .big(n) })
+        .byte(b) => .ok(.int(b.to_i64()))
+        .float(x) => .ok(.float(x))
+        .boolean(b) => .ok(.truth(b))
+        .text(s) => .ok(.text(s))
+        .ident(name) => self.named(name)
+        .field(of, name) => {
+            let .place(p) = self.value(of)? else { return .err("this has no fields") }
+            if let .some(f) = self.type_at(p.ty).fields.find(|f| f.name == name.text) { return .ok(self.simply(self.inside(p, f))) }
+            .err("${self.type_name(p)} has no field `${name.text}`")
+        }
+        .index(of, at) => {
+            let .place(p) = self.value(of)? else { return .err("this has no elements") }
+            let i = self.value(at)?
+            let .some(n) = self.count(p) else { return .err("${self.type_name(p)} has no elements") }
+            if self.type_at(p.ty).kind != MAP {
+                let .int(k) = i else { return .err("the index is not a number") }
+                if k < 0 || k >= n { return .err("index ${k} in a list of ${n}") }
+                return .ok(self.simply(self.element(p, k)))
+            }
+            for k in 0..n {
+                // Its length may be nonsense.
+                if self.peek(self.key(p, k).at, 1).is_none() { return .err("this cannot be read") }
+                if let .ok(c) = compare(self.simply(self.key(p, k)), i) && c == 0 { return .ok(self.simply(self.element(p, k))) }
+            }
+            .err("there is no such key")
+        }
+        .call(f, args, _) => {
+            if let .field(of, name) = f.kind && name.text == "len" && args.is_empty() {
+                match self.value(of)? {
+                    .text(s) => return .ok(.int(s.len()))
+                    .place(p) => if let .some(n) = if self.type_at(p.ty).kind == TEXT { self.word(p.at.wrapping_add(16), 8) } else { self.count(p) } { return .ok(.int(n)) }
+                    _ => {}
+                }
+            }
+            .err("only `len()` can be called from here")
+        }
+        .neg(x) => match self.value(x)? {
+            .int(n) => .ok(.int((0).wrapping_sub(n)))
+            .float(n) => .ok(.float(-n))
+            _ => .err("`-` is for numbers")
+        }
+        .not(x) => {
+            let v = self.value(x)?
+            .ok(.truth(!self.truth(v)?))
+        }
+        .binary(op, _, a, b) => {
+            let x = self.value(a)?
+            if op == .both || op == .either {
+                if self.truth(x)? == (op == .either) { return .ok(x) }
+                let y = self.value(b)?
+                return .ok(.truth(self.truth(y)?))
+            }
+            let y = self.value(b)?
+            work(op, x, y)
+        }
+        _ => .err("this can only be worked out by the program itself; here there are names, fields, indexes, `len()`, numbers and comparisons")
+    }
+}
+
+/// A number or a text as such, and anything else as the place where it is.
+fn Session.simply(mut self, p: Place) !alloc !io !proc -> Value {
+    let t = self.type_at(p.ty)
+    // A text is whole, or it is left where it is: half of it would compare wrongly.
+    if t.own || t.kind == TEXT && (self.word(p.at.wrapping_add(16), 8) ?? 0) > LARGEST { return .place(p) }
+    self.simple(p, t, LARGEST) ?? .place(p)
+}
+
+fn Session.truth(self, v: Value) -> Result(bool, str) { if let .truth(b) = v { .ok(b) } else { .err("this is neither true nor false") } }
+
+fn Session.named(mut self, name: str) !alloc !io !proc -> Result(Value, str) {
+    let .some(f) = self.at() else { return .err("no function of the program is running here") }
+    let stop = self.tables.stops[f.stop]
+    for v in self.tables.visible(stop.scope) {
+        if v.name != name { continue }
+        let at = self.word(f.vars.wrapping_add(8 * v.slot), 8) ?? 0
+        if at == 0 { return .err("`${name}` has moved on: another name has its value now") }
+        return .ok(self.simply(Place { at, ty: self.type_number(v.ty) }))
+    }
+    // Perhaps it is there a little later, or was before.
+    let r = self.tables.routines[stop.routine]
+    for v in self.tables.vars {
+        if v.name != name || v.stop < r.first || self.tables.stops[v.stop].routine != stop.routine { continue }
+        let line = self.diags.pos(v.at.file, v.at.start).line
+        return .err(if v.stop >= f.stop { "`${name}` has no value yet: it gets one on line ${line}" } else { "`${name}` is not there any more: it belongs to line ${line}" })
+    }
+    .err("there is no `${name}` here; `locals` shows what there is")
+}
+
+/// Less than 0, 0, or more than 0.
+fn compare(a: Value, b: Value) -> Result(i64, str) {
+    match a {
+        .int(x) => match b {
+            .int(y) => return .ok(if x < y { -1 } else if x > y { 1 } else { 0 })
+            .big(_) => return .ok(-1)
+            _ => {}
+        }
+        .big(x) => match b {
+            .int(_) => return .ok(1)
+            .big(y) => return .ok(if x < y { -1 } else if x > y { 1 } else { 0 })
+            _ => {}
+        }
+        .float(x) => if let .float(y) = b { return .ok(if x < y { -1 } else if x == y { 0 } else { 1 }) }
+        .text(x) => if let .text(y) = b { return .ok(if x < y { -1 } else if x > y { 1 } else { 0 }) }
+        .truth(x) => if let .truth(y) = b { return .ok(if x == y { 0 } else if x { 1 } else { -1 }) }
+        .place(_) => {}
+    }
+    .err("these two cannot be compared here")
+}
+
+fn work(op: tree.BinOp, a: Value, b: Value) !alloc -> Result(Value, str) {
+    if op == .eq || op == .ne || op == .lt || op == .le || op == .gt || op == .ge {
+        // What is not a number is neither less nor equal nor more.
+        if let .float(x) = a && let .float(y) = b {
+            return .ok(.truth(match op { .eq => x == y, .ne => x != y, .lt => x < y, .le => x <= y, .gt => x > y, _ => x >= y }))
+        }
+        let c = compare(a, b)?
+        return .ok(.truth(match op { .eq => c == 0, .ne => c != 0, .lt => c < 0, .le => c <= 0, .gt => c > 0, _ => c >= 0 }))
+    }
+    let .int(x) = a else { return .err("`${op.text()}` works with whole numbers here") }
+    let .int(y) = b else { return .err("`${op.text()}` works with whole numbers here") }
+    match op {
+        .add => .ok(.int(x.wrapping_add(y)))
+        .sub => .ok(.int(x.wrapping_sub(y)))
+        .mul => .ok(.int(x.wrapping_mul(y)))
+        .bit_and => .ok(.int(x & y))
+        .div | .rem => {
+            if y == 0 { return .err("this divides by zero") }
+            if y == -1 { return .ok(.int(if op == .div { (0).wrapping_sub(x) } else { 0 })) }
+            .ok(.int(if op == .div { x / y } else { x % y }))
+        }
+        _ => .err("`${op.text()}` is not worked out here")
+    }
+}
+
+// ---- breakpoints
+
+/// `file:line`, a line of the file `here`, or a function. Gives the stops and whether it is another line than the one asked for.
+pub fn Session.find(self, text: str, here: str) !alloc -> Result(Vec(i64), str) {
+    let file = here
+    let line = text
+    if let .some(at) = text.find_last(":") {
+        file = text[..at]
+        line = text[at + 1..]
+    }
+    if let .some(n) = line.to_i64() { return self.line_stops(file, n) }
+    let out: Vec(i64) = []
+    for r in self.tables.routines {
+        let plain = if let .some(h) = r.name.split_once("(") { h.before } else { r.name }
+        if plain != text && r.name != text { continue }
+        // The first one that is not only for show.
+        for i in r.first..r.first + r.count {
+            let s = self.tables.stops[i]
+            if s.kind == .statement && self.tables.routines[s.routine].first == r.first {
+                out.push(i)
+                break
+            }
+        }
+    }
+    if out.is_empty() { return .err("there is no function `${text}` that can be stopped in; a line is written as `file.sq:12`") }
+    .ok(out)
+}
+
+pub fn Session.line_stops(self, file: str, line: i64) !alloc -> Result(Vec(i64), str) {
+    let best = -1
+    let known = false
+    for i, s in self.tables.stops {
+        let p = self.diags.files[s.at.file].path
+        if p != file && !p.ends_with("/" + file) { continue }
+        known = true
+        if s.kind != .statement || self.lines[i] < line { continue }
+        if best < 0 || s.at.file == self.tables.stops[best].at.file && s.at.start < self.tables.stops[best].at.start { best = i }
+    }
+    if !known { return .err("the program has no file `${file}` with code that runs") }
+    if best < 0 { return .err("there is no statement on line ${line} of ${file} or after it") }
+    let at = self.tables.stops[best].at
+    let out: Vec(i64) = []
+    for i, s in self.tables.stops { if s.kind == .statement && s.at.file == at.file && s.at.start == at.start { out.push(i) } }
+    .ok(out)
+}
+
+pub fn Session.add(mut self, text: str, at: Vec(i64), condition: Option(tree.Expr)) !alloc !proc -> i64 {
+    self.numbers += 1
+    self.breaks.push(Break { number: self.numbers, text, condition, stops: at })
+    self.mark()
+    self.numbers
+}

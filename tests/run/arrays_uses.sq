@@ -1,0 +1,112 @@
+// Arrays as constants, keys, defaults, in threads and in generic code; every index is looked at.
+import "std/cbor"
+import "std/task"
+
+const SIZE = 4
+const PRIMES: [i64; SIZE] = [2, 3, 5, 7]
+const DOUBLE = SIZE * 2
+const TABLE = [[1; 2]; DOUBLE]
+const WORDS: [str; 2] = ["one", "two"]
+
+struct Grid {
+    cells: [[u8; 3]; 2]
+    marks: [bool; 3]
+}
+
+fn Grid.set(mut self: Grid, row: i64, col: i64, x: u8) { self.cells[row][col] = x }
+
+trait Sized { fn size(self) -> i64 }
+impl Sized for [i64; 2] { fn size(self) -> i64 { 2 } }
+impl Sized for [i64; 3] { fn size(self) -> i64 { 3 } }
+
+struct Slot < T > {
+    items: [T; 2]
+    used: i64 = 0
+}
+
+fn Slot.put<T>(mut self: Slot(T), x: T) {
+    self.items[self.used] = x
+    self.used += 1
+}
+
+struct Big { a: [i64; 1000], name: str }
+
+fn Big.total(self: Big) -> i64 {
+    let n = 0
+    for x in self.a { n += x }
+    n
+}
+
+fn twice(mut a: [[str; 2]; 2]) !alloc {
+    for i in 0..2 {
+        for j in 0..2 { a[i][j] += a[i][j] }
+    }
+}
+
+fn pick(a: [i64; 0], b: [str; 1]) -> str { b[a.len()] }
+
+fn swap(a: [str; 2]) -> [str; 2] {
+    let [x, y] = a
+    [y, x]
+}
+
+fn main() !io !alloc !thread -> Result(unit) {
+    print("${PRIMES} ${PRIMES.len()} ${TABLE[7][1]} ${TABLE.len()} ${WORDS[1]}")
+    for i, p in PRIMES { if PRIMES[i] != p { print("no") } }
+    let g = Grid { cells: [[0; 3]; 2], marks: [false; 3] }
+    let h = g
+    g.set(1, 2, 9)
+    g.marks[0] = !g.marks[0]
+    print("${g} ${h} ${g == h}")
+    let two: [i64; 2] = [1, 2]
+    print("${two.size()} ${[1; 3].size()}")
+    let slot = Slot { items: ["", ""] }
+    slot.put("a${two[0]}")
+    slot.put("b")
+    print(slot)
+    let words = [WORDS, swap(WORDS)]
+    let pairs: [[str; 2]; 2] = [WORDS, swap(WORDS)]
+    twice(mut pairs)
+    print("${pairs} ${words} ${pick([], ["only"])}")
+
+    let seen: HashSet([str; 2]) = HashSet.new()
+    for w in words { seen.insert(w) }
+    seen.insert(["two", "o" + "ne"])
+    print("${seen.len()} ${seen.contains(["one", "two"])} ${seen.contains(["one", "one"])}")
+    let places: HashMap([i64; 2], str) = HashMap.new()
+    for x in 0..3 { for y in 0..3 { places[[x, y]] = "${x}${y}" } }
+    print("${places[[2, 1]]} ${places.get([3, 3])} ${places.len()}")
+
+    let big = Big { a: [3; 1000], name: "n${two[1]}" }
+    let jobs = [1, 2, 3].map(|n| task.spawn(|| {
+        let mine = big
+        mine.a[n] = 0
+        [mine.total(), big.total(), n]
+    }))
+    for j in jobs { print(j.join()) }
+    let counts: task.Mutex([i64; 4]) = task.Mutex.new([0; 4])
+    let _ = task.map([0, 1, 2, 3, 0, 1], |i| counts.with(|mut c| { c[i] += 1 }))
+    print("${counts.get()} ${big.total()}")
+
+    let bytes = cbor.encode(pairs)?
+    print("${bytes.len()} ${cbor.decode<[[str; 2]; 2]>(bytes)? == pairs}")
+    let maybe: Option([i64; 3]) = .some([1, 2, 3])
+    if let .some([first, ..]) = maybe { print(first) }
+    let either: [Option(str); 2] = [.none, .some("x")]
+    print(match either {
+        [.some(x), _] => x
+        [_, .some(x)] => "second ${x}"
+        [.none, .none] => "none"
+    })
+    let sorted = [[3, 1], [1, 2], [2, 0]].map(|p| Pair { at: [p[0], p[1]] })
+    sorted.sort_by(|p, q| p.at[0] < q.at[0])
+    print(sorted)
+    let deep = [[[0; 4]; 3]; 2]
+    deep[1][2][3] = 5
+    deep[0] = deep[1]
+    deep[1][2][3] += 1
+    print(deep)
+    .ok
+}
+
+struct Pair { at: [i64; 2] }

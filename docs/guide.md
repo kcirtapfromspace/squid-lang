@@ -40,6 +40,8 @@ test "parse" {
 compiler suggests, such as missing effects), `squidc fmt`, `squidc doc std/fs`. `squidc profile file.sq`
 runs a program and says which functions and lines take the time and the memory, where a value was copied
 because something else held it, and which `Mutex` threads wait for; stop a server with Ctrl-C to read it.
+`squidc debug file.sq` holds a program at a trap, at a breakpoint (`break 12 if n > 3`) or on Ctrl-C, steps through it and
+prints what its variables have; `squidc debug --dap` does it for [editors](../editors/README.md).
 
 ## Tests with inputs
 
@@ -88,7 +90,7 @@ the same name in the same block.
 
 ## Types
 
-`i8 i16 i32 i64 u8 u16 u32 u64 f64 bool str unit`, `Vec(T)`, `HashMap(K, V)`, `HashSet(T)`,
+`i8 i16 i32 i64 u8 u16 u32 u64 f64 bool str unit`, `Vec(T)`, `[T; N]`, `HashMap(K, V)`, `HashSet(T)`,
 `Option(T)`, `Result(T, E)`, `fn(A, B) !io -> R`. `Result(T)` means `Result(T, Error)`.
 
 - Lengths and indexes are `i64`. Number types never mix by themselves: `x.to_f64()`, `x.to_i64()`,
@@ -99,6 +101,9 @@ the same name in the same block.
   `"${any_value} \n \" \${"`. There is no char type: `s.chars()` gives one-character strings,
   `s.byte(i)` a `u8`, and `'a'` is the number 97 (`'\n'`, `'\''`), so `s.byte(i) == '/'`. `"..."` stays on
   one line; `"""` starts text over several, and the indent of the closing `"""` is taken off every line.
+- `[T; N]` is an array: N elements that lie in the value itself, in a struct for instance. N is a number up to 65,536
+  or a constant made of numbers. `[x; N]` makes one, and so does `[a, b]` where the type is known: `let p: [i64; 2] = [1, 2]`.
+  It has `a[i]`, `a.len()`, `for`, patterns, `==` and `a.to_vec()`, never grows, and asks for no memory.
 - A missing value is `.none`. Nothing is ever null.
 
 ```squid
@@ -220,6 +225,17 @@ Declare exactly what the body does, itself or through what it calls; `squidc fix
 parameter written `f: fn(T) !any -> U` accepts any function; what it does counts where it is given.
 Tests may do anything.
 
+## Threads that end together
+
+`task.group(|mut g| ...)` runs the closure and returns its value. On any return, including `?`, it asks
+all threads started inside to stop and joins them. This includes `g.spawn`, plain `task.spawn` and work
+started by those threads. Outside the group a thread can still outlive its caller.
+
+`g.stop()` asks earlier. `task.group_within(seconds, ...)` also asks when time runs out. A stop goes down
+into nested groups. Timed waits expire and sleep returns. Check `task.stopping()` in long loops.
+`join` waits even then, and a returned task keeps its result. A group can wait past its deadline for
+locks, SQLite, standard input, foreign calls or commands without a limit. See [threads](book/09-threads.md).
+
 ## Text, lists, maps
 
 ```squid
@@ -243,6 +259,8 @@ m[k] = v    m.get(k) ?? 0    m[k] += 1 (k must be there)    m.contains(k)    m.r
 `squid.toml`, `src/main.sq`. `[dependencies]` in it take a `path` or a `git` address, and may be held to
 certain effects: `csv = { path = "../csv", effects = ["alloc"] }`; `squidc add` writes that. One that calls C needs `trusted = true` there.
 A finished program can do only what its `main` says, C code included: the kernel refuses the rest (`SQUID_CONFINED=1` shows it).
+`[limits]` in its `squid.toml` leaves less of `!fs` and `!net`: `read = ["data"]`, `write = ["out"]`, `listen = [8080]`, `connect = ["example.com:443"]`. So do
+`limits.files(read, write)` and `limits.network(listen, connect)` in `std/limits`, once they are called.
 
 ## The library
 
@@ -259,7 +277,7 @@ A finished program can do only what its `main` says, C code included: the kernel
 | `json` `toml` `yaml` `csv` `xml` | reading and writing text formats; `json.encode(x)` takes any value, `json.decode<T>(text)` makes one |
 | `cbor` `msgpack` `proto` `bytes` | binary formats, Protocol Buffers, numbers and Base64 in bytes |
 | `gzip` `zip` `tar` `png` | compression, archives with limits against bombs and `../`, pictures |
-| `task` `metrics` `lru` | `spawn`, `join`, `Mutex`, `Channel`, `Event`, `map` over many threads; Prometheus metrics; a cache with a limit |
+| `task` `metrics` `lru` | `group`, `group_within`, `spawn`, `join`, `Mutex`, `Channel`, `Event`, `map` over many threads; Prometheus metrics; a cache with a limit |
 | `regex` `diff` `semver` | `regex.compile("(\\d+)-(\\d+)")?`, then `find`, `find_all`, `replace`, `split`, in time that grows with the text only; edits and patches; versions and ranges |
 | `math` `decimal` `hash` `jwt` | functions and constants, amounts of money, SHA-256, HMAC and others, signed tokens |
 | `explore` | goes through every order of events: broken rules, deadlocks, states with no way to a goal |
@@ -284,7 +302,7 @@ const app = await load({ print: text => console.log(text) })
 app.greet("Ann")
 ```
 
-WebAssembly has no `http`, `ws`, `net`, `sqlite`, `postgres`, `gzip`, `proc` and `task.spawn`: the compiler says so. With
+WebAssembly has no `http`, `ws`, `net`, `sqlite`, `postgres`, `gzip`, `proc`, task groups or `task.spawn`. With
 `--target wasm`, files are those of the folder where the program starts, whose name is `/`, and `/tmp`. With
 `--target web` there are none, waiting blocks the page, and calls go only as deep as the browser allows. The
 last digit of `exp`, `tan` and the like may differ from one system to another, here as elsewhere.

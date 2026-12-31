@@ -1,0 +1,44 @@
+const N = 3
+const DOWN = 0 - 1
+
+struct Point { x: i64, y: i64 }
+struct Handler { f: fn(i64) -> i64 }
+
+fn takes(a: [i64; 3]) -> i64 { a[0] }
+fn list(xs: Vec(i64)) -> i64 { xs.len() }
+fn short() -> [i64; 3] { [1, 2] } //~ TYP_ARRAY_LENGTH
+fn listed(a: [i64; 3]) -> Vec(i64) { a.to_vec() } //~ EFF_MISSING
+fn change(mut x: i64) { x = 1 }
+
+fn main() !io !alloc {
+    let a: [i64; 3] = [1, 2, 3]
+    let b: [i64; 3] = [1, 2, 3, 4] //~ TYP_ARRAY_LENGTH
+    let _ = takes([1]) //~ TYP_ARRAY_LENGTH
+    let _ = takes([1; 4]) //~ TYP_MISMATCH
+    let c: [i64; 3] = [1, "x", 3] //~ TYP_MISMATCH
+    let _ = list(a) //~ TYP_MISMATCH
+    let _ = a[3] //~ TYP_INDEX
+    let _ = a[-1] //~ TYP_INDEX
+    let _ = a[N] //~ TYP_INDEX
+    a[DOWN] = 1 //~ TYP_INDEX
+    a[4] += 1 //~ TYP_INDEX
+    change(mut a[5]) //~ TYP_INDEX
+    let _ = a[N - 1] + a[N * 0]
+    let _ = a[1 + 2] //~ TYP_INDEX
+    let _ = a[-N] //~ TYP_INDEX
+    let _ = a[(N << 1) % 5 - 2] //~ TYP_INDEX
+    let _ = a["x"] //~ TYP_MISMATCH
+    let _ = a[0..2] //~ TYP_INDEX
+    a.push(4) //~ NAM_UNKNOWN_METHOD
+    let _ = a.map(|x| x) //~ NAM_UNKNOWN_METHOD
+    let _ = a.len(1) //~ TYP_ARITY
+    let _ = a == [1, 2] //~ TYP_ARRAY_LENGTH
+    let _ = a == [1; 2] //~ TYP_OPERATOR
+    let _ = a < a //~ TYP_BOUND
+    let hs = [Handler { f: |x| x }; 2]
+    let _ = hs == hs //~ TYP_BOUND
+    let e: [i64; 2] = [] //~ TYP_ARRAY_LENGTH
+    let d = [a; 2]
+    d[0][1] = a //~ TYP_MISMATCH
+    print("${b} ${c} ${d} ${e}")
+}

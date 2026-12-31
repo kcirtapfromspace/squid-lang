@@ -40,7 +40,15 @@ static int sq_tests_failed;
 static int sq_tests_go_on(void);
 #endif
 
+#ifdef SQ_DEBUG
+static void sq_debug_trap(const SqSite *site, const char *kind, SqStr what);
+static void sq_debug_fault(const char *what);
+#endif
+
 static _Noreturn void sq_die(const SqSite *site, const char *kind, SqStr what) {
+#ifdef SQ_DEBUG
+    sq_debug_trap(site, kind, what);
+#endif
     sq_restore_terminal();
 #ifndef __wasi__
     // Another thread may be stuck in a `print` that nobody reads. It cannot hold up the end for long.
@@ -954,12 +962,14 @@ void sq_show(SqStr *b, const void *p, const SqType *t, bool inner) {
     case SQ_U64: return sq_show_u64(b, *(const uint64_t *)p);
     case SQ_F64: return sq_show_f64(b, *(const double *)p);
     case SQ_STR: return inner ? sq_show_quoted(b, *(const SqStr *)p) : sq_str_append(b, *(const SqStr *)p);
-    case SQ_VEC: {
-        const SqVec *v = *(SqVec *const *)p;
+    case SQ_VEC: case SQ_ARRAY: {
+        const SqVec *v = t->kind == SQ_VEC ? *(SqVec *const *)p : NULL;
+        const char *data = v ? v->data : p;
+        int64_t n = v ? v->len : t->n;
         sq_str_append(b, SQ_LIT("["));
-        for (int64_t i = 0; i < sq_vec_len(v); i++) {
+        for (int64_t i = 0; i < n; i++) {
             if (i) sq_str_append(b, SQ_LIT(", "));
-            sq_show(b, v->data + i * t->elem->size, t->elem, true);
+            sq_show(b, data + i * t->elem->size, t->elem, true);
         }
         return sq_str_append(b, SQ_LIT("]"));
     }
@@ -1142,6 +1152,14 @@ static SqVec *sqx_Vec_filled(int64_t n, const void *x, const SqType *t, const Sq
         sq_retain_as(t, x);
     }
     if (v) v->len = n;
+    return v;
+}
+static SqVec *sqx_Vec__from_array(const void *a, const SqType *t, const SqType *whole) {
+    SqVec *v = sq_vec_with(whole->n, t);
+    if (!v) return v;
+    memcpy(v->data, a, (size_t)whole->n * t->size);
+    v->len = whole->n;
+    sq_retain_as(whole, a);
     return v;
 }
 static void sqx_Vec_clear(SqVec **v, const SqType *t) {
@@ -1653,6 +1671,16 @@ static double sq_seconds(void) {
 }
 
 
+#ifndef __wasi__
+_Thread_local SqGroup *sq_group;
+
+bool sq_stopping(void) {
+    for (SqGroup *g = sq_group; g; g = g->parent)
+        if (g->stop || (g->until && sq_seconds() >= g->until)) return true;
+    return false;
+}
+#endif
+
 // ---- a lock
 
 #ifdef __wasi__
@@ -1917,6 +1945,9 @@ char *sq_mkdtemp(char *tmpl) {
 }
 static void sq_on_fault(int sig, siginfo_t *info SQ_UNUSED, void *ctx SQ_UNUSED) {
     static const char m[] = "trap: stack overflow, most likely a function that calls itself without end\n";
+#ifdef SQ_DEBUG
+    sq_debug_fault("trap: stack overflow, most likely a function that calls itself without end");
+#endif
     if (write(2, m, sizeof m - 1) < 0) {}
     char trace[SQ_TRACE_BYTES];
     size_t n = sq_trace(trace, NULL, ctx);
@@ -2096,6 +2127,7 @@ static uint64_t sq_number(const SqType *t) {
 }
 // Choose a finite constructor even when the first alternative is recursive.
 static bool sq_finite(const SqType *t, const SqType **path, int depth, int *tag) {
+    if (t->kind == SQ_ARRAY && t->n) return sq_finite(t->elem, path, depth, NULL);
     if (t->kind != SQ_ENUM && t->kind != SQ_STRUCT) return true;
     for (int i = 0; i < depth; i++) if (path[i] == t) return false;
     if (depth == 128) return false;
@@ -2154,6 +2186,18 @@ static void sq_draw_part(void *p, const SqType *t, int depth, const SqType **pat
         free(b);
         return;
     }
+    case SQ_ARRAY:
+        // The numbers for a test do not last for many: then it repeats.
+        for (int i = 0; i < t->n; i++) {
+            char *at = (char *)p + i * t->elem->size;
+            if (i < 64) sq_draw_part(at, t->elem, depth + 1, path, ancestors);
+            else {
+                memcpy(at, at - 64 * t->elem->size, t->elem->size);
+                sq_retain_as(t->elem, at);
+            }
+        }
+        sq_length = t->n;
+        return;
     case SQ_STRUCT: case SQ_ENUM: {
         // Keep the path used by sq_finite while materializing its choice.
         // Restarting the search at each field could alternate A -> B -> A.

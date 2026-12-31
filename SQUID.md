@@ -29,6 +29,7 @@ byte for byte.
 | `Vec`/`HashMap` are shared handles | Values. A copy is a copy | Mutation is visible: `mut` in the signature and at the call |
 | A dropped `Result` compiles | Every non-`unit` value must be used | A failed `write_file` went unnoticed |
 | Interpreter, LLVM and C backends | C only, compiled by LLVM since 2026-12-30 (duck log, Round 22) | Three implementations of each feature |
+| Every list is a `Vec` | `[T; N]` besides it: N elements in the value itself, N a number or a constant | A node with two links needs no second block of memory |
 | Imports merge all names | `import "./flights"` gives `flights.record` | You can see where a name comes from |
 | Prints `main`'s result, exits 0 | `main`'s result is the exit code | |
 

@@ -1,0 +1,19 @@
+some
+words
+41
+that
+are
+long
+enough
+words 4 1 2
+value 41  2 2
+value 41 in the map, long enough 3 2
+[41, 41] 2 true
+41
+41
+41
+42
+some words 41 that are long enoughsome words 41 that are long enough
+some words 41 that are long enoughsome words 41 that are long enough
+[[41, 41], [41]]
+.some(0)

@@ -1,0 +1,34 @@
+texts.sq:3: `main`. `run` starts it, `help` says what else there is.
+(squid) break 11 if long.len() == 10000 && other != long
+breakpoint 1: main at texts.sq:11
+(squid) run
+breakpoint 1
+main at texts.sq:11
+>   11 |     print(long.len() + all.len())
+(squid) print long.len()
+10000
+(squid) print other == long
+false
+(squid) print other > long
+true
+(squid) print one.name == other
+true
+(squid) print one.name.len()
+10001
+(squid) print all[long]
+1
+(squid) print all[other]
+2
+(squid) print none == none
+false
+(squid) print none != none
+true
+(squid) print none < 1.0
+false
+(squid) print none
+nan
+(squid) continue
+10002
+true
+The program has ended.
+(squid) quit

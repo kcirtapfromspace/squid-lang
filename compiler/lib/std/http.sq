@@ -288,7 +288,7 @@ pub fn Service.port(self: Service) -> i64 { self._port }
 /// Requests shutdown. Safe inside a handler.
 pub fn Service.stop(self: Service) !net { _stop(self._h) }
 
-/// Runs once, calling handler concurrently until stop, SIGINT or SIGTERM.
+/// Runs once, calling handler concurrently until stop, task group stop, SIGINT or SIGTERM.
 /// Responses have ten seconds to drain. Handlers must return before their threads can join.
 /// Before this, a signal ends the program as usual. After `proc.catch_stop` it is remembered, and this
 /// returns at once.

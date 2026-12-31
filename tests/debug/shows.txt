@@ -1,0 +1,40 @@
+shows.sq:24: `main`. `run` starts it, `help` says what else there is.
+(squid) break look
+breakpoint 1: look at shows.sq:19
+(squid) run
+breakpoint 1
+look at shows.sq:19
+>   19 |     let days = [t, Celsius { of: -3.5 }]
+(squid) print t
+21.0 °C
+(squid) print b
+Broken { n: 2 }
+(squid) print e
+Endless { n: 0 }
+(squid) print b.n
+2
+(squid) print tree
+.node(.leaf, 5, .node(.leaf, 6, .leaf))
+(squid) print all
+All { small: -128, big: 18446744073709551615, byte: 200, low: -9223372036854775808, x: 1e+100, yes: true, f: <fn> }
+(squid) print all.big > all.small
+true
+(squid) print all.f
+<fn>
+(squid) print long
+[1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, … 150 more]
+(squid) print text
+"a \"b\"\n\u{1b}[31m ü"
+(squid) print text.len()
+14
+(squid) next
+look at shows.sq:20
+>   20 |     print(days.len() + long.len())
+(squid) print days
+[21.0 °C, -3.5 °C]
+(squid) continue
+252
+a "b"
+[31m ü
+The program has ended.
+(squid) quit

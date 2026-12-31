@@ -410,6 +410,51 @@ def held(root):
             p.stderr.close()
 
 
+LIMITED = HELD.replace("!io !net !alloc", "!net !fs !io !alloc").replace('import "std/io"', 'import "std/fs"').replace("    let pems = io.read_all().split(\"---next---\\n\")\n", "") \
+    .replace("http.certificate(pems[0], pems[1])", 'http.certificate(fs.read_text("chain.pem")?, fs.read_text("server.key")?)')
+
+
+def project(root, source, name):
+    """A program that may read its certificate, listen at one port, and nothing else. Gives the program and the port."""
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    folder = root / name
+    (folder / "src").mkdir(parents=True)
+    (folder / "squid.toml").write_text(f'[package]\nname = "{name}"\n\n[limits]\nread = ["chain.pem", "server.key"]\nlisten = [{port}]\n')
+    (folder / "src/main.sq").write_text(source.replace("port: 0", f"port: {port}"))
+    subprocess.run([SQUIDC, "build", folder, "-o", folder / "out"], check=True, stdout=subprocess.DEVNULL)
+    return folder / "out", port
+
+
+def limited(root):
+    """`!net` and `!fs`, of which `[limits]` leaves one port and two files. Then the same under the debugger."""
+    assert "chain.pem" in LIMITED and "io" not in LIMITED.split("fn main")[0]
+    binary, port = project(root, LIMITED, "limited")
+    # The debugger is in the compiler written in Squid.
+    debugger = next((x for x in (Path(SQUIDC), Path(SQUIDC).with_name("squidc-self")) if x.exists() and b"compiler that builds the first one" not in subprocess.run([x, "debug", root / "none"], stdin=subprocess.DEVNULL, capture_output=True).stderr), None)
+    if not debugger: print("left out: under the debugger, as there is no compiler with one", flush=True)
+    for command, env in ([binary], {}), ([binary], {"SQUID_CONFINED": "1"}), *([([debugger, "debug", root / "limited"], {})] if debugger else []):
+        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, cwd=root, env={**os.environ, **env}) as p:
+            try:
+                if len(command) > 1:
+                    p.stdin.write(b"run\n")
+                    p.stdin.flush()
+                said = b""
+                while (line := p.stderr.readline()) and line.strip() != str(port).encode(): said += line
+                assert line, (command, said)
+                for alpn in ["http/1.1"], ["h2"]:
+                    with client(root, alpn=alpn).wrap_socket(socket.create_connection(("127.0.0.1", port), timeout=20), server_hostname="server.test") as c:
+                        assert c.selected_alpn_protocol() == alpn[0]
+                        if alpn[0] == "h2": continue
+                        with c.makefile("rb") as f:
+                            c.sendall(GET)
+                            assert http_stress.reply(f, 200) == b"hello"
+            finally:
+                p.kill()
+                p.stderr.close()
+
+
 def missing(root):
     """Without OpenSSL, building says what to install. Without a certificate, it is not needed."""
     compiler = root / "cc"
@@ -430,6 +475,7 @@ def main():
         certificates(root)
         refused(root)
         held(root)
+        limited(root)
         missing(root)
         binary = build(root, SERVER, "server", *SAN)
         crowd(root, binary)

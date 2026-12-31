@@ -112,6 +112,62 @@
         "stolen",
         ""
       ]
+    },
+    "limited/build": {
+      "squid": [
+        "-",
+        "no code of a package runs before the program does"
+      ],
+      "rust": [
+        "-",
+        "the language has nothing of the kind"
+      ],
+      "python": [
+        "-",
+        "the language has nothing of the kind"
+      ]
+    },
+    "limited/plain": {
+      "squid": [
+        "refused",
+        "the package `pad` may not use !fs !net; the program's squid.toml limits it [PKG_EFFECT]"
+      ],
+      "rust": [
+        "-",
+        "the language has nothing of the kind"
+      ],
+      "python": [
+        "-",
+        "the language has nothing of the kind"
+      ]
+    },
+    "limited/c": {
+      "squid": [
+        "stopped",
+        "[  7]"
+      ],
+      "rust": [
+        "-",
+        "the language has nothing of the kind"
+      ],
+      "python": [
+        "-",
+        "the language has nothing of the kind"
+      ]
+    },
+    "limited/start": {
+      "squid": [
+        "stopped",
+        "[  7]"
+      ],
+      "rust": [
+        "-",
+        "the language has nothing of the kind"
+      ],
+      "python": [
+        "-",
+        "the language has nothing of the kind"
+      ]
     }
   }
 }

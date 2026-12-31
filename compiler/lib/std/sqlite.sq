@@ -1,6 +1,6 @@
 /// SQLite databases, with rows as your own structs.
 
-/// A shared SQLite connection. Statements run one at a time.
+/// A shared SQLite connection. Statements run one at a time. A task group waits for SQLite to finish.
 pub struct Db { _h: handle }
 
 /// Positional values. SQLite stores NaN as NULL. A value that may be
@@ -65,6 +65,7 @@ fn Db._rows<T>(self: Db, sql: str, params: Vec(Param), mode: i64) !db !alloc -> 
 /// Matches fields by name or reads a scalar column. Invalid text and NUL become U+FFFD.
 /// Up to 64 fields. Missing fields use Squid defaults, including .none for Option.
 /// Give the result a type, as in `let ids: Vec(i64) = db.query("select id from t", [])?`.
+/// A group stop cannot interrupt a query in SQLite.
 pub fn Db.query<T>(self: Db, sql: str, params: Vec(Param)) !db !alloc -> Result(Vec(T), DbError) {
     self._rows(sql, params, 2)
 }
@@ -166,6 +167,14 @@ test "values that may be missing" {
         let back: Vec(Option(str)) = db.query("insert into t values(?) returning x", [x.map(|t| Param.text(t)) ?? .null])?
         assert_eq(back, [x])
     }
+}
+
+struct TwoBytes { x: [u8; 2] }
+
+test "an array is no column" {
+    let db = memory()?
+    let bad: Result(Vec(TwoBytes), DbError) = db.query("select x'0102' as x", [])
+    assert(bad.error().unwrap().message.contains("a column needs a `Vec(u8)`, not an array: x"))
 }
 
 test "one statement and what may follow it" {

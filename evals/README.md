@@ -22,6 +22,7 @@ Rust, in `bench/`.
 | Input from outside cannot stop a program or make it do endless work | a case in `security/` traps, hangs, or takes memory out of proportion | holds for [26 attacks](security/README.md), after one repair |
 | A dependency cannot do in secret what its signature does not say | a package in `supply/` reads a file or opens a connection, and the program that uses it still compiles without saying so | holds for [code in Squid](supply/README.md) |
 | A program cannot do what its `main` does not say, not even through C | a secret arrives in the rows of `report` in `supply/`, or an attempt in `tests/confine.py` works | holds on Linux; on a Mac **not for code that a library runs when it is loaded** |
+| A program reaches no file and no host but those that its `[limits]` name, not even through C | the secret arrives in the rows of `limited` in `supply/`, or an attempt in `tests/confine.py` works | the same. Which host it is, our own gate decides and no kernel |
 
 **Where Squid was not safe.** On 30 December 2026 we found that `?` on an `Option` or `Result` lying inside its own type
 (`enum E { more(Option(E)) }`) took the value out of a block that others still held: a use after free, in safe code, by a fault in the compiler.

@@ -11,7 +11,7 @@ pub extern fn now_ms() !time -> i64 from "squid"
 /// Seconds from an unspecified origin, for measuring elapsed time.
 pub extern fn monotonic() !time -> f64 from "squid"
 
-/// Pauses for a positive number of seconds.
+/// Pauses for a positive number of seconds or until the task group stops.
 pub extern fn sleep(seconds: f64) !time from "squid"
 
 /// A date in the proleptic Gregorian calendar.
