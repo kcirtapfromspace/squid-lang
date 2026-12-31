@@ -3492,6 +3492,7 @@ fn Fun.extern_call(mut self, mut g: Gen, n: tir.Node, inst: sema.Inst, info: sem
     }
     if lib.contains(":spawn") { g.spawns = true }
     if lib == "squid:tls" { g.libs.insert("curl") }
+    if lib == "squid:ssl" { g.libs.insert("ssl") }
     // The runtime: a value of type `T` goes as a pointer, and types follow the arguments.
     let moves = lib.contains(":move")
     let site_ = lib.contains(":site")

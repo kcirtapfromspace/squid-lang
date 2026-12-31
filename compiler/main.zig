@@ -194,6 +194,8 @@ const App = struct {
                 break;
             }
         }
+        // A server with a certificate. After the modules, since it knows what is in http.c.
+        for (out.libs) |lib| if (std.mem.eql(u8, lib, "ssl")) try c.appendSlice(app.a, noInclude(@embedFile("lib/runtime/ssl.c")));
         try c.appendSlice(app.a, out.code);
         return .{ .code = c.items, .libs = libs.items };
     }
@@ -296,7 +298,11 @@ const App = struct {
                 // A Mac library knows its own place.
                 if (@import("builtin").os.tag != .macos) try link.append(app.a, p.diags.print("-Wl,-rpath,{s}", .{lib_dir}));
             };
+            if (std.mem.eql(u8, l, "ssl")) for ([_][]const u8{ "/opt/homebrew/opt/openssl@3/lib", "/usr/local/opt/openssl@3/lib" }) |dir| {
+                if (p.exists(dir)) try link.append(app.a, p.diags.print("-L{s}", .{dir}));
+            };
             try link.append(app.a, p.diags.print("-l{s}", .{l}));
+            if (std.mem.eql(u8, l, "ssl")) try link.append(app.a, "-lcrypto");
         }
         if (options.lines and @import("builtin").os.tag == .linux) try link.appendSlice(app.a, &.{ "-ldl", "-lrt" });
         if (!app.target.isWasm()) {
@@ -381,6 +387,7 @@ const App = struct {
             .{ "pq", "-lpq", "libpq", "libpq was not found; install it with `brew install libpq` (macOS) or `apt install libpq-dev` (Debian/Ubuntu)" },
             .{ "curl", "-lcurl", "curl/curl.h", "libcurl was not found; install it with `brew install curl` (macOS) or `apt install libcurl4-openssl-dev` (Debian/Ubuntu)" },
             .{ "sqlite3", "-lsqlite3", "sqlite3.h", "libsqlite3 was not found; install it with `brew install sqlite` (macOS) or `apt install libsqlite3-dev` (Debian/Ubuntu)" },
+            .{ "ssl", "-lssl", "library 'crypto'", "OpenSSL was not found; install it with `brew install openssl@3` (macOS) or `apt install libssl-dev` (Debian/Ubuntu)" },
             .{ "z", "-lz", "zlib.h", "zlib was not found; install it with `brew install zlib` (macOS) or `apt install zlib1g-dev` (Debian/Ubuntu)" },
         };
         for (libs) |l| {

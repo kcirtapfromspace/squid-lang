@@ -215,6 +215,37 @@ done:
     return status;
 }
 
+// ---- TLS, by way of what `http.certificate` brings along (ssl.c). A program without a certificate has no OpenSSL in it.
+typedef struct HttpTls HttpTls;
+typedef struct {
+    /// Null if there is no memory for it.
+    HttpTls *(*open)(SqHandle *certificate, int fd, bool http2);
+    /// 0 once it is done, EAGAIN, or an error.
+    int (*handshake)(HttpTls *, bool *http2);
+    /// As `recv` and `writev`. They may do a part, and what did not go out has to come again.
+    ssize_t (*recv)(HttpTls *, void *, size_t);
+    ssize_t (*send)(HttpTls *, const struct iovec *, int);
+    /// Says goodbye.
+    void (*end)(HttpTls *);
+    void (*drop)(HttpTls *);
+} HttpTlsCalls;
+/// One connection's. Every call takes its lock, so one thread can read while another one writes.
+struct HttpTls {
+    const HttpTlsCalls *calls;
+    /// What was tried last waits until the socket can be written.
+    atomic_bool want_write;
+};
+typedef struct {
+    SqHandle h;
+    const HttpTlsCalls *calls;
+} HttpCertificate;
+/// A record of TLS holds that much. Whoever asks for it leaves nothing in OpenSSL that the system would not tell of.
+enum { HTTP_RECORD = 16384 };
+static ssize_t http_recv(HttpTls *tls, int fd, void *p, size_t n) { return tls ? tls->calls->recv(tls, p, n) : recv(fd, p, n, 0); }
+static ssize_t http_writev(HttpTls *tls, int fd, const struct iovec *v, int n) { return tls ? tls->calls->send(tls, v, n) : writev(fd, v, n); }
+static void http_tls_end(HttpTls *tls) { if (tls) tls->calls->end(tls); }
+static void http_tls_free(HttpTls *tls) { if (tls) tls->calls->drop(tls); }
+
 // Each worker owns its connections, including partial reads and writes.
 typedef struct HttpWorker HttpWorker;
 typedef struct HttpTakeovers HttpTakeovers;
@@ -222,6 +253,7 @@ typedef struct {
     SqHandle h;
     int fd, threads, idle;
     int64_t limit;
+    HttpCertificate *certificate;
     atomic_bool stop, started;
     _Atomic int64_t drain_until;
     atomic_int error;
@@ -299,6 +331,7 @@ static SqHandle *sqx_http__reply_takeover(int64_t status, SqVec *fields, SqHandl
 static void http_server_drop(SqHandle *h) {
     HttpServer *s = (void *)h;
     if (s->fd >= 0) close(s->fd);
+    sq_handle_drop((SqHandle *)s->certificate);
     free(s);
 }
 static SqHandle *sqx_http__listen(SqStr host, int64_t *port, int64_t threads, int64_t limit, double idle,
@@ -317,6 +350,10 @@ static SqHandle *sqx_http__listen(SqStr host, int64_t *port, int64_t threads, in
     s->limit = limit;
     s->drain_until = INT64_MAX;
     return &s->h;
+}
+static void sqx_http__secure(SqHandle *h, SqHandle *certificate) {
+    ((HttpServer *)h)->certificate = (HttpCertificate *)certificate;
+    sq_retain(&certificate->h);
 }
 static void sqx_http__stop(SqHandle *h) { ((HttpServer *)h)->stop = true; }
 static atomic_uint http_epoch;
@@ -346,6 +383,9 @@ struct HttpConn {
     /// Its place in the worker's list.
     int at;
     HttpConn *next;
+    HttpTls *tls;
+    /// The handshake is over.
+    bool secure;
     HttpRequest req;
     SqStr in, out;
     /// What follows `out`, when it is too large to be copied for that.
@@ -786,7 +826,8 @@ typedef struct HttpTakeover HttpTakeover;
 struct HttpTakeover {
     SqHandle h;
     void *ctx;
-    void (*run)(void *ctx, int fd, const char *extra, int64_t extra_len, int stop_fd);
+    /// The socket and `tls` are its own from then on.
+    void (*run)(void *ctx, int fd, HttpTls *tls, const char *extra, int64_t extra_len, int stop_fd);
     void (*stop)(void *ctx);
     void (*cut)(void *ctx);
     void (*drop)(void *ctx);
@@ -795,6 +836,7 @@ struct HttpTakeover {
     pthread_t thread;
     HttpTakeover *prev, *next;
     int fd;
+    HttpTls *tls;
     SqStr extra;
 };
 static void http_takeover_drop(SqHandle *h) {
@@ -804,7 +846,7 @@ static void http_takeover_drop(SqHandle *h) {
     free(t);
 }
 static SqHandle *http_takeover_new(void *ctx,
-                                   void (*run)(void *, int, const char *, int64_t, int),
+                                   void (*run)(void *, int, HttpTls *, const char *, int64_t, int),
                                    void (*stop)(void *), void (*cut)(void *), void (*drop)(void *)) {
     HttpTakeover *t = sq_handle_new(sizeof *t, http_takeover_drop);
     t->ctx = ctx;
@@ -859,7 +901,7 @@ static void *http_takeover_thread(void *arg) {
     void *stack = sq_guard_stack();
     // It may have got its turn only now.
     if (t->cut && http_too_late(t->server)) t->cut(t->ctx);
-    t->run(t->ctx, t->fd, t->extra.ptr, t->extra.len, ts->stop_pipe[0]);
+    t->run(t->ctx, t->fd, t->tls, t->extra.ptr, t->extra.len, ts->stop_pipe[0]);
     sq_str_drop(t->extra);
     t->extra = SQ_LIT("");
     sq_unguard_stack(stack);
@@ -885,6 +927,7 @@ static void http_takeover_handoff(HttpWorker *w, HttpConn *c) {
     t->server = s;
     http_unwatch(w->queue, c);
     t->fd = c->fd;
+    t->tls = c->tls;
     t->extra = c->in;
     t->prev = NULL;
     t->next = ts->active;
@@ -905,6 +948,7 @@ static void http_takeover_handoff(HttpWorker *w, HttpConn *c) {
         ts->active = t->next;
         if (ts->active) ts->active->prev = NULL;
         t->next = NULL;
+        t->tls = NULL;
         t->extra = SQ_LIT("");
         pthread_mutex_unlock(&ts->lock);
         sq_handle_drop(&t->h);
@@ -914,6 +958,7 @@ static void http_takeover_handoff(HttpWorker *w, HttpConn *c) {
     c->in = SQ_LIT("");
     sq_handle_drop(c->takeover);
     c->takeover = NULL;
+    c->tls = NULL;
     c->fd = -1;
 }
 static void http_takeover_reap(HttpServer *s) {
@@ -1017,6 +1062,7 @@ typedef struct {
     pthread_rwlock_t wait;
     atomic_bool ended;
     HttpTakeover *owner;
+    HttpTls *tls;
     SqFn writer;
     int stop_fd;
     bool old;
@@ -1033,7 +1079,7 @@ static void http_stream_drop(SqHandle *h) {
 static bool http_stream_alive(HttpStream *s) {
     if (s->ended || http_stopping(s->owner->server)) return false;
     char discard[4096];
-    ssize_t n = recv(s->owner->fd, discard, sizeof discard, 0);
+    ssize_t n = http_recv(s->tls, s->owner->fd, discard, sizeof discard);
     return n > 0 || (n < 0 && (errno == EAGAIN || errno == EINTR));
 }
 
@@ -1067,7 +1113,7 @@ static int http_stream_send(HttpStream *s, const char *data, size_t len) {
     int64_t until = http_now() + idle;
     for (int i = s->old ? 1 : 0; i < end;) {
         if (http_stopping(s->owner->server)) return EPIPE;
-        ssize_t sent = writev(fd, v + i, end - i);
+        ssize_t sent = http_writev(s->tls, fd, v + i, end - i);
         if (sent > 0) {
             until = http_now() + idle;
             pending = 0;
@@ -1119,9 +1165,10 @@ static void http_stream_cut(void *ctx) {
     pthread_rwlock_unlock(&s->wait);
 }
 
-static void http_stream_run(void *ctx, int fd, const char *extra, int64_t extra_len, int stop_fd) {
+static void http_stream_run(void *ctx, int fd, HttpTls *tls, const char *extra, int64_t extra_len, int stop_fd) {
     HttpStream *s = ctx;
     s->stop_fd = stop_fd;
+    s->tls = tls;
     sq_str_drop(s->owner->extra);
     s->owner->extra = SQ_LIT("");
     if (!http_stopping(s->owner->server))
@@ -1130,14 +1177,16 @@ static void http_stream_run(void *ctx, int fd, const char *extra, int64_t extra_
     // No write was refused, so the reply is whole, even when the server is stopping.
     // Then there is no time to wait: the end goes out now or not at all.
     if (!s->old && !s->ended) {
-        if (http_stopping(s->owner->server)) (void)!write(fd, "0\r\n\r\n", 5);
+        if (http_stopping(s->owner->server)) (void)!http_writev(tls, fd, &(struct iovec){"0\r\n\r\n", 5}, 1);
         else http_stream_send(s, "", 0);
     }
+    if (!s->ended) http_tls_end(tls);
     // Send the FIN before closing with unread pipelined input.
     shutdown(fd, SHUT_WR);
     s->ended = true;
     shutdown(fd, SHUT_RD);
     pthread_rwlock_wrlock(&s->wait);
+    http_tls_free(tls);
     close(fd);
     pthread_rwlock_unlock(&s->wait);
     pthread_mutex_unlock(&s->write);
@@ -1173,10 +1222,19 @@ static bool http_takeover_claim(SqHandle *h, bool old) {
 static size_t http_size(const HttpConn *c) { return (size_t)c->out.len + (size_t)sq_vec_len(c->body); }
 static ssize_t http_send(HttpConn *c) {
     size_t head = (size_t)c->out.len, sent = c->sent;
-    if (!c->body) return send(c->fd, c->out.ptr + sent, head - sent, 0);
-    if (sent >= head) return send(c->fd, c->body->data + (sent - head), (size_t)c->body->len - (sent - head), 0);
-    struct iovec v[2] = {{(char *)c->out.ptr + sent, head - sent}, {c->body->data, (size_t)c->body->len}};
+    struct iovec v[2] = {{(char *)c->out.ptr + sent, head - sent}, {NULL, 0}};
+    if (c->body && sent >= head) v[0] = (struct iovec){c->body->data + (sent - head), (size_t)c->body->len - (sent - head)};
+    else if (c->body) v[1] = (struct iovec){c->body->data, (size_t)c->body->len};
+    if (c->tls) return c->tls->calls->send(c->tls, v, v[1].iov_len ? 2 : 1);
+    if (!v[1].iov_len) return send(c->fd, v[0].iov_base, v[0].iov_len, 0);
     return sendmsg(c->fd, &(struct msghdr){.msg_iov = v, .msg_iovlen = 2}, 0);
+}
+/// Nothing more goes out. What still comes is read and dropped for a while.
+static void http_linger(HttpConn *c, int64_t now) {
+    http_tls_end(c->tls);
+    shutdown(c->fd, SHUT_WR);
+    c->closing = c->linger = true;
+    c->deadline = now + 2000;
 }
 static bool http_io(HttpWorker *w, HttpConn *c, bool ready) {
     HttpServer *s = w->s;
@@ -1199,10 +1257,24 @@ static bool http_io(HttpWorker *w, HttpConn *c, bool ready) {
         http_response(c, 408, NULL);
         c->deadline = now + 1000;
     }
+    if (s->certificate && !c->secure) {
+        // Only now, so that somebody who connects and says nothing costs no more than without TLS.
+        if (!c->tls) c->tls = s->certificate->calls->open(&s->certificate->h, fd, false);
+        bool http2;
+        int e = c->tls ? c->tls->calls->handshake(c->tls, &http2) : ENOMEM;
+        if (e == EAGAIN) return true;
+        if (e) {
+            // The client has been told what is wrong with it.
+            http_linger(c, now);
+            return true;
+        }
+        c->secure = true;
+    }
     if (ready && !c->out.len) {
         ssize_t n;
-        char *buf = sq_str_grow(&c->in, 8192);
-        do n = recv(fd, buf, 8192, 0);
+        int room = c->tls ? HTTP_RECORD : 8192;
+        char *buf = sq_str_grow(&c->in, room);
+        do n = http_recv(c->tls, fd, buf, room);
         while (n < 0 && errno == EINTR);
         if (n < 0) return errno == EAGAIN;
         if (!n) {
@@ -1214,7 +1286,7 @@ static bool http_io(HttpWorker *w, HttpConn *c, bool ready) {
         if (body || (c->req.state == HTTP_START && !c->in.len)) c->deadline = now + s->idle;
         c->in.len += n;
     }
-    for (;;) {
+    for (int records = 0;;) {
         if (c->out.len) {
             ssize_t n = http_send(c);
             if (n < 0 && errno == EINTR) continue;
@@ -1226,6 +1298,8 @@ static bool http_io(HttpWorker *w, HttpConn *c, bool ready) {
             c->sent += n;
             c->deadline = now + s->idle;
             if (c->sent < http_size(c)) {
+                // A megabyte of records, and then it is somebody else's turn.
+                if (c->tls && ++records < 64) continue;
                 c->unsent = net_unsent(fd);
                 return true;
             }
@@ -1242,8 +1316,7 @@ static bool http_io(HttpWorker *w, HttpConn *c, bool ready) {
             c->sent = 0;
             c->out.len = 0;
             if (c->linger) {
-                shutdown(fd, SHUT_WR);
-                c->deadline = now + 2000;
+                http_linger(c, now);
                 return true;
             }
             if (((SqStrBuf *)c->out.buf)->cap > 65536) {
@@ -1274,6 +1347,8 @@ static void http_forget(HttpWorker *w, HttpConn *c) {
     w->load--;
     if (c->fd >= 0) {
         http_unwatch(w->queue, c);
+        if (c->secure) http_tls_end(c->tls);
+        http_tls_free(c->tls);
         close(c->fd);
     }
     http_clear(&c->req, w->s->field);
@@ -1339,7 +1414,7 @@ static void http_step(HttpWorker *w, HttpConn *c, bool ready) {
         ready = true;
     }
     if (!http_io(w, c, ready)) return http_forget(w, c);
-    if (c->writing == (c->out.len > 0)) return;
+    if (c->writing == (c->out.len > 0 || (c->tls && !c->linger && c->tls->want_write))) return;
     c->writing = !c->writing;
     http_watch(w->queue, c, false);
 }

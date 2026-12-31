@@ -36,7 +36,12 @@ def api(compiler, pool, modules, freezing=False):
 
 def compatible(old, new):
     if old == new: return True
-    if not new or not old.startswith("fn "): return False
+    if not new: return False
+    if old.startswith("struct "):
+        # Whoever makes one need not know of a field that came later, if that has a default.
+        before, now = old[:-2].split(" | "), new[:-2].split(" | ")
+        return now[:len(before)] == before and all(" = " in field for field in now[len(before):])
+    if not old.startswith("fn "): return False
     # A call may need fewer effects. Keep those of callbacks and results exact.
     depth = 0
     for i, c in enumerate(old):

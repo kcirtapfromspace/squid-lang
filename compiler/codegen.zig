@@ -2769,6 +2769,7 @@ const Fun = struct {
         }
         if (std.mem.indexOf(u8, lib, ":spawn") != null) g.spawns = true;
         if (std.mem.eql(u8, lib, "squid:tls")) g.libs.put(g.a, "curl", {}) catch oom();
+        if (std.mem.eql(u8, lib, "squid:ssl")) g.libs.put(g.a, "ssl", {}) catch oom();
         // The runtime: a value of type `T` goes as a pointer, and types follow the arguments.
         const moves = std.mem.indexOf(u8, lib, ":move") != null;
         const site_ = std.mem.indexOf(u8, lib, ":site") != null;

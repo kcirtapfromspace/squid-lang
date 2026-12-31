@@ -1,6 +1,6 @@
 # Web
 
-`std/http` provides an HTTP/1.1 server and an HTTP and HTTPS client, `std/json` turns structs into JSON and back,
+`std/http` provides an HTTP and HTTPS server and client, `std/json` turns structs into JSON and back,
 `std/html` escapes text for pages, and `std/ws` handles WebSockets. Every call that touches a socket carries `!net`.
 
 ## Routes as list patterns
@@ -40,8 +40,41 @@ fn main() !io !net !thread !alloc -> Result(unit) {
 404 not found
 ```
 
-`http.serve` combines `listen` and `run` when you do not need the bound port or a handle to stop the server. The server
-speaks HTTP/1.1 and leaves TLS to a proxy in front of it.
+`http.serve` combines `listen` and `run` when you do not need the bound port or a handle to stop the server.
+
+## HTTPS
+
+With a certificate the server speaks TLS 1.2 and 1.3, and nothing else on that port. The handler stays the same, and so do
+streams and WebSockets. `http.certificate` takes the chain and the key as PEM text, wherever they come from: files, the
+environment, a database. A chain has the server's own certificate first and then those that lead to the authority; that is
+`fullchain.pem` from most of them.
+
+```squid
+import "std/fs"
+import "std/http"
+import "std/task"
+import "std/time"
+
+fn pem(name: str) !fs !alloc -> str { fs.read_text("/etc/ssl/example.org/${name}.pem") ?? "" }
+
+fn main() !io !fs !net !thread !time !alloc -> Result(unit) {
+    let certificate = http.certificate(pem("fullchain"), pem("privkey"))?
+    let _ = task.spawn(|| {
+        while true {
+            time.sleep(3600.0)
+            if let .err(e) = certificate.replace(pem("fullchain"), pem("privkey")) { eprint(e) }
+        }
+    })
+    let server = http.Server { port: 443, certificate: .some(certificate) }
+    .ok(http.serve(server, |_req| http.text(200, "hello over TLS"))?)
+}
+```
+
+Certificates end after some months or weeks. `replace` puts another one in place while the server runs: whoever connects from then on gets
+it, and connections that were open stay as they are. If the new one is of no use, the error says why and the old one stays.
+No message contains anything of the key, and a key with a password is refused rather than asked for.
+
+TLS comes from OpenSSL 3, which only a program that calls `http.certificate` is linked with (`brew install openssl@3`, `apt install libssl-dev`).
 
 ## JSON structs and shared state
 

@@ -289,6 +289,9 @@ WebAssembly has no `http`, `ws`, `net`, `sqlite`, `postgres`, `gzip`, `proc` and
 `--target web` there are none, waiting blocks the page, and calls go only as deep as the browser allows. The
 last digit of `exp`, `tan` and the like may differ from one system to another, here as elsewhere.
 
+For HTTPS, give the server a certificate: `http.Server { port: 443, certificate: .some(http.certificate(chain, key)?) }`, both as PEM text.
+[More in the book](book/11-web.md#https).
+
 A service with most of it:
 
 ```squid

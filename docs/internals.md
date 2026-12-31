@@ -258,6 +258,13 @@ Both the writer and `Stream.wait` watch the socket and the same stop pipe as Web
 pipelined input to see when the client leaves. Stopping wakes both at once. As with WebSockets, the
 handler must return before its thread can join.
 
+TLS is in `ssl.c`, a file of its own, because only programs with a certificate need OpenSSL: `extern fn … from "squid:ssl"` brings in
+both. `http.c` and `ws.c` know nothing of it but a table of six functions that hangs on the certificate, and an `HttpTls` for each
+connection. OpenSSL is told to do no more than the socket allows, and each call holds that connection's lock, so one thread can
+read while another writes. A whole record is asked for each time: then nothing is left in OpenSSL that the kernel would not wake anybody for.
+A write that found no room must be repeated with the same bytes. A certificate is one `SSL_CTX`; `replace` makes another, and what is open
+keeps the one that it began with.
+
 A Close goes out after the message that is on its way, and before anything else. From then on nobody waits to
 send, and `receive` waits `ping_timeout` for the answer (30 s in a client). Two things start that time again:
 bytes of a message, and the other side still taking what was sent before the Close. Pings and empty parts of a
@@ -294,6 +301,7 @@ becomes a JavaScript error and ends the instance, because its memory may be half
 | `confine.py` | a hostile C library in programs that say little, and what it still can do |
 | `docs.py` | the whole programs in `README.md` and `docs/guide.md`, and `examples/` |
 | `http_stress.py` | the server under load, with broken and slow clients, and when it stops |
+| `https.py` | the same server with a certificate: the cases of `http_stress.py` and `ws.py` over TLS, and handshakes that go wrong |
 | `profile.py` | `squidc profile` names the function and the line that a program was made to be slow in |
 | `wasm.py` | the programs of `tests/run` print the same under WebAssembly, and `pub fn`s called from Node; skipped without a compiler for it and Node |
 | `postgres.py` | `std/postgres` against a real server that it starts, and against a false one that breaks off or falls silent; skipped without PostgreSQL |

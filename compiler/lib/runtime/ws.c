@@ -7,11 +7,17 @@
 #include <poll.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 
 static int net_open(SqStr, int64_t *, int, bool, int *);
 static int net_ms(double);
 static SqStr sqx_net__message(int64_t);
-static SqHandle *http_takeover_new(void *, void (*)(void *, int, const char *, int64_t, int),
+typedef struct HttpTls HttpTls;
+static ssize_t http_recv(HttpTls *, int, void *, size_t);
+static ssize_t http_writev(HttpTls *, int, const struct iovec *, int);
+static void http_tls_end(HttpTls *);
+static void http_tls_free(HttpTls *);
+static SqHandle *http_takeover_new(void *, void (*)(void *, int, HttpTls *, const char *, int64_t, int),
                                    void (*)(void *), void (*)(void *), void (*)(void *));
 static int net_unsent(int);
 
@@ -28,6 +34,8 @@ typedef struct {
     int fd;
     int stop_fd;
     CURL *curl;
+    /// Of a server with a certificate, whose sockets are `WS_FD` too.
+    HttpTls *tls;
     atomic_bool closed;
     atomic_bool close_sent;
     atomic_bool close_received;
@@ -86,6 +94,7 @@ enum { WS_TURNS = 100 };
 
 static void ws_conn_drop(SqHandle *h) {
     WsConn *c = (void *)h;
+    http_tls_free(c->tls);
     if (c->kind == WS_FD && c->fd >= 0) close(c->fd);
     if (c->kind == WS_TLS && c->curl) curl_easy_cleanup(c->curl);
     free(c->buf);
@@ -112,6 +121,7 @@ static WsConn *ws_conn_new(WsKind kind) {
 static void ws_conn_shutdown(WsConn *c) {
     if (atomic_exchange(&c->closed, true)) return;
     if (c->kind == WS_FD && c->fd >= 0) {
+        http_tls_end(c->tls);
         shutdown(c->fd, SHUT_RDWR);
     } else if (c->kind == WS_TLS && c->fd >= 0) {
         pthread_mutex_lock(&c->io_lock);
@@ -302,7 +312,7 @@ static int64_t ws_send_some(WsConn *c, const char *p, int64_t len, SqStr *err) {
     if (c->kind == WS_FD) {
         ssize_t n;
         pthread_mutex_lock(&c->io_lock);
-        do n = send(c->fd, p, (size_t)len, 0);
+        do n = http_writev(c->tls, c->fd, &(struct iovec){(char *)p, (size_t)len}, 1);
         while (n < 0 && errno == EINTR);
         int e = errno;
         if (n > 0) c->sent += n;
@@ -495,7 +505,7 @@ static bool sqx_ws__raw_write(SqHandle *h, SqVec *data, SqStr *err) {
 static int64_t ws_receive_some(WsConn *c, char *p, size_t room, SqStr *err) {
     if (c->kind == WS_FD) {
         ssize_t n;
-        do n = recv(c->fd, p, room, 0);
+        do n = http_recv(c->tls, c->fd, p, room);
         while (n < 0 && errno == EINTR);
         if (n >= 0) return n;
         if (errno == EAGAIN) return -1;
@@ -577,7 +587,7 @@ static int64_t sqx_ws__raw_fill(SqHandle *h, SqStr *err) {
                 int there = 0;
                 ioctl(c->fd, FIONREAD, &there);
                 c->over = true;
-                c->waiting = there + (c->kind == WS_TLS ? 32768 : 0); // curl can have some of it already.
+                c->waiting = there + (c->kind == WS_TLS || c->tls ? 32768 : 0); // curl or OpenSSL can have some of it already.
             }
             return 0;
         }
@@ -650,6 +660,7 @@ static void sqx_ws__linger(SqHandle *h, bool reading) {
     bool sent = !c->closed && !c->cut && ws_pay(c, true, NULL) >= 0;
     if (sent) {
         pthread_mutex_lock(&c->io_lock);
+        http_tls_end(c->tls);
         shutdown(c->fd, SHUT_WR);
         pthread_mutex_unlock(&c->io_lock);
         c->broken = true;
@@ -700,10 +711,11 @@ static void ws_stop_send_1001(WsConn *c) {
     ws_try_pay(c);
 }
 
-static void ws_takeover_run(void *ctx, int fd, const char *extra, int64_t extra_len, int stop_fd) {
+static void ws_takeover_run(void *ctx, int fd, HttpTls *tls, const char *extra, int64_t extra_len, int stop_fd) {
     WsTakeover *t = ctx;
     WsConn *conn = ws_conn_new(WS_FD);
     conn->fd = fd;
+    conn->tls = tls;
     conn->stop_fd = stop_fd;
     conn->ping_every_ms = t->ping_every_ms;
     conn->ping_timeout_ms = t->ping_timeout_ms;

@@ -190,6 +190,30 @@ pub fn stream(status: i64, headers: Vec(Header), write: fn(Stream) !any) !alloc 
     Reply { status, headers, _takeover: .some(t) }
 }
 
+/// What a server shows to its clients, and the key that goes with it. Copies are the same one.
+pub struct Certificate { _h: handle }
+
+extern fn _certificate(chain: str, key: str, mut error: str) !net !alloc -> handle from "squid:ssl"
+extern fn _replace(h: handle, chain: str, key: str, mut error: str) !net !alloc -> bool from "squid:ssl"
+
+fn _refused(message: str) -> net.NetError { net.NetError { doing: "certificate", kind: 0, message } }
+
+/// Both as PEM text, such as `fs.read_text("chain.pem")?`. chain begins with the server's own certificate, and those
+/// that lead to the authority follow. A key with a password is refused. This is what brings OpenSSL into a program.
+pub fn certificate(chain: str, key: str) !net !alloc -> Result(Certificate, net.NetError) {
+    let error = ""
+    let h = _certificate(chain, key, mut error)
+    if error != "" { return .err(_refused(error)) }
+    .ok(Certificate { _h: h })
+}
+
+/// Another one in its place, for every connection that begins from now on. After an error the old one stays.
+pub fn Certificate.replace(self: Certificate, chain: str, key: str) !net !alloc -> Result(unit, net.NetError) {
+    let error = ""
+    if !_replace(self._h, chain, key, mut error) { return .err(_refused(error)) }
+    .ok
+}
+
 /// Server settings. idle is in seconds and also limits the time to read a head.
 pub struct Server {
     host: str = "0.0.0.0"
@@ -197,12 +221,15 @@ pub struct Server {
     threads: i64 = 16
     max_body: i64 = 1048576
     idle: f64 = 60.0
+    /// With one, the server speaks TLS 1.2 and 1.3 and nothing else.
+    certificate: Option(Certificate) = .none
 }
 
 /// A bound server. Copies share the stop signal.
 pub struct Service { _h: handle, _port: i64 }
 
 extern fn _listen(host: str, mut port: i64, threads: i64, limit: i64, idle: f64, mut code: i64) !net !alloc -> handle from "squid"
+extern fn _secure(h: handle, certificate: handle) !net from "squid"
 extern fn _stop(h: handle) !net from "squid"
 extern fn _reply<H>(status: i64, fields: Vec(H), body: Vec(u8)) !alloc -> handle from "squid"
 extern fn _reply_takeover<H>(status: i64, fields: Vec(H), takeover: handle) !alloc -> handle from "squid"
@@ -215,6 +242,7 @@ pub fn listen(options: Server) !net !alloc -> Result(Service, net.NetError) {
     let code = 0
     let h = _listen(options.host, mut port, options.threads, options.max_body, options.idle, mut code)
     if code != 0 { return .err(net.NetError { doing: "listen", kind: code, message: _message(code) }) }
+    if let .some(c) = options.certificate { _secure(h, c._h) }
     .ok(Service { _h: h, _port: port })
 }
 
