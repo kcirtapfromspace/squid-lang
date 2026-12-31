@@ -50,7 +50,8 @@ restoring the source between builds.
 - Refused a block as a while condition. tests/run/lazy.sq:24 still reported
   PRS_EXPECTED after fix. Removing while altogether had broken the compiler bootstrap
   before we could test a saved program.
-- (Coordinator) Gave `Running.mean` in `std/stats` an `!alloc` that it does not need. The signature was reported.
+- (Coordinator) Gave `zigzag` in `std/base` an `!alloc` that it does not need: `FAIL std/base.zigzag`, with both signatures.
+  The first try, `Running.mean` in `std/stats`, showed nothing: other functions there call it, so the library itself did not compile.
 - Added one before printing a float. tests/run/shortest_edge.sq changed from
   5e-324, 1e-323 and 1.5e-323 to three lines of 1.0. basics.sq and others failed too.
 
