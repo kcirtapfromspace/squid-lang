@@ -10,10 +10,16 @@ import "./native_x64" as intel
 
 fn main() !io !proc !alloc !panic {
     let text = io.read_all()
-    let .some(at) = text.find("\n// types\n") else { proc.exit(8) }
-    let .ok(m) = lower.lower(reader.read(text[at..])) else { proc.exit(8) }
-    for name in m.imports { if !host.IMPORTS.contains(name) { proc.exit(8) } }
-    let .ok(b) = (if host.X64 { intel.emit(m) } else { arm.emit_for(m, host.APPLE) }) else { proc.exit(8) }
+    let .some(at) = text.find("\n// types\n") else { refuse("no types") }
+    let m = match lower.lower(reader.read(text[at..])) { .ok(m) => m, .err(e) => refuse("${e}") }
+    for name in m.imports { if !host.IMPORTS.contains(name) { refuse("the runner has no ${name}") } }
+    let b = match if host.X64 { intel.emit(m) } else { arm.emit_for(m, host.APPLE) } { .ok(b) => b, .err(e) => refuse("${e}") }
     let image = if host.X64 { blob.write_x64(b) } else if host.APPLE { blob.write(b) } else { blob.write_linux(b) }
     if !io.write_pipe(image) { proc.exit(1) }
+}
+
+/// The compiler goes the ordinary way then.
+fn refuse(why: str) !io !proc -> never {
+    eprint(why)
+    proc.exit(8)
 }

@@ -1976,9 +1976,6 @@ int sq_run_tests(const SqTest *tests, int n) {
     // Preserve the ordinary harness's unlimited wait unless requested.
     const char *limit = getenv("SQ_TEST_TIMEOUT_MS");
     double seconds = limit ? strtod(limit, NULL) / 1000 : 0;
-#ifdef SQ_RUNNER
-    if (!(seconds > 0)) seconds = 60;
-#endif
     int started = 0, running = 0, failed = 0;
     double begin = sq_seconds();
     while (started < n || running > 0) {

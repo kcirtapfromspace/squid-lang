@@ -236,6 +236,5 @@ The test table is an ordinary relocated SqTest array. Generated main
 calls sq_run_tests, so sampling, output and fork isolation stay shared.
 The test runner enables SQ_LEAKS block counting without ASan's allocation
 size checks. The old ordinary fork loop waited indefinitely. It now
-accepts SQ_TEST_TIMEOUT_MS, with a 60-second default for the runner and
-the old unlimited default for ordinary C. The fixture uses 500 ms.
+accepts SQ_TEST_TIMEOUT_MS; without it both wait as long as before. The fixture uses 500 ms.
 The parent kills and reaps an overdue test and reports it in table order.
