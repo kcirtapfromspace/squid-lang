@@ -18,7 +18,7 @@ def api(compiler, pool, modules, freezing=False):
         if p.returncode:
             missing = (f"squidc: there is no {module}", f"squidc: the standard library has no {module}")
             if not freezing and p.returncode in (1, 2) and p.stderr.strip() in missing: return ""
-            raise RuntimeError(module + ": " + p.stderr)
+            sys.exit(f"{module} does not compile:\n{p.stderr}")
         return p.stdout
 
     if not modules: raise ValueError("no library modules")
