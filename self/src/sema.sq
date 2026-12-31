@@ -528,14 +528,16 @@ fn Sema.check_lengths(mut self) !alloc {
     }
 }
 
-/// Whether a part is too wide by itself, which is said where that part is.
+/// Whether a part is too wide by itself, which is said where that part is. Nobody says it of a part of a
+/// generic type that is only too wide for these arguments.
 fn Sema.wide_inside(mut self, t: i64) !alloc -> bool {
     match self.types.kind(t) {
         .array(e, _) => self.too_wide(e)
         .adt(id, args) => {
             let d = self.adts[id]
-            for f in d.fields { if self.too_wide(self.types.subst(f.ty, args)) { return true } }
-            for v in d.variants { for p in v.payload { if self.too_wide(self.types.subst(p, args)) { return true } } }
+            for a in args { if self.too_wide(a) { return true } }
+            for f in d.fields { if !self.types.mentions(f.ty, .param) && self.too_wide(f.ty) { return true } }
+            for v in d.variants { for p in v.payload { if !self.types.mentions(p, .param) && self.too_wide(p) { return true } } }
             false
         }
         _ => false

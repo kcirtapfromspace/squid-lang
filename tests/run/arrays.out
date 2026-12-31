@@ -1,0 +1,21 @@
+[1, 2, 3, 4] 10 4
+[1, 2, 3, 4] [101, 2, 30, 9] false true
+[Node { links: [0, 5], ends: false }, Node { links: [8, 8], ends: true }]
+Cell { names: ["a", "long 1 text"], n: 1 } Cell { names: ["a", "b"], n: 1 }
+.branch([.leaf(1), .branch([.leaf(2), .leaf(3)])]) 6
+[7, 7, 7, 7, 7]
+["x1", "x1", "x1"] x1
+9
+0 x1
+1 x1
+2 x1
+last 4
+[1, 2, 3, 4] ["x1", "x1", "x1"]
+{[1, 1, 1, 1, 1, 1, 1, 1]: "ones"} .some("ones")
+.dots([Point { x: 1, y: 2 }, Point { x: 1, y: 2 }, Point { x: 1, y: 2 }])
+4 4 [101, 4, 30, 9]
+[{"links":[0,5],"ends":false},{"links":[8,8],"ends":true}]
+[1, 2, 3]
+JSON at byte 0: expected 3 elements, found 2
+[[1, 2], [3, 4]] [[1, 2], [3, 4]] 3
+[[1, 2], [9, 4]] [[1, 2], [3, 4]]

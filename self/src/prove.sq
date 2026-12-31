@@ -199,6 +199,7 @@ fn Walk.plain(mut self, ty: i64, mut seen: HashSet(i64)) !alloc -> bool {
     seen.insert(ty)
     match self.s.types.kind(ty) {
         .vec(e) => self.plain(e, mut seen)
+        .array(e, _) => self.plain(e, mut seen)
         .adt(id, args) => {
             let d = self.s.adts[id]
             let parts = d.fields.map(|f| f.ty)
@@ -615,8 +616,8 @@ pub fn Walk.expr(mut self, n: tir.Node) !alloc !panic -> i64 {
             self.t.app(.list, parts, .other)
         }
         .repeat(x) => {
-            let _ = self.expr(x)
-            self.nothing(n.ty)
+            let v = self.expr(x)
+            self.t.app(.filled, [self.count(-1, n.ty), v], .other)
         }
         .neg(x) => {
             let v = self.expr(x)
@@ -797,8 +798,8 @@ fn Walk.pattern(mut self, p: tir.Pattern, v: i64) !alloc -> i64 {
             out
         }
         .list(front, back, rest) => {
-            let .vec(e) = self.s.types.kind(p.ty) else { return self.unknown_truth() }
-            let n = self.t.length(v)
+            let e = self.s.elem_of(p.ty) ?? return self.unknown_truth()
+            let n = self.count(v, p.ty)
             let many = self.t.number(front.len() + back.len())
             let out = if rest { self.t.at_most(many, n) } else { self.t.equal(n, many) }
             for i, q in front {
@@ -842,8 +843,8 @@ fn Walk.bind(mut self, p: tir.Pattern, v: i64) !alloc {
             }
         }
         .list(front, back, _) => {
-            let .vec(e) = self.s.types.kind(p.ty) else { return }
-            let n = self.t.length(v)
+            let e = self.s.elem_of(p.ty) ?? return
+            let n = self.count(v, p.ty)
             for i, q in front {
                 let at = self.t.number(i)
                 let x = self.item(v, at, e)
@@ -973,9 +974,14 @@ fn Walk.binary(mut self, op: tir.BinOp, a: i64, b: i64, ty: i64, n: tir.Node) !a
 
 // ---- lists, text and maps
 
-fn Walk.within(mut self, i: i64, xs: i64) !alloc -> i64 {
+/// How many elements there are. The type of an array says it.
+fn Walk.count(mut self, xs: i64, ty: i64) !alloc -> i64 {
+    if let .array(_, n) = self.s.types.kind(ty) { self.t.number(n) } else { self.t.length(xs) }
+}
+
+fn Walk.within(mut self, i: i64, xs: i64, ty: i64) !alloc -> i64 {
     let start = self.t.natural(i)
-    let n = self.t.length(xs)
+    let n = self.count(xs, ty)
     let end = self.t.below(i, n)
     self.t.both(start, end)
 }
@@ -984,12 +990,12 @@ fn Walk.has(mut self, m: i64, k: i64) !alloc -> i64 { self.t.app(.has, [m, k], .
 
 /// `xs[i]`
 fn Walk.look(mut self, xs: i64, i: i64, ty: i64, n: tir.Node) !alloc -> i64 {
-    match self.s.types.kind(ty) {
-        .vec(e) => {
-            self.check(self.within(i, xs), n.span, "the index may be out of range", false)
+    match self.s.elem_of(ty) {
+        .some(e) => {
+            self.check(self.within(i, xs, ty), n.span, "the index may be out of range", false)
             self.item(xs, i, e)
         }
-        _ => {
+        .none => {
             self.check(self.has(xs, i), n.span, "the key may be missing", false)
             self.nothing(n.ty)
         }
@@ -1001,7 +1007,7 @@ fn Walk.look(mut self, xs: i64, i: i64, ty: i64, n: tir.Node) !alloc -> i64 {
 enum Place {
     local(i64)
     field(Place, i64, i64)
-    /// list, index, type of the element
+    /// list or array, index, its type
     item(Place, i64, i64, tree.Span)
     /// map, key
     entry(Place, i64, i64, tree.Span)
@@ -1016,7 +1022,7 @@ fn Walk.place(mut self, n: tir.Node) !alloc !panic -> Place {
         .index(x, i) => {
             let p = self.place(x)
             let k = self.expr(i)
-            if let .vec(e) = self.s.types.kind(x.ty) { .item(p, k, e, n.span) } else { .entry(p, k, n.ty, n.span) }
+            if self.s.elem_of(x.ty).is_some() { .item(p, k, x.ty, n.span) } else { .entry(p, k, n.ty, n.span) }
         }
         .cell(x) => {
             let _ = self.expr(x)
@@ -1038,10 +1044,10 @@ fn Walk.read(mut self, p: Place) !alloc -> i64 {
             let v = self.read(q)
             self.field(v, i, ty)
         }
-        .item(q, i, e, span) => {
+        .item(q, i, ty, span) => {
             let xs = self.read(q)
-            self.check(self.within(i, xs), span, "the index may be out of range", false)
-            self.item(xs, i, e)
+            self.check(self.within(i, xs, ty), span, "the index may be out of range", false)
+            self.item(xs, i, self.s.elem_of(ty) ?? types.UNIT)
         }
         .entry(q, k, ty, span) => {
             // Plain insertion is a call to HashMap.insert in the checked tree.
@@ -1337,7 +1343,7 @@ fn Walk.turn(mut self, kind: Kind, entry: State, spots: Vec(Spot), guesses: Vec(
             for v in inv { self.suppose(v) }
         }
         .each(first, second, xs, ty) => {
-            let n = self.t.length(xs)
+            let n = self.count(xs, ty)
             self.fact(self.t.at_most(at, n))
             for v in inv { self.suppose(v) }
             let before = self.now
@@ -1346,10 +1352,10 @@ fn Walk.turn(mut self, kind: Kind, entry: State, spots: Vec(Spot), guesses: Vec(
             self.now = before
             self.fact(self.t.below(at, n))
             match self.s.types.kind(ty) {
-                .vec(e) => {
+                .vec(_) | .array(_, _) => {
                     if let .some(i) = first { self.set(i, at) }
                     if let .some(i) = second {
-                        let x = self.item(xs, at, e)
+                        let x = self.item(xs, at, self.s.elem_of(ty) ?? types.UNIT)
                         self.set(i, x)
                     }
                 }
@@ -2013,7 +2019,7 @@ fn Walk.known_call(mut self, n: tir.Node, info: sema.Fn, args: Vec(tir.Arg), val
     match info.full_name {
         "str.len" | "Vec.len" | "HashMap.len" => return self.t.length(vals[0])
         "str.byte" => {
-            self.check(self.within(vals[1], vals[0]), n.span, "the index may be out of range", false)
+            self.check(self.within(vals[1], vals[0], args[0].node.ty), n.span, "the index may be out of range", false)
             return self.item(vals[0], vals[1], n.ty)
         }
         "same" => {
@@ -2113,8 +2119,14 @@ fn Walk.known_call(mut self, n: tir.Node, info: sema.Fn, args: Vec(tir.Arg), val
         }
         "str.bytes" => return vals[0]
         "str.code_at" => {
-            self.check(self.within(vals[1], vals[0]), n.span, "the index may be out of range", false)
+            self.check(self.within(vals[1], vals[0], args[0].node.ty), n.span, "the index may be out of range", false)
             return self.nothing(n.ty)
+        }
+        "Vec._from_array" => {
+            let len = self.t.length(vals[0])
+            let n = self.count(vals[0], args[0].node.ty)
+            self.fact(self.t.equal(len, n))
+            return vals[0]
         }
         "Vec.filled" => {
             self.check(self.t.natural(vals[0]), n.span, "the length may be negative", false)
@@ -2132,8 +2144,8 @@ fn Walk.known_call(mut self, n: tir.Node, info: sema.Fn, args: Vec(tir.Arg), val
             return self.gives(places, v)
         }
         "Vec.swap" => {
-            let x = self.within(vals[1], vals[0])
-            let y = self.within(vals[2], vals[0])
+            let x = self.within(vals[1], vals[0], args[0].node.ty)
+            let y = self.within(vals[2], vals[0], args[0].node.ty)
             self.check(self.t.both(x, y), n.span, "the index may be out of range", false)
             let .vec(e) = self.s.types.kind(args[0].node.ty) else { return self.nothing(types.UNIT) }
             let a = self.item(vals[0], vals[1], e)
@@ -2147,7 +2159,7 @@ fn Walk.known_call(mut self, n: tir.Node, info: sema.Fn, args: Vec(tir.Arg), val
             let inside = if adds {
                 let a = self.t.natural(vals[1])
                 self.t.both(a, self.t.at_most(vals[1], len))
-            } else { self.within(vals[1], vals[0]) }
+            } else { self.within(vals[1], vals[0], args[0].node.ty) }
             self.check(inside, n.span, "the index may be out of range", false)
             let r = if adds { self.nothing(types.UNIT) } else { self.item(vals[0], vals[1], n.ty) }
             let v = self.t.unknown("…", .other)

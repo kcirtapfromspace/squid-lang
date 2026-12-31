@@ -17,6 +17,8 @@ fn via() -> i64 ensures result >= 0 { around(false) }
 struct P { x: i64 }
 struct Box { ps: Vec(P) }
 struct Tiny { x: u8 }
+struct Node { next: [i64;2] }
+struct Pair { xs: [i64;2] }
 const END = 2
 fn P.reset(mut self: P) { self.x = 0 }
 fn change(mut x: i64) { x = 2 }
@@ -135,6 +137,14 @@ BAD = [
     (CUT, "", "start inside rune", 'fn start() -> str { "é"[1..] }'),
     (CUT, "", "end inside rune", 'fn end() -> str { "é"[..1] }'),
     (CUT, "", "empty search inside rune", 'fn search() -> str { let s = "é"; s[(s.find_from("", 1) ?? 0)..] }'),
+    (INDEX, "[1, 2, 3, 4], 4", "one past the end of an array", "fn over(a: [i64;4], i: i64) -> i64 requires 0 <= i && i <= a.len() { a[i] }"),
+    (INDEX, "4", "a write past the end of an array", "fn into(i: i64) -> [i64;4] requires 0 <= i && i <= 4 { let a = [0;4]; a[i] = 1; a }"),
+    (INDEX, "", "an array one shorter than the loop", "fn round() -> i64 { let a = [1;3]; let n = 0; for i in 0..4 { n += a[i] }; n }"),
+    (POST, "[1, 2]", "a write into an array", "fn written(a: [i64;2]) -> i64 ensures result == a[0] { let b = a; b[0] = 9; b[0] }"),
+    (POST, "0", "a write into an array somewhere", "fn somewhere(i: i64) -> i64 requires 0 <= i && i < 2 ensures result == 7 { let b = [7;2]; b[i] = 1; b[0] }"),
+    (POST, "[1, 2]", "an array changed by a function", "fn emptied(a: [i64;2]) -> i64 ensures result == a[0] { let b = a; change(mut b[0]); b[0] }"),
+    (POST, "[0.0]", "arrays of floats that are equal", "fn floats(a: [f64;1]) -> bool ensures result { a == [0.0 / 0.0] }"),
+    ("slice", "", "a slice of an array's list", "fn cut() !alloc -> Vec(i64) { [1;3].to_vec()[..4] }"),
     ("slice", "", "reversed bounds", 'fn backwards() -> str { "abc"[2..1] }'),
     (INDEX, "", "code point past end", 'fn code() -> u32 { "a".code_at(1) }'),
     (KEY, "", "missing field owner", "fn owner() !alloc { let m: HashMap(i64, P) = HashMap.new(); m[0].x = 1; let _ = m.len() }"),
@@ -151,6 +161,18 @@ GOOD = [
     "fn common(a: Vec(u8), b: Vec(u8)) -> i64 ensures result >= 0 && result <= a.len() && result <= b.len() { bytes.same(a, 0, b, 0, 100) }",
     "fn word(a: Vec(u8), i: i64) -> u32 requires i >= 0 && i + 4 <= a.len() { bytes.u32_le(a, i) }",
     'fn at() -> u32 { "é".code_at(1) }',
+    "fn inside(a: [i64;4], i: i64) -> i64 requires 0 <= i && i < 4 { a[i] }",
+    "fn counted(a: [u8;300]) -> i64 ensures result >= 0 { let n = 0; for i in 0..a.len() { n += a[i].to_i64() & 1 }; n }",
+    "fn masked(a: [i64;8], i: i64) -> i64 { a[i & 7] }",
+    "fn five(mut a: [i64;4], i: i64) requires 0 <= i && i < 4 ensures a[i] == 5 { a[i] = 5 }",
+    "fn sevens(i: i64) -> i64 requires 0 <= i && i < 100 ensures result == 7 { let a = [7;100]; a[i] }",
+    "fn turned(a: [i64;2]) -> [i64;2] ensures result[0] == a[1] && result[1] == a[0] { let [x, y] = a; [y, x] }",
+    "fn step(ns: Vec(Node), at: i64, right: bool) -> i64 requires 0 <= at && at < ns.len() { ns[at].next[if right { 1 } else { 0 }] }",
+    "fn set(mut p: Pair, i: i64) requires 0 <= i && i < 2 ensures p.xs[i] == 1 { p.xs[i] = 1 }",
+    "fn ends(a: [i64;5]) -> i64 ensures result == a[4] { let [.., last] = a; last }",
+    "fn listed(a: [i64;3]) !alloc -> Vec(i64) ensures result.len() == 3 && result[1] == a[1] { a.to_vec() }",
+    "fn alike(a: [i64;3], b: [i64;3]) requires a == b ensures a[2] == b[2] { }",
+    "fn summed(a: [i64;3]) -> i64 ensures result >= 0 { let n = 0; for i, x in a { if x == i { n = i } }; n }",
     "fn indirect_ok() { let f = need; f(1) }",
     "fn plus(x: i64) -> i64 requires x < 99 ensures result > x { x + 1 }",
     "fn minus(x: u8) -> u8 requires x > 0 { x - 1 }",
@@ -205,6 +227,7 @@ def name(fn):
 
 
 def program():
+    # "; " is a new line here, so the length of an array follows its `;` at once.
     functions = GOOD + [fn for _, _, _, fn in BAD]
     arms = [f'"{i}" => {{ let _ = {name(fn)}({args}) }}'
             for i, (_, args, _, fn) in enumerate(BAD)]

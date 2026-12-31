@@ -494,14 +494,16 @@ pub const Sema = struct {
         for (s.unknown_lengths.items) |x| s.diags.err("TYP_ARRAY_LENGTH", x.span, "`{s}` cannot be a length: it has to be a whole number made of numbers and other constants", .{s.consts.items[x.id].name});
     }
 
-    /// Whether a part is too wide by itself, which is said where that part is.
+    /// Whether a part is too wide by itself, which is said where that part is. Nobody says it of a part of a
+    /// generic type that is only too wide for these arguments.
     fn wideInside(s: *Sema, t: Type) bool {
         switch (s.types.kind(t)) {
             .array => |a| return s.tooWide(a.elem),
             .adt => |a| {
                 const d = s.adts.items[a.id];
-                for (d.fields) |f| if (s.tooWide(s.types.subst(f.ty, a.args))) return true;
-                for (d.variants) |v| for (v.payload) |p| if (s.tooWide(s.types.subst(p, a.args))) return true;
+                for (a.args) |x| if (s.tooWide(x)) return true;
+                for (d.fields) |f| if (!s.types.mentions(f.ty, .param) and s.tooWide(f.ty)) return true;
+                for (d.variants) |v| for (v.payload) |p| if (!s.types.mentions(p, .param) and s.tooWide(p)) return true;
                 return false;
             },
             else => return false,

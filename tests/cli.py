@@ -258,12 +258,27 @@ fn main() !io !panic { print(Tree { depth: 4211 }.visit()) }
     (tmp / "deep.sq").write_text("fn f(n: i64) -> i64 { f(n + 1) + 1 }\nfn main() !io { print(f(0)) }\n")
     deep = squidc("run", "deep.sq", cwd=tmp, want=-11)
     check("signal stack trace", "trap: stack overflow" in deep and "  from f (" in deep, deep)
+    # The largest array in every frame.
+    (tmp / "deep.sq").write_text("fn f(n: i64) -> i64 {\n    let a = [n; 8192]\n    a[(n * 7) & 8191] += 1\n    f(n + 1) + a[(n * 3) & 8191]\n}\nfn main() !io { print(f(0)) }\n")
+    deep = squidc("run", "deep.sq", cwd=tmp, want=-11)
+    check("a stack full of arrays", "trap: stack overflow" in deep and "  from f (" in deep, deep)
 
     # Fixes.
     (tmp / "fix.sq").write_text('fn add(mut xs: Vec(i64)) { xs.push(1) }\n\nfn main() {\n    let xs = [1];\n    let unused = 2\n    add(xs)\n    print("${xs}")\n}\n')
     squidc("fix", "fix.sq", cwd=tmp)
     want = 'fn add(mut xs: Vec(i64)) !alloc { xs.push(1) }\n\nfn main() !alloc !io {\n    let xs = [1]\n    let _unused = 2\n    add(mut xs)\n    print("${xs}")\n}\n'
     check("fix", (tmp / "fix.sq").read_text() == want, (tmp / "fix.sq").read_text())
+
+    # How many elements an array should have is not for `fix` to say.
+    short = "fn f(a: [i64; 3]) -> i64 { a[0] }\n\nfn main() !io { print(f([1, 2])) }\n"
+    (tmp / "short.sq").write_text(short)
+    said = squidc("fix", "short.sq", cwd=tmp, want=1)
+    check("fix leaves the length of an array alone", (tmp / "short.sq").read_text() == short and "`[i64; 3]` has 3 elements, and here are 2" in said, said)
+    (tmp / "sizes.sq").write_text("const HIDDEN = 3\npub const SHOWN = 4\npub fn three() -> [u8; HIDDEN] { [1; HIDDEN] }\n")
+    (tmp / "uses.sq").write_text('import "./sizes"\n\nfn f(a: [i64; sizes.SHOWN]) -> i64 { a[3] }\n\nfn main() !io { print(f([5; 4]) + sizes.three()[2].to_i64()) }\n')
+    check("the length of an array from another file", squidc("run", "uses.sq", cwd=tmp) == "6\n")
+    (tmp / "uses.sq").write_text('import "./sizes"\n\nfn f(a: [i64; sizes.HIDDEN]) -> i64 { a[0] }\n\nfn main() !io { print(f([5; 3])) }\n')
+    check("a private one", "NAM_PRIVATE" in squidc("check", "uses.sq", cwd=tmp, want=1))
 
     # A package that says what it does, and one held to less.
     package(tmp, "geo", 'pub fn area(w: i64, h: i64) -> i64 { w * h }\n\npub fn shout(x: str) !io { print(x) }\n')

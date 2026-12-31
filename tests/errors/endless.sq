@@ -11,3 +11,6 @@ struct Swap(A, B) { a: A, b: B, next: Option(Swap(B, A)) }
 // Twice as big each time.
 struct Pair<A, B> { a: A, b: B }
 struct Tree<T> { value: T, next: Vec(Tree(Pair(T, T))) = [] } //~ TYP_ENDLESS
+
+struct Twins { next: [Twins; 2] } //~ TYP_ENDLESS
+struct Lists { next: [Vec(Lists); 2] }
