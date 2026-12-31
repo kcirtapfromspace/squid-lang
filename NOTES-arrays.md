@@ -125,6 +125,8 @@ The compiler itself takes as long as before (`check` of `self`: 0.05 s, five tim
   same, with the C for WebAssembly, for browsers and of the tests.
 - `tests/native.py 150 9000`: all of it by way of our own machine code, without falling back.
 - `tests/native_read.py`: nothing refused.
+- `tests/kept.py` from `v1` (what 0.2.0 compiled still compiles), with both compilers of this branch: 156 programs, 1402
+  signatures, 0 exceptions. It has no program that points 2 or 3 above would change.
 - Random programs beyond the default ones: some 1,500 in all, with both compilers and both ways, none wrong at the end.
 - Each new test was seen to fail: with the compiler from before, or with a mistake put in on purpose.
 
