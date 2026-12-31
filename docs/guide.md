@@ -99,8 +99,8 @@ the same name in the same block.
   `"${any_value} \n \" \${"`. There is no char type: `s.chars()` gives one-character strings,
   `s.byte(i)` a `u8`, and `'a'` is the number 97 (`'\n'`, `'\''`), so `s.byte(i) == '/'`. `"..."` stays on
   one line; `"""` starts text over several, and the indent of the closing `"""` is taken off every line.
-- `[T; N]` is an array: N elements that lie in the value itself, in a struct for instance. N is a number or a
-  constant. `[x; N]` makes one, and so does `[a, b]` where the type is known: `let p: [i64; 2] = [1, 2]`.
+- `[T; N]` is an array: N elements that lie in the value itself, in a struct for instance. N is a number up to 65,536
+  or a constant made of numbers. `[x; N]` makes one, and so does `[a, b]` where the type is known: `let p: [i64; 2] = [1, 2]`.
   It has `a[i]`, `a.len()`, `for`, patterns, `==` and `a.to_vec()`, never grows, and asks for no memory.
 - A missing value is `.none`. Nothing is ever null.
 

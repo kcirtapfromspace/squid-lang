@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Constants that are lengths of arrays. The compiler works those out before it checks anything, with rules of its own
 for types and overflow. A random expression has to give what the model here gives, which is also what a function with
-the same expression returns, or no length where the program would stop.
+the same expression returns, or no length where the program would stop. The function does stop there.
 
     tests/lengths.py [COUNT] [FIRST_SEED]
 """
@@ -86,7 +86,7 @@ def squidc(*args):
 
 def one(seed, tmp):
     g = Gen(seed)
-    constants, functions, prints, want, others, no_length = [], [], [], [], [], []
+    constants, functions, prints, others, stops, no_length, large = [], [], [], [], [], [], []
     for i in range(EACH):
         t = g.r.choice(list(TYPES))
         g.large = False
@@ -96,18 +96,33 @@ def one(seed, tmp):
             constants.append(line)
             g.known.append((f"C{i}", t, v, g.large))
             functions.append(f"fn g{i}() -> {t} {{ {text} }}")
-            length = f" ${{[true; C{i}].len()}}" if not g.large and 0 <= v <= 65536 else ""
-            prints.append(f'print("${{C{i}}} ${{g{i}()}}{length}")')
-            want.append(f"{v} {v}" + (f" {v}" if length else ""))
-        else: others.append(line)
+            prints.append((f"C{i}", f"${{C{i}}} ${{g{i}()}}", v))
+            if g.large and 0 <= v <= 65536: large.append(f"C{i}")
+        else:
+            others.append(line)
+            stops.append(f"fn h{i}() -> {t} {{ {text} }}")
         if v is None or not g.large and not 0 <= v <= 65536: no_length.append((f"C{i}", v))
     path = pathlib.Path(tmp) / f"lengths{seed}.sq"
-    path.write_text("\n".join(constants + functions) + "\n\nfn main() !io !alloc {\n" + "\n".join(prints) + "\n}\n")
+    # The compiler may say that it cannot work these out. If it does not, it has to be right.
+    path.write_text("\n".join(constants) + "\n\nfn main() {\n" + "\n".join(f"    let _ = [true; {name}]" for name in large) + "\n}\n")
+    code, out, err = squidc("check", "--json", str(path))
+    refused = set(re.findall(r"`(C\d+)` cannot be a length", out))
+    if len(refused) != len(out.splitlines()): return f"seed {seed}: {out[:600]}"
+    lines = [f'print("{shown}{f" ${{[true; {name}].len()}}" if 0 <= v <= 65536 and name not in refused else ""}")' for name, shown, v in prints]
+    want = [f"{v} {v}" + (f" {v}" if ".len()" in line else "") for line, (_, _, v) in zip(lines, prints)]
+    path.write_text("\n".join(constants + functions) + "\n\nfn main() !io !alloc {\n" + "\n".join(lines) + "\n}\n")
     code, out, err = squidc("run", str(path))
     got = out.splitlines()
     if code or got != want:
         at = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), min(len(got), len(want)))
-        return f"seed {seed}: exit {code}, {got[at:at + 1]} instead of {want[at:at + 1]}: {prints[at:at + 1]}\n{err[:600]}"
+        return f"seed {seed}: exit {code}, {got[at:at + 1]} instead of {want[at:at + 1]}: {lines[at:at + 1]}\n{err[:600]}"
+    cases = "\n".join(f'"{i}" => print(h{re.match("fn h([0-9]+)", s)[1]}())' for i, s in enumerate(stops))
+    path.write_text('import "std/env"\n\n' + "\n".join(constants + stops) + f"\n\nfn main() !io !env !alloc {{\nmatch env.args()[0] {{\n{cases}\n_ => {{}}\n}}\n}}\n")
+    code, out, err = squidc("build", str(path), "-o", str(path.with_suffix("")))
+    if code: return f"seed {seed}: {err[:600]}{out[:600]}"
+    for i, s in enumerate(stops):
+        p = subprocess.run([path.with_suffix(""), str(i)], capture_output=True, text=True, timeout=60)
+        if p.returncode != 134 or p.stdout: return f"seed {seed}: exit {p.returncode}, {p.stdout!r} from {s}"
     path.write_text("\n".join(constants + others) + "\n\nfn main() {\n" + "\n".join(f"    let _ = [true; {name}]" for name, _ in no_length) + "\n}\n")
     code, out, err = squidc("check", "--json", str(path))
     got = [json.loads(line)["message"] for line in out.splitlines()]

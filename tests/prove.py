@@ -143,7 +143,7 @@ BAD = [
     (POST, "[1, 2]", "a write into an array", "fn written(a: [i64;2]) -> i64 ensures result == a[0] { let b = a; b[0] = 9; b[0] }"),
     (POST, "0", "a write into an array somewhere", "fn somewhere(i: i64) -> i64 requires 0 <= i && i < 2 ensures result == 7 { let b = [7;2]; b[i] = 1; b[0] }"),
     (POST, "[1, 2]", "an array changed by a function", "fn emptied(a: [i64;2]) -> i64 ensures result == a[0] { let b = a; change(mut b[0]); b[0] }"),
-    (POST, "[0.0]", "arrays of floats that are equal", "fn floats(a: [f64;1]) -> bool ensures result { a == [0.0 / 0.0] }"),
+    (POST, "", "an array of floats that equals itself", "fn floats() -> bool ensures result { let a = [0.0 / 0.0;1]; a == a }"),
     ("slice", "", "a slice of an array's list", "fn cut() !alloc -> Vec(i64) { [1;3].to_vec()[..4] }"),
     ("slice", "", "reversed bounds", 'fn backwards() -> str { "abc"[2..1] }'),
     (INDEX, "", "code point past end", 'fn code() -> u32 { "a".code_at(1) }'),

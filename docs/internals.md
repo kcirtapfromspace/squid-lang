@@ -110,14 +110,16 @@ moving means copying the bits and zeroing the source.
 - Arguments go borrowed. So `len(xs)` costs no counting.
 - A read of a variable stays C text until something later in the same expression could change that variable.
   Then it is copied first (`Fun.steady`). There are no references in the language, so "could change it" is a
-  look at the tree: an assignment to the variable, or a `mut` argument rooted in it (`Mutates`).
+  look at the tree: an assignment to the variable, or a `mut` argument rooted in it (`Mutates`). A field, an element
+  and what `a?` gives still belong to the variable (`root`).
 - `for` and `match` look into their subject in place, unless the body can change it.
 - A place such as `xs[i].name` is worked out in two steps: the indexes in reading order, then, after the right
   side, the address. Taking the address gives every buffer on the way a single holder (`sq_vec_own`), so no
   address is ever kept while other code runs.
 - An array is a struct in C with the elements in it (`struct { int64_t a[4]; }`), so a copy is an assignment. A value
   with one in it is not copied only to be looked at: it is borrowed by its address (`Fun.pointer`), and above 64 bytes
-  it goes to a function as a `const T *` (`Gen.byPointer`). While an array with counted parts is filled, what is not
+  it goes to a function as a `const T *` (`Gen.byPointer`). In `f(a, change(mut a))` that would show the new `a`, so
+  there it is copied before, like any other value. While an array with counted parts is filled, what is not
   there yet is zero.
 - Counts are plain until `sq_threads` is set, atomic after. That happens before the first thread exists.
 - Freeing goes 100 values deep by recursion; the rest waits in a list (`sq_later`), so a long chain cannot run

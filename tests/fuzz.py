@@ -1318,6 +1318,9 @@ def one(seed, folder):
         ok = got == want and (p.returncode == 134 and "index" in p.stderr if trap else p.returncode == 0)
         if not ok:
             break
+    if ok and seed % 4 == 0 and not TARGET:
+        p = subprocess.run([SQUIDC, "test", path.name], cwd=path.parent, capture_output=True, text=True, env=env, timeout=300)
+        if p.returncode: return f"seed {seed}: {path}\n{p.stdout[-1500:]}{p.stderr[-1500:]}"
     if ok:
         path.unlink()
         for f in (pathlib.Path(folder) / "cache/build").glob(f"fuzz{seed}-*"):

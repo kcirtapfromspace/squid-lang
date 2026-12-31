@@ -136,7 +136,8 @@ not found
 
 ## Arrays of a fixed size
 
-When a type always holds the same number of things, write `[T; N]`. `N` is a number or the name of a constant.
+When a type always holds the same number of things, write `[T; N]`. `N` is a number from 0 to 65,536 or the name of a
+constant. That constant has to be made of whole numbers and other constants, such as `const CELLS = SIZE * SIZE`.
 
 ```squid
 const SIZE = 3
@@ -169,13 +170,14 @@ fn main() !io !alloc {
 
 `[x; 3]` is three times the same value. `[a, b, c]` is an array where the type says so, as in
 `let p: [f64; 3] = [1.0, 0.0, 0.0]`, and a `Vec` everywhere else. The number of elements belongs to the type, so
-`let [a, b, c] = row` needs no `else`, and `row[3]` is an error of the compiler. An index that only the running
-program knows is checked there.
+`let [a, b, c] = row` needs no `else`, and `row[3]` or `row[SIZE]` is an error of the compiler. An index that only the
+running program knows is checked there.
 
 The elements lie in the value itself. An array needs no memory of its own, so writing to it is no `!alloc`, and a copy
 of it copies all of them. It cannot grow. It has `len()`, `for`, patterns, `==` and printing, and can be the key of a
-map. `to_vec()` gives a `Vec` for everything else. A value with an array in it has 65,536 bytes at most, so that the
-stack has room for it. What is larger, or has a length that only the running program knows, is a `Vec`.
+map if its elements can. `to_vec()` gives a `Vec` for everything else. A value with an array in it has 65,536 bytes at
+most (what an enum holds; its tag comes on top), so that the stack has room for it. What is larger, or has a length that
+only the running program knows, is a `Vec`.
 
 ## Option
 

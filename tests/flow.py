@@ -379,14 +379,19 @@ class Gen:
                 return f"let {w} = {a}\nif {v}.len() < 6 {{ {v}.push({w}) }}", run, False
         if kind == "put":
             mine = [v for v, t in scope if v in ctx["lets"] and t == A]
-            if mine:
-                v = r.choice(mine)
-                (a, fa), (b, fb), more = self.near(*ex(I)), ex(I), r.random() < 0.5
-                def run(env):
-                    i, x = fa(env), fb(env)
-                    if not 0 <= i < 2: raise Trap
-                    env[v] = [(y + x if more else x) if k == i else y for k, y in enumerate(env[v])]
-                return f"{v}[{a}] {'+=' if more else '='} {b}", run, False
+            v, start = r.choice(mine) if mine else self.name(), None
+            if not mine:
+                c, start = ex(A)
+                scope.append((v, A))
+                ctx["lets"].add(v)
+            (a, fa), (b, fb), more = self.near(*ex(I)), ex(I), r.random() < 0.5
+            def run(env):
+                if start: env[v] = start(env)
+                i, x = fa(env), fb(env)
+                if not 0 <= i < 2: raise Trap
+                env[v] = [(y + x if more else x) if k == i else y for k, y in enumerate(env[v])]
+                self.out.append(show(env[v]))
+            return (f"let {v}: {A} = {c}\n" if start else "") + f"{v}[{a}] {'+=' if more else '='} {b}\nsay(\"${{{v}}}\")", run, False
         if kind == "if":
             c, fc = ex(B)
             a, fa, ea = self.block(None, scope, depth - 1, ctx, True)
@@ -534,7 +539,10 @@ def one(seed, tmp):
         try: p = subprocess.run(cmd, cwd=f.parent, capture_output=True, text=True, timeout=120, env=env, errors="replace")
         except subprocess.TimeoutExpired: return seed, "FAIL", "it hangs"
         if p.returncode != code or p.stdout != want: break
-    else: return seed, "trap" if code else "ok", ""
+    else:
+        if seed % 4 or TARGET: return seed, "trap" if code else "ok", ""
+        p = subprocess.run([SQUIDC, "test", f.name], cwd=f.parent, capture_output=True, text=True, timeout=120, env=env, errors="replace")
+        return (seed, "FAIL", p.stdout[-1500:] + p.stderr[-1500:]) if p.returncode else (seed, "trap" if code else "ok", "")
     got, wanted = p.stdout.splitlines(), want.splitlines()
     at = next((i for i, (a, b) in enumerate(zip(got, wanted)) if a != b), min(len(got), len(wanted)))
     return seed, "FAIL", f"exit {p.returncode}, wanted {code}; line {at + 1}: {got[at:at + 1]} instead of {wanted[at:at + 1]}\n{p.stderr[:1500]}"
