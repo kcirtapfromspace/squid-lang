@@ -599,8 +599,34 @@ class Mixed:
         name, _, ps = f
         return f"{name}({', '.join(self.whole(p, vars_, False) if p in self.leaves else self.number(p, vars_, 1) for p in ps)})"
 
+    def known(self, vars_):
+        """A condition, often one that is always the same."""
+        return self.r.choice(["true", "false", "(((int64_t)4) == ((int64_t)2))", "(true && false)", "(!false)", self.number("bool", vars_, 2), self.number("bool", vars_, 2)])
+
+    def leap(self, vars_, deep):
+        """Ways that part, end and meet again, some of which nobody takes."""
+        r = self.r
+        self.n += 1
+        n = self.n
+        step = lambda more=(): self.step([*vars_, *more], deep + 1)
+        k = r.random()
+        if k < 0.25: return f"if ({self.known(vars_)}) {{ {step()} }} else {{ {step()} {step()} }}"
+        if k < 0.6:
+            # As `defer`, `?` and early exits come out: the last one may be certain.
+            jumps = " ".join(f"if ({self.known(vars_)}) {{ {step()} goto t{n}; }}" for _ in range(r.randint(1, 3)))
+            sure = f"if (true) {{ {step()} goto t{n}; }} __builtin_unreachable();" if r.random() < 0.4 else step()
+            return f"{{ {jumps} {sure} t{n}:; {step()} }}"
+        if k < 0.7:
+            arms = " ".join(f"case {i}: {{ {step()} }} break;" for i in range(r.randint(1, 4)))
+            return f"switch ({r.choice(['((int64_t)1)', self.number('int64_t', vars_, 2)])}) {{ {arms} }}"
+        i = (f"j{n}", "int64_t")
+        out = f"if ({self.known(vars_)}) {{ {r.choice(['break', 'continue'])}; }}"
+        last = r.choice(["", "break;", f"if (true) {{ break; }}", out])
+        return f"{{ int64_t j{n} = ((int64_t)0); for (;;) {{ j{n} = (int64_t)((uint64_t)j{n} + (uint64_t)((int64_t)1)); if (j{n} > ((int64_t){r.randint(1, 3)})) {{ break; }} {step([i])} {out} {step([i])} {last} }} }}"
+
     def step(self, vars_, deep=0):
         r = self.r
+        if deep < 3 and r.random() < 0.2: return self.leap(vars_, deep)
         structs = [(v, t) for v, t in vars_ if t in self.leaves and not v.startswith("(")]
         k = r.random()
         v, t = r.choice(structs)

@@ -107,8 +107,7 @@ struct Lower {
     taken: Vec(i64) = []
     temps: Vec(i64) = []
     blocks: Vec(ir.Block) = []
-    /// By block: control gets there. Its number in the end, in the order in which they are written.
-    begun: Vec(bool) = []
+    /// The blocks in the order in which they are written.
     order: Vec(i64) = []
     now: i64 = -1
     insts: Vec(ir.Inst) = []
@@ -345,41 +344,20 @@ fn Lower.put(mut self, i: ir.Inst) !alloc { if self.now >= 0 { self.insts.push(i
 
 fn Lower.block(mut self) !alloc -> i64 {
     self.blocks.push(ir.Block {})
-    self.begun.push(false)
     self.blocks.len() - 1
 }
 
 /// Ends the block that is being written.
 fn Lower.end(mut self, last: ir.Last) !alloc {
     if self.now < 0 { return }
-    match last {
-        .jump(b) => { self.begun[b] = true }
-        .branch(_, a, b) => {
-            self.begun[a] = true
-            self.begun[b] = true
-        }
-        .branch_if(_, _, _, a, b) => {
-            self.begun[a] = true
-            self.begun[b] = true
-        }
-        .checked(_, _, _, _, _, a, b) => {
-            self.begun[a] = true
-            self.begun[b] = true
-        }
-        .switch(_, cases, b) => {
-            self.begun[b] = true
-            for c in cases { self.begun[c.block] = true }
-        }
-        _ => {}
-    }
     self.blocks[self.now] = ir.Block { insts: self.insts, last, cold: self.cold > 0 }
     self.insts = []
     self.order.push(self.now)
     self.now = -1
 }
 
-/// Goes on in this block, if anything leads there.
-fn Lower.enter(mut self, b: i64) { self.now = if self.begun[b] { b } else { -1 } }
+/// Goes on in this block, also if nothing leads there yet: a later jump back may. `arranged` leaves out the others.
+fn Lower.enter(mut self, b: i64) { self.now = b }
 
 fn Lower.jump(mut self, b: i64) !alloc { self.end(.jump(b)) }
 
@@ -457,7 +435,6 @@ fn Lower.func(mut self, at: i64) !alloc !panic {
     self.taken = []
     self.temps = []
     self.blocks = []
-    self.begun = []
     self.order = []
     self.insts = []
     self.cold = 0
@@ -466,7 +443,6 @@ fn Lower.func(mut self, at: i64) !alloc !panic {
     self.result = -1
     self.is_main = at == self.m.main
     self.now = self.block()
-    self.begun[0] = true
     let s = self.u.sigs[f.sig]
     let params: Vec(ir.Pass) = []
     let result: ir.Take = .nothing
@@ -482,12 +458,39 @@ fn Lower.func(mut self, at: i64) !alloc !panic {
     self.m.funcs.push(ir.Func { name, params, result, regs: self.regs, slots: self.slots, blocks: self.arranged() })
 }
 
+/// The blocks that may come after this one.
+fn ahead(last: ir.Last) !alloc -> Vec(i64) {
+    match last {
+        .jump(a) => [a]
+        .branch(_, a, b) => [a, b]
+        .branch_if(_, _, _, a, b) => [a, b]
+        .checked(_, _, _, _, _, a, b) => [a, b]
+        .switch(_, cases, b) => {
+            let out = cases.map(|c| c.block)
+            out.push(b)
+            out
+        }
+        _ => []
+    }
+}
+
 /// The blocks in the order in which they were written, without those that nothing leads to.
 fn Lower.arranged(mut self) !alloc -> Vec(ir.Block) {
+    let live = Vec.filled(self.blocks.len(), false)
+    let next = [0]
+    live[0] = true
+    while let .some(b) = next.pop() {
+        for to in ahead(self.blocks[b].last) {
+            if live[to] { continue }
+            live[to] = true
+            next.push(to)
+        }
+    }
+    let order = self.order.filter(|b| live[b])
     let place = Vec.filled(self.blocks.len(), -1)
-    for i, b in self.order { place[b] = i }
+    for i, b in order { place[b] = i }
     let out: Vec(ir.Block) = []
-    for b in self.order {
+    for b in order {
         let x = self.blocks[b]
         self.blocks[b] = ir.Block {}
         x.last = match x.last {
@@ -709,8 +712,6 @@ fn Lower.statement(mut self, s: k.Stmt) !alloc !panic {
         .label(l) => {
             let b = self.label(l)
             self.jump(b)
-            // Whoever jumps back here comes later.
-            self.begun[b] = true
             self.enter(b)
         }
         .goto(l) => {
