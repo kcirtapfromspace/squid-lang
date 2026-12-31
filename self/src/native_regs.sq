@@ -24,7 +24,7 @@ pub struct Frame {
 }
 // Intervals include both endpoints. A call separates the input and result
 // positions. Only an interval spanning that boundary needs preserved storage.
-struct Span { r: i64, start: i64 = 9223372036854775807, end: i64 = -1 }
+struct Span { r: i64, cost: i64 = 0, start: i64 = 9223372036854775807, end: i64 = -1 }
 
 struct Point { b: i64, r: i64 }
 
@@ -36,6 +36,7 @@ struct Scan {
     pos: i64 = 0
     b: i64 = 0
     epoch: Vec(i64) = [0]
+    weight: i64 = 1
     calls: i64 = 0
     pred: Vec(Vec(i64))
     defs: Vec(HashSet(i64))
@@ -69,6 +70,7 @@ fn Scan.use_reg(mut self: Scan, r: i64) !alloc {
         return
     }
     self.touch(r, self.pos)
+    self.spans[r].cost += self.weight
     self.uses[r] += 1
     self.input(self.b, r)
 }
@@ -81,6 +83,7 @@ fn Scan.define(mut self: Scan, r: i64, literal: bool) !alloc {
         return
     }
     self.touch(r, self.pos)
+    self.spans[r].cost += self.weight
     if !literal { self.literal_only[r] = false }
     self.defs[self.b].insert(r)
 }
@@ -201,7 +204,25 @@ fn Frame.allocate(mut self: Frame, f: ir.Func, intel: bool) !alloc {
     for i, _ in f.regs { s.spans.push(Span { r: i }) }
     for p in f.params { s.arg(p, true) }
     if let .memory(r) = f.result { s.def(r) }
+    // Approximate nesting by backwards edges in the lowered block order.
+    let changes = Vec.filled(count + 1, 0)
     for i, b in f.blocks {
+        let head = match b.last {
+            .jump(y) => y
+            .branch(_, y, n) => min(y, n)
+            .branch_if(_, _, _, y, n) => min(y, n)
+            .checked(_, _, _, _, _, y, n) => min(y, n)
+            _ => count
+        }
+        if head >= 0 && head <= i && !b.cold {
+            changes[head] += 1
+            changes[i + 1] -= 1
+        }
+    }
+    let depth = 0
+    for i, b in f.blocks {
+        depth += changes[i]
+        s.weight = if b.cold { 0 } else { 1 << (3 * min(depth, 6)) }
         s.b = i
         s.starts.push(s.pos)
         for v in b.insts {
@@ -232,35 +253,50 @@ fn Frame.allocate(mut self: Frame, f: ir.Func, intel: bool) !alloc {
     self.homes = Vec.filled(f.regs.len(), 0)
     self.saved = []
     let ends = Vec.filled(64, -1)
-    let spills: Vec(i64) = []
-    let loc: Vec(i64) = []
+    let owners = Vec.filled(64, -1)
+    let costs = Vec.filled(64, 0)
     for span in s.spans {
-        // Both emitters rematerialize block-local literals below 128.
         if span.end < 0 || self.local[span.r] && s.literal_only[span.r] { continue }
         let fp = f.regs[span.r] == .real
         let across = s.epoch[span.start] != s.epoch[span.end]
-        let lo = if intel { if fp { 8 } else { 3 } } else if fp { if across { 8 } else { 18 } } else if across { 19 } else { 13 }
-        // x16/x17 are scratch, x18 is Apple's platform register.
-        let hi = if intel { if fp { if across { 8 } else { 14 } } else { 16 } } else if fp { if across { 16 } else { 32 } } else if across { 29 } else { 16 }
-        let allocated = false
-        // Leaf functions can reuse x8 once the incoming sret pointer
-        // has been saved. Calls would need it for their own results.
-        let leaf = !intel && !fp && s.calls == 0
-        for candidate in lo..(hi + if leaf { 1 } else { 0 }) {
-            let reg = if candidate == hi { 8 } else { candidate }
-            if intel && !fp && reg > 3 && reg < 12 { continue }
-            let key = reg + if fp { 32 } else { 0 }
-            if ends[key] >= span.start { continue }
-            if (across || intel && !fp) && ends[key] < 0 {
-                self.saved.push(Save { reg, fp, at: self.frame })
-                self.frame += 8
+        // x2..8 are free between calls, excluding incoming and outgoing
+        // argument moves. x0/1 can also be used by pair returns.
+        let args = span.start > 0 && span.end + 1 < s.epoch.len() && s.epoch[span.end] == s.epoch[span.end + 1]
+        let lo = if intel { if fp { 8 } else { 3 } } else if fp { if across { 8 } else { 18 } } else if across { 19 } else if args { 2 } else { 13 }
+        let hi = if intel { if fp { if across { 8 } else { 14 } } else { 16 } } else if fp { if across { 16 } else { 32 } } else { 29 }
+        let best = -1
+        let cost = span.cost
+        for candidate in lo..hi {
+            if intel && !fp && candidate > 3 && candidate < 12 { continue }
+            if !intel && !fp && (candidate >= 9 && candidate < 13 || candidate >= 16 && candidate < 19) { continue }
+            let key = candidate + if fp { 32 } else { 0 }
+            if ends[key] < span.start {
+                best = key
+                break
             }
-            ends[key] = span.end
-            self.homes[span.r] = -1 - reg
-            allocated = true
-            break
+            if costs[key] < cost {
+                best = key
+                cost = costs[key]
+            }
         }
-        if !allocated {
+        if best < 0 { continue }
+        let reg = best % 32
+        if ends[best] >= span.start { self.homes[owners[best]] = 0 }
+        if ends[best] < 0 && (if intel { !fp } else if fp { reg < 16 } else { reg >= 19 }) {
+            self.saved.push(Save { reg, fp, at: self.frame })
+            self.frame += 8
+        }
+        ends[best] = span.end
+        owners[best] = span.r
+        costs[best] = span.cost
+        self.homes[span.r] = -1 - reg
+    }
+    // Assign slots after eviction, in start order, so lifetimes can share.
+    let spills: Vec(i64) = []
+    let loc: Vec(i64) = []
+    for span in s.spans {
+        if span.end < 0 || self.local[span.r] && s.literal_only[span.r] { continue }
+        if self.homes[span.r] >= 0 {
             let i = 0
             while i < spills.len() && spills[i] >= span.start { i += 1 }
             if i == spills.len() {
@@ -415,4 +451,74 @@ pub fn Frame.clear_constants(mut self: Frame, block: ir.Block) !alloc {
     for v in block.insts {
         if let .int(d, _) = v { self.known[d] = -1 }
     }
+}
+
+/// Next block in emission order, skipping out-of-line traps.
+pub fn falls(f: ir.Func) !alloc -> Vec(i64) {
+    let next = Vec.filled(f.blocks.len(), -1)
+    let hot = -1
+    let cold = -1
+    for j in 0..f.blocks.len() {
+        let i = f.blocks.len() - j - 1
+        if i != 0 && f.blocks[i].cold {
+            next[i] = cold
+            cold = i
+        } else {
+            next[i] = hot
+            hot = i
+        }
+    }
+    next
+}
+
+/// Follow the returned value backwards through a move-only block.
+fn source(b: ir.Block, result: i64) -> i64 {
+    let r = result
+    for i in 0..b.insts.len() {
+        let .move(d, a) = b.insts[b.insts.len() - i - 1] else { return -1 }
+        if r == d { r = a }
+    }
+    r
+}
+
+/// Recognize a pure two-word selection by its whole body, never by name.
+/// Return the condition for choosing the first argument over the second.
+fn selection(f: ir.Func) -> Option(ir.Cond) {
+    if f.params.len() != 2 || f.blocks.len() != 4 || !f.blocks[0].insts.is_empty() { return .none }
+    let .word(x) = f.params[0] else { return .none }
+    let .word(y) = f.params[1] else { return .none }
+    let .word(_) = f.result else { return .none }
+    let .branch_if(c, a, b, 1, 2) = f.blocks[0].last else { return .none }
+    let .jump(3) = f.blocks[1].last else { return .none }
+    let .jump(3) = f.blocks[2].last else { return .none }
+    let .give(.word(d)) = f.blocks[3].last else { return .none }
+    let r = source(f.blocks[3], d)
+    if r < 0 || source(f.blocks[1], r) != a || source(f.blocks[2], r) != b { return .none }
+    if a == x && b == y { return .some(c) }
+    if a != y || b != x { return .none }
+    match c {
+        .lt | .le => .some(.lt)
+        .gt | .ge => .some(.gt)
+        .below | .below_eq => .some(.below)
+        .above | .above_eq => .some(.above)
+        _ => .none
+    }
+}
+
+pub fn selections(m: ir.Module) !alloc -> Vec(Option(ir.Cond)) {
+    let out: Vec(Option(ir.Cond)) = []
+    for f in m.funcs { out.push(selection(f)) }
+    out
+}
+
+pub struct Select { cond: ir.Cond, a: i64, b: i64, d: i64 }
+
+pub fn selected(table: Vec(Option(ir.Cond)), target: Option(ir.Target), args: Vec(ir.Pass), result: ir.Take) -> Option(Select) {
+    let .some(.func(i)) = target else { return .none }
+    if i < 0 || i >= table.len() || args.len() != 2 { return .none }
+    let .some(cond) = table[i] else { return .none }
+    let .word(a) = args[0] else { return .none }
+    let .word(b) = args[1] else { return .none }
+    let .word(d) = result else { return .none }
+    .some(Select { cond, a, b, d })
 }

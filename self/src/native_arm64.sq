@@ -104,8 +104,10 @@ fn arithmetic(o: ir.Op) -> i64 {
 }
 
 struct Code {
+    selections: Vec(Option(ir.Cond)) = []
     apple: bool = true,
     frame_info: regs.Frame = regs.Frame {}
+    long_edges: bool = false
     fall: i64 = -1
     edges: Vec(Edge) = []
     relocs: Vec(regs.Reloc) = []
@@ -202,6 +204,24 @@ fn Code.compare(mut self: Code, a: i64, b: i64, fp: bool) !alloc {
 
 // x9 destination, x10 source. Use a counted loop for large copies.
 fn Code.transfer(mut self: Code, count: i64, zero: bool) !alloc {
+    // Small aggregates are common in comparator calls. Pair adjacent
+    // words without reading beyond the object, even for unaligned slots.
+    if count <= 64 {
+        for i in 0..count / 16 {
+            if !zero { self.put(rr(0xa9400000, 11, 10) | (12 << 10) | (i << 16)) }
+            self.put(rr(0xa9000000, if zero { 31 } else { 11 }, 9) | ((if zero { 31 } else { 12 }) << 10) | (i << 16))
+        }
+        let k = count / 16 * 16
+        if count % 16 >= 8 {
+            if !zero { self.mem(true, 11, 10, k, .u64) }
+            self.mem(false, if zero { 31 } else { 11 }, 9, k, .u64)
+        }
+        for i in count / 8 * 8..count {
+            if !zero { self.mem(true, 11, 10, i, .u8) }
+            self.mem(false, if zero { 31 } else { 11 }, 9, i, .u8)
+        }
+        return
+    }
     let bulk = count / 8
     if bulk > 0 {
         self.number(11, bulk.to_u64())
@@ -273,7 +293,7 @@ fn Code.inst(mut self: Code, v: ir.Inst) !alloc {
         .op(o, d, a, b) => {
             let n = self.get(a, 9)
             let k = self.frame_info.known[b]
-            let dest = if self.frame_info.homes[d] < 0 { -1 - self.frame_info.homes[d] } else { 11 }
+            let dest = if self.frame_info.homes[d] < 0 && o != .srem && o != .urem { -1 - self.frame_info.homes[d] } else { 11 }
             if k >= 0 && (o == .add || o == .sub) {
                 self.put(imm(if o == .add { PLUS } else { MINUS }, dest, n, k))
                 self.set(d, dest)
@@ -286,9 +306,9 @@ fn Code.inst(mut self: Code, v: ir.Inst) !alloc {
                 return
             }
             let m = self.get(b, 10)
-            self.put(tri(arithmetic(o), 11, n, m))
-            if o == .srem || o == .urem { self.put(tri(MSUB, 11, 11, m) | (n << 10)) }
-            self.set(d, 11)
+            self.put(tri(arithmetic(o), dest, n, m))
+            if o == .srem || o == .urem { self.put(tri(MSUB, dest, dest, m) | (n << 10)) }
+            self.set(d, dest)
         }
         .narrow(d, a, t) => {
             let n = self.get(a, 9)
@@ -313,8 +333,10 @@ fn Code.inst(mut self: Code, v: ir.Inst) !alloc {
             let n = self.get(a, 16)
             let m = self.get(b, 17)
             let op = match o { .add => FADD, .sub => FSUB, .mul => FMUL, .div => FDIV }
-            self.put(tri(op, 16, n, m))
-            self.set(d, 16)
+            let h = self.frame_info.homes[d]
+            let dest = if h < 0 { -1 - h } else { 16 }
+            self.put(tri(op, dest, n, m))
+            self.set(d, dest)
         }
         .fneg(d, a) => {
             let n = self.get(a, 16)
@@ -365,7 +387,16 @@ fn Code.function(mut self: Code, f: ir.Func) !alloc {
     self.prologue()
     self.preserve(false)
     self.incoming(f)
+    let start = self.bytes.len()
+    let keep = self.relocs.len()
+    self.long_edges = false
     self.blocks(f)
+    // Retry huge functions with inverted conditions over wide jumps.
+    if self.long_edges {
+        self.bytes.truncate(start)
+        self.relocs.truncate(keep)
+        self.blocks(f)
+    }
 }
 
 /// Emit a relocatable image for the development runner.
@@ -378,6 +409,7 @@ pub fn emit_for(m: ir.Module, apple: bool) !alloc -> Result(ir.Blob, ir.Unsuppor
         return .err(ir.Unsupported { what: "missing init or main" })
     }
     let c = Code { apple }
+    c.selections = regs.selections(m)
     let names: Vec(ir.Named) = []
     for f in m.funcs {
         let start = c.bytes.len()
@@ -451,6 +483,14 @@ fn Code.incoming(mut self: Code, f: ir.Func) !alloc {
 }
 
 fn Code.call(mut self: Code, target: Option(ir.Target), ptr: i64, args: Vec(ir.Pass), result: ir.Take) !alloc {
+    if let .some(t) = regs.selected(self.selections, target, args, result) {
+        let n = self.get(t.a, 9)
+        let m = self.get(t.b, 10)
+        self.put(tri(SUBS, 31, n, m))
+        self.put(tri(0x9a800000, 11, n, m) | (condition(t.cond, false) << 12))
+        self.set(t.d, 11)
+        return
+    }
     let list = arguments(args, self.apple)
     let cursor = space(list)
     for a in list {
@@ -519,7 +559,7 @@ fn outgoing(args: Vec(ir.Pass), apple: bool) !alloc -> i64 {
     n
 }
 
-struct Edge { at: i64, block: i64 }
+struct Edge { at: i64, block: i64, cond: i64 = -1 }
 
 fn Code.branch(mut self: Code, b: i64) !alloc {
     self.edges.push(Edge { at: self.bytes.len(), block: b })
@@ -527,8 +567,13 @@ fn Code.branch(mut self: Code, b: i64) !alloc {
 }
 
 fn Code.when(mut self: Code, cond: i64, b: i64) !alloc {
-    self.put(skip(cond ^ 1))
-    self.branch(b)
+    if self.long_edges {
+        self.put(skip(cond ^ 1))
+        self.branch(b)
+    } else {
+        self.edges.push(Edge { at: self.bytes.len(), block: b, cond })
+        self.put(0)
+    }
 }
 
 fn Code.checked(mut self: Code, o: ir.Op, d: i64, a: i64, b: i64, t: ir.Mem, ok: i64, bad: i64) !alloc {
@@ -621,11 +666,12 @@ fn Code.last(mut self: Code, v: ir.Last) !alloc {
 fn Code.blocks(mut self: Code, f: ir.Func) !alloc {
     self.edges = []
     let starts = Vec.filled(f.blocks.len(), 0)
+    let falls = regs.falls(f)
     for cold in [false, true] {
         for i, b in f.blocks {
             if i != 0 && b.cold != cold || i == 0 && cold { continue }
             starts[i] = self.bytes.len()
-            self.fall = if i + 1 < f.blocks.len() && f.blocks[i + 1].cold == cold { i + 1 } else { -1 }
+            self.fall = falls[i]
             let test = self.frame_info.fused(b)
             let count = b.insts.len() - if test == .none { 0 } else { 1 }
             for j in 0..count { self.inst(b.insts[j]) }
@@ -644,7 +690,11 @@ fn Code.blocks(mut self: Code, f: ir.Func) !alloc {
             self.fault = "arm64 branch range"
             return
         }
-        let v = jump(delta)
+        if e.cond >= 0 && (delta < -1048576 || delta >= 1048576) {
+            self.long_edges = true
+            return
+        }
+        let v = if e.cond < 0 { jump(delta) } else { 0x54000000 | (((delta >> 2) & 0x7ffff) << 5) | e.cond }
         for i in 0..4 { self.bytes[e.at + i] = (v >> (i * 8)).wrap_u8() }
     }
 }

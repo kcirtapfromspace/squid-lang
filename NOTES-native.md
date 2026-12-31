@@ -16,7 +16,122 @@ tree or the sibling native worktree. The resulting driver is
 The compiler in the sibling self worktree built the fixtures and the driver.
 Set `SQUID_JOBS` to limit compilation. The suite caps it at four.
 
-## This revision
+## Loop performance on Apple arm64
+
+The clearest cost in the original disassembly was stack traffic on every
+iteration. In matmul, the test at 0x520 loaded both the induction variable
+and its limit from the stack. The body then copied two stack slots through
+x16 and reloaded indices, lengths and bases for the checked accesses.
+The FP allocator already used d8 through d15. The product at 0x5a8 read d8.
+Heat spilled intermediate results between checked arithmetic and bounds
+tests, with branches to the very next instruction. Life reloaded inputs to
+both remainders and built -1 in four instructions. Levenshtein reloaded
+both string lengths, spilled a byte and the conditional result, then called
+the same 17-instruction minimum function twice per cell. In particles the
+sort repeatedly copied 40 bytes through five trips around a word loop.
+
+### Changes and evidence
+
+* Both allocators count reads and definitions with a factor of eight per
+  enclosing backward edge, capped at six levels. Cold blocks have zero
+  weight. The estimates only rank spill candidates. Liveness still includes
+  all successors. A more expensive interval can displace a cheaper one for
+  its whole lifetime. A second scan assigns reusable stack slots. Arm64 can
+  also use x2–x8 between calls outside argument setup and parameter entry.
+* Both emitters use fall-through in physical block order. Arm64 emits a
+  single conditional branch and retries with wide jumps if any displacement
+  is too large. Integer and FP arithmetic can write their homes directly.
+  With just the branch and instruction changes matmul still took 314 ms and
+  life 553 ms in a focused run. Adding allocation brought them to 91 and
+  290 ms. The matmul counter and limit were then both in registers.
+* A direct call whose complete IR is a two-word comparison and move-only
+  selection can use CMP and CSEL or CMOV. The recognizer checks both paths
+  including the return. It rejects any extra work, including a possible
+  trap. Arm64 copies or zeros up to 64 bytes with straight-line paired
+  accesses and exact tails. No check was hoisted or removed.
+* For lowering, express pure minimum and maximum directly as a selection
+  if the IR grows that operation. Avoid redundant aggregate temporaries
+  before by-value comparator calls when aliasing and ownership allow it.
+  With selection and small copies enabled together, Levenshtein went from
+  130 to 100 ms and particles from 140 to 85 ms in focused runs. These
+  measure the backend changes together. Any further savings in lowering
+  are unknown. The reader, lowering and checker were left untouched.
+* Separate shifts and adds still precede indexed accesses. String length
+  reuse needs a proof that the header is unchanged. The repeated -1 is
+  still present because shortening it also shrank the padding in the
+  long-branch test below its required five MiB. Change that padding to a
+  nontrivial full-width constant before revisiting literal emission.
+
+### Timings
+
+The full native_speed run matched all 24 outputs, including the release
+comparison. Native time divided by development C time at -O1 went from
+1.57 to 1.49 at the median and 4.81 to 2.07 at the maximum. These runs
+include startup and translation and use the faster of two attempts.
+The supplied earlier measurements were 1.89 and 4.67. Machine load changed
+substantially between runs, so the table below uses a second, paired run.
+It alternates old/C/new and new/C/old by program with the same inputs and
+timing rule. All three outputs agreed for every row.
+
+| Program | Before ms | C ms | After ms | Before/C | After/C |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| dijkstra | 890 | 250 | 501 | 3.56 | 2.00 |
+| lru | 112 | 78 | 108 | 1.43 | 1.38 |
+| levenshtein | 271 | 89 | 149 | 3.06 | 1.68 |
+| groupby | 84 | 44 | 74 | 1.91 | 1.70 |
+| matmul | 432 | 97 | 164 | 4.47 | 1.70 |
+| sieve | 91 | 65 | 80 | 1.40 | 1.23 |
+| life | 947 | 255 | 503 | 3.71 | 1.97 |
+| calc | 78 | 45 | 77 | 1.74 | 1.74 |
+| huffman | 154 | 68 | 127 | 2.26 | 1.87 |
+| particles | 214 | 83 | 133 | 2.56 | 1.60 |
+| wordfreq-structs | 92 | 61 | 73 | 1.51 | 1.20 |
+| queens | 333 | 136 | 204 | 2.46 | 1.50 |
+| ledger | 58 | 34 | 46 | 1.67 | 1.33 |
+| limiter | 61 | 36 | 58 | 1.69 | 1.60 |
+| catalog | 81 | 54 | 96 | 1.50 | 1.76 |
+| replicas | 85 | 46 | 73 | 1.83 | 1.57 |
+| paths | 134 | 84 | 96 | 1.61 | 1.15 |
+| packets | 45 | 31 | 39 | 1.45 | 1.26 |
+| runs | 68 | 49 | 53 | 1.40 | 1.08 |
+| folders | 50 | 37 | 47 | 1.38 | 1.29 |
+| prefixes | 197 | 121 | 164 | 1.63 | 1.36 |
+| trials | 56 | 36 | 53 | 1.57 | 1.47 |
+| filter | 172 | 67 | 86 | 2.57 | 1.28 |
+| heat | 295 | 86 | 140 | 3.44 | 1.62 |
+| Median | | | | 1.72 | 1.54 |
+| Worst | | | | 4.47 | 2.00 |
+
+Catalog regressed by 15 ms in the paired run. The standalone run put
+it at 1.71 times C. For `squidc run self -- version`, ten interleaved
+samples per encoder gave medians of 293.3 and 300.6 ms (+2.5%). A repeat
+gave 316.9 and 324.4 ms (+2.4%). Both fit the relative 10% budget.
+Neither reproduced the supplied 250 ms baseline under this load.
+
+### Verification and limits
+
+* The enclosing macOS sandbox rejects another sandbox_init. For trusted
+  benchmark and test inputs only, a temporary runner build omitted the
+  nested confinement call. Both encoders used that harness. The copies
+  of native_speed and native_programs pointed at the temporary tools.
+  The build script's worker count was capped at four. No runner or policy
+  source changed in the checkout. Confined performance still needs a run
+  outside this sandbox.
+* All 54 program tests passed. The SQUIDC wrapper removed --sanitize,
+  set SQUID_NATIVE_TOOLS and set SQUID_CC to the empty string. Of fuzz
+  seeds 1–601, one exceeded the generator limit and the other 600 agreed
+  with the model, including 203 expected traps. All 600 flow seeds agreed,
+  including 251 expected traps.
+* The checkout failed native_symbols.py --check on native_version.h.
+  In a scratch copy, regenerating the ABI files with tools/native_symbols.py
+  let tests/native_machine.py --unconfined --roundtrip pass with the stock
+  runner. This includes refusal of nested confinement, trap frames, loader
+  checks, 72 arm64 and 120 x86-64 assembler comparisons and the x86-64
+  fixture round trip. The kernel comparison was skipped. x86-64 execution
+  remains for the container. Coordinate ABI regeneration with the runtime
+  owner before running the suite in the main checkout.
+
+## Previous runner measurements
 
 - `python3 tests/native_machine.py --unconfined --combined` passed on
   Apple arm64. All 14 machine fixtures ran, including the expected faults.

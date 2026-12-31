@@ -5,6 +5,8 @@ import "./native_regs" as regs
 
 struct Edge { at: i64, block: i64 }
 struct Code {
+    selections: Vec(Option(ir.Cond)) = []
+    fall: i64 = -1
     bytes: Vec(u8) = []
     relocs: Vec(regs.Reloc) = []
     edges: Vec(Edge) = []
@@ -190,6 +192,14 @@ fn Code.incoming(mut self: Code, f: ir.Func) !alloc {
 }
 
 fn Code.call(mut self: Code, target: Option(ir.Target), ptr: i64, args: Vec(ir.Pass), res: ir.Take) !alloc {
+    if let .some(t) = regs.selected(self.selections, target, args, res) {
+        self.read(t.a, 0)
+        self.read(t.b, 1)
+        self.rr(0x39, 1, 0, true)
+        self.rr(0xf40 + (condition(t.cond) ^ 1), 0, 1, true)
+        self.set(t.d, 0)
+        return
+    }
     let plan = arguments(args, res)
     for a in plan.list {
         if a.reg >= 0 { continue }
@@ -361,7 +371,7 @@ fn Code.checked(mut self: Code, o: ir.Op, d: i64, a: i64, b: i64, t: ir.Mem, y: 
         self.branch(5, n)
     } else { self.branch(if t == .i64 { 0 } else { 2 }, n) }
     self.set(d, 0)
-    self.branch(-1, y)
+    if y != self.fall { self.branch(-1, y) }
 }
 
 // Convert the upper unsigned half with a sticky low bit before doubling.
@@ -520,17 +530,15 @@ fn Code.inst(mut self: Code, v: ir.Inst) !alloc {
 
 fn Code.last(mut self: Code, v: ir.Last) !alloc {
     match v {
-        .jump(b) => self.branch(-1, b)
+        .jump(b) => if b != self.fall { self.branch(-1, b) }
         .branch(r, y, n) => {
             self.read(r, 0)
             self.rr(0x85, 0, 0, true)
-            self.branch(5, y)
-            self.branch(-1, n)
+            self.choose(5, y, n)
         }
         .branch_if(c, a, b, y, n) => {
             self.compare(a, b)
-            self.branch(condition(c), y)
-            self.branch(-1, n)
+            self.choose(condition(c), y, n)
         }
         .checked(o, d, a, b, t, y, n) => self.checked(o, d, a, b, t, y, n)
         .switch(r, cases, other) => {
@@ -601,9 +609,11 @@ fn Code.function(mut self: Code, f: ir.Func) !alloc {
     self.incoming(f)
     self.edges = []
     let starts = Vec.filled(f.blocks.len(), 0)
+    let falls = regs.falls(f)
     for cold in [false, true] {
         for i, b in f.blocks {
             if i != 0 && b.cold != cold || i == 0 && cold { continue }
+            self.fall = falls[i]
             starts[i] = self.bytes.len()
             let test = self.frame_info.fused(b)
             let count = b.insts.len() - if test == .none { 0 } else { 1 }
@@ -612,8 +622,7 @@ fn Code.function(mut self: Code, f: ir.Func) !alloc {
                 if t.fp {
                     let cc = self.fcmp(t.cond, t.a, t.b)
                     if t.cond == .eq || t.cond == .ne { self.branch(10, if t.cond == .eq { t.no } else { t.yes }) }
-                    self.branch(cc, t.yes)
-                    self.branch(-1, t.no)
+                    self.choose(cc, t.yes, t.no)
                 } else { self.last(.branch_if(t.cond, t.a, t.b, t.yes, t.no)) }
             } else { self.last(b.last) }
             self.frame_info.clear_constants(b)
@@ -631,6 +640,7 @@ pub fn emit(m: ir.Module) !alloc -> Result(ir.Blob, ir.Unsupported) {
         return .err(ir.Unsupported { what: "missing init or main" })
     }
     let c = Code {}
+    c.selections = regs.selections(m)
     let names: Vec(ir.Named) = []
     for f in m.funcs {
         let start = c.bytes.len()
@@ -640,4 +650,12 @@ pub fn emit(m: ir.Module) !alloc -> Result(ir.Blob, ir.Unsupported) {
     }
     let relocs = c.relocs
     regs.finish(m, mut c.bytes, mut relocs, names, true, 16384)
+}
+
+fn Code.choose(mut self: Code, cc: i64, y: i64, n: i64) !alloc {
+    if y == self.fall { self.branch(cc ^ 1, n) }
+    else {
+        self.branch(cc, y)
+        if n != self.fall { self.branch(-1, n) }
+    }
 }
