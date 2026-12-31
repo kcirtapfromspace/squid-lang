@@ -1,5 +1,5 @@
 //! Drawing with WebGL 2 from Squid. WebAssembly cannot speak to the browser, so a list of calls goes out as JSON with
-//! the bytes behind it, and `static/live.js` makes the calls in that order.
+//! the bytes behind it, and `live/live.js` makes the calls in that order.
 
 pub const FLOAT = 5126
 pub const SHORT = 5122

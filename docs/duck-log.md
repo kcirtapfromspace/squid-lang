@@ -20393,14 +20393,14 @@ server answers for pieces of a file, as Safari plays no film without. Seen in Ch
 
 ## Round 27 - 2026-12-31: water that answers
 
-The user, about round 26: "We need to be able to do the live browser calculation, interact freely." A film can only be played. So the water is now worked out in the browser, 60 times a second, by a Squid program that `squidc build --target web`
+The user, about round 26: "We need to be able to do the live browser calculation, interact freely." A film can only be played. So the water is now worked out in the browser, up to 60 times a second, by a Squid program that `squidc build --target web`
 makes: `site/src/water.sq`, with `pond.sq` (waves), `globs.sq` (water in the air), `beast.sq` (the squid), `shaders.sq` and `webgl.sq`.
 
 **The price is a script.** Browsers start WebAssembly only from JavaScript, and WebGL has no other door either. Until now the site had none, by the user's own wish; the new wish goes first. What is left of JavaScript is as small as we could make
-it: `static/live.js`, 65 lines, tells the module the time and where the pointer is, and makes the WebGL calls that the module lists. It knows nothing of water. `water.js`, the loader, is written by `squidc`. The shaders are GLSL, as texts in
+it: `site/live/live.js`, about a hundred lines, tells the module the time and where the pointer is, and makes the WebGL calls that the module lists. It knows nothing of water. `water.js`, the loader, is written by `squidc`. The shaders are GLSL, as texts in
 Squid. Only the front page may run scripts; the rule of all other pages is still `script-src 'none'`. Without a script, without WebGL 2, or when somebody asked for less motion, the page is that of round 26.
 
-- **The waves that are always there** are those of the film, at the same moment as the still that is shown first, so the change cannot be seen. A quarter of each square is enough, as half a square further on each wave is the same or upside down.
+- **The waves that are always there** are those of the film, and they begin where the still that is shown first stands, so the change is hardly seen. A quarter of each square is enough, as half a square further on each wave is the same or upside down.
 - **The waves of the visitor** are a field of 448 x 256 heights. The light goes through all of them together: a grid of rays is drawn where they meet the ground, and is brighter where it has become smaller. That picture has the perspective of the
   camera, or it would be coarse in front and wasted behind.
 - **Water in the air** is up to 1,500 balls that are drawn as heights, smoothed into one skin, and shaded as a lens. Half floats are too coarse for its slopes, so the rest goes along in a second channel.
@@ -20408,5 +20408,11 @@ Squid. Only the front page may run scripts; the rule of all other pages is still
 - **The number of points follows the machine**, both ways. When fewer points do not help, the limit is something else (a phone that saves power), and it goes back.
 
 What went wrong on the way: the first picture that looked right was the still, with the canvas behind it; the class `live` was already taken; a blur whose width jumped from point to point made noise; `cast` is a reserved word in GLSL.
-Measured on an M5 Max: 2.6 ms of the processor for a picture, 3.4 with water in the air, and 5 ms until the graphics card is done, at 2297 x 1306. The page before kept the main thread busy for 38 % of the time, this one for some 20 %. The
-module has 70 KB on the way, the bridge and the loader 5; the film, the splash and the drawn squid, which are not fetched any more, had 3 MB.
+Measured on an M5 Max: 2.6 ms of the processor for a picture, 3.4 with water in the air, and 5 ms until the graphics card is done, at 2297 x 1306. The page before kept the main thread busy for 41 % of the time, this one for 26 %. The
+module has 70 KB on the way, the bridge and the loader 5. Where the live water starts, the film, the splash and the drawn squid are not fetched, which were 3 MB; where it does not, they still are.
+
+**Codex reviewed it** and found 16 things. The gravest: a module that did not load left the page with a still and no squid. Now the loader is asked for inside the part that can fail, and seven ways to fail are tried in `tests/water.cjs`. Also: a
+second pointer could let go of what the first one held; the size of the picture was not checked where it is made; a window that moves to a screen with fewer points kept the old picture; a limit on the speed, once learned, was never forgotten; with
+the air full of drops, holding seized one that had nothing to do with it; the squid smeared at the edge of the picture; somebody who asks for less motion while the page is open was not heard; a key on a picture is no button; the three files could
+come from two versions, so they share a directory with a name of their own now; ink stood too dark behind the text. One point we left: some cards draw dots only up to a certain size. The largest of ours has 200 points at the widest picture we allow,
+and we know of no card that stops below 255. Firefox and real phones have not been tried.

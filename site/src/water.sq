@@ -40,29 +40,33 @@ enum Next { same, other, never }
 fn Sharp.after(mut self: Sharp, gone: f64, best: f64) !alloc -> Next {
     self.age += gone
     let small = min(0.5, best)
-    if self.dense > best { self.dense = best }
+    let was = self.dense
+    self.dense = min(self.dense, best)
     // While the page still loads, or after a rest, the clock tells nothing. Several long waits in a row are no rest.
     self.waits = if gone > 0.5 { self.waits + 1 } else { 0 }
-    if self.age < 1.5 || gone <= 0.0 || self.waits == 1 || self.waits == 2 { return .same }
+    if self.age < 1.5 || gone <= 0.0 || self.waits == 1 || self.waits == 2 { return if self.dense == was { .same } else { .other } }
     self.pace += (gone - self.pace) * min(0.5, gone * 3.0)
     self.since += gone
+    if self.dense != was { return .other }
     if self.since < 1.2 { return .same }
-    if let .some(was) = self.before {
+    // Whatever held it back is gone.
+    if self.pace < self.limit * 0.7 { self.limit = 0.0 }
+    if let .some(tried) = self.before {
         self.before = .none
-        if self.pace > was[1] * 0.92 {
+        if self.pace > tried[1] * 0.92 {
             self.limit = self.pace * 1.12
-            self.dense = was[0]
+            self.dense = min(tried[0], best)
             self.since = 0.0
             return .other
         }
     }
-    if self.pace > 0.045 && (self.dense <= small || self.limit > 0.0) && self.since > 2.5 { return .never }
     if self.pace > max(0.0215, self.limit) && self.dense > small {
         self.before = .some([self.dense, self.pace])
         self.dense = max(small, self.dense * max(0.6, (0.0167 / self.pace).sqrt()))
         self.since = 0.0
         return .other
     }
+    if self.pace > 0.045 && (self.dense <= small || self.limit > 0.045) && self.since > 2.5 { return .never }
     if self.pace < 0.0185 && self.dense < best && self.since > self.patience {
         self.dense = min(best, self.dense * 1.25)
         self.patience *= 2.0
@@ -241,6 +245,10 @@ fn Live.resize(mut self: Live, kit: Kit) !alloc {
         self.gl.bind(5, t)
         self.gl.room(webgl.RGBA16F, (self.w + 1) / 2, (self.h + 1) / 2, webgl.RGBA, webgl.HALF)
     }
+    for f in [kit.to_lit, kit.to_beast, kit.to_scene, kit.to_raw, kit.to_half, kit.to_soft] {
+        self.gl.call("bindFramebuffer", "${webgl.FRAME},${f.js()}")
+        self.gl.must("checkFramebufferStatus", "${webgl.FRAME}", 36053)
+    }
 }
 
 fn Live.draw(mut self: Live, kit: Kit) !alloc {
@@ -358,7 +366,7 @@ pub fn frame(now: f64, wide: f64, tall: f64, dense: f64) !alloc !thread -> Vec(u
         let .some(kit) = s.kit else { return s.gl.take() }
         let gone = if s.before < 0.0 { TICK } else { (now - s.before) / 1000.0 }
         s.before = now
-        let best = min(min(dense, 2.0), (3000000.0 / max(1.0, wide * tall)).sqrt())
+        let best = min(min(min(dense, 2.0), (3000000.0 / (wide * tall)).sqrt()), 4096.0 / max(wide, tall))
         let changed = first || wide != s.wide || tall != s.tall
         if first { s.sharp.dense = best }
         match s.sharp.after(gone, best) {
@@ -402,6 +410,11 @@ test "sharpness follows what the machine can do" {
     assert(run(mut saving, 0.001, 0.0333, 30.0) && saving.dense == 2.0)
     let weak = Sharp { dense: 2.0 }
     assert(run(mut weak, 0.040, 0.0167, 30.0) && weak.dense < 0.8)
+    // First a phone that saves power, then it stops doing that, and then something is really slow.
+    assert(run(mut saving, 0.001, 0.0167, 10.0) && run(mut saving, 0.007, 0.0167, 20.0) && saving.dense < 1.9)
+    // The window moves to a screen with fewer points.
+    let moved = Sharp { dense: 2.0 }
+    assert(moved.after(0.0167, 1.0) == .other && moved.dense == 1.0)
     let hopeless = Sharp { dense: 2.0 }
     assert(!run(mut hopeless, 0.4, 0.0167, 30.0))
 }

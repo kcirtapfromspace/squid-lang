@@ -104,6 +104,7 @@ fn reply(root: str, req: http.Incoming, cache: task.Mutex(Cache), board: Option(
     }
     let r = send(asset, status, req)
     let versions = req.query.filter(|q| q.name == "v")
+    if status == 200 && r.status != 404 && name.starts_with("/water/") { return r.with_header("Cache-Control", "public, max-age=2592000, immutable, no-transform") }
     if (r.status == 200 || r.status == 206 || r.status == 304) && art.FILMS.contains(name) && versions.len() == 1 && versions[0].value == art.version(asset.tag) {
         return r.with_header("Cache-Control", "public, max-age=2592000, no-transform")
     }
@@ -193,6 +194,7 @@ fn moved(req: http.Incoming) !alloc -> Option(str) {
 
 fn route(site: Site, req: http.Incoming) !alloc !thread !time !fs !net !proc !rand -> http.Reply {
     if site.proxy && let .some(to) = moved(req) { return http.redirect(308, to) }
+    if req.raw_path == "/index.html" { return http.redirect(308, "/") }
     if req.method == "POST" {
         if !local(req) { return http.empty(403) }
         if req.path == "/live/touch" && req.body.len() > 1024 { return http.empty(413) }

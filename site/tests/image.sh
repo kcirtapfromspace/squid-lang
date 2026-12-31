@@ -28,7 +28,7 @@ for p in $pages; do
     [ "$(get -o /tmp/page -w '%{http_code}' "$site$p")" = 200 ] || bad "$p"
     [ "$(wc -c < /tmp/page)" -gt 1000 ] || bad "$p is short"
     # Only the front page has a script, the one that starts the water.
-    [ "$(grep -oi '<script[^>]*>' /tmp/page || true)" = "$([ "$p" != / ] || echo '<script type="module" async src="/live.js">')" ] || bad "$p has another script"
+    [ "$(grep -oi '<script[^>]*>' /tmp/page || true)" = "$([ "$p" != / ] || echo "<script type=\"module\" async src=\"$(grep -o '/water/[0-9a-f]*/live.js' /tmp/page | head -1)\">")" ] || bad "$p has another script"
     for a in $(grep -oE '(data=|src=|href=|url\()["'"'"']?/[^"'"'"' >#)]*\.(css|ttf|woff2|svg|png|txt|webp|webm)([?]v=[0-9a-f]+)?' /tmp/page | sed 's|^[^/]*||' | sort -u); do
         grep -qxF "$a" /tmp/seen 2>/dev/null && continue
         [ "$(get -D /tmp/headers -o /tmp/file -w '%{http_code}' "$site$a")" = 200 ] || bad "$p wants $a"
@@ -52,8 +52,11 @@ for p in $pages; do
 done
 [ $n -gt 120 ] || bad "only $n pages"
 [ "$(get -o /dev/null -w '%{http_code}' $site/nowhere)" = 404 ] || bad 404
+[ "$(get -o /dev/null -w '%{http_code} %{redirect_url}' $site/index.html)" = "308 $site/" ] || [ "$(get -o /dev/null -w '%{http_code}' $site/index.html)" = 308 ] || bad index.html
+water=$(get $site/ | grep -o '/water/[0-9a-f]*/' | head -1)
 for f in live.js:text/javascript water.js:text/javascript water.wasm:application/wasm; do
-    get -f -D /tmp/headers -o /tmp/file "$site/${f%%:*}" || bad "$f"
+    get -f -D /tmp/headers -o /tmp/file "$site$water${f%%:*}" || bad "$f"
+    grep -qi '^cache-control: .*immutable' /tmp/headers || bad "$f caching"
     grep -qi "^content-type: ${f#*:}" /tmp/headers || bad "the type of $f"
 done
 [ "$(head -c 4 /tmp/file | tail -c 3)" = asm ] || bad "water.wasm"

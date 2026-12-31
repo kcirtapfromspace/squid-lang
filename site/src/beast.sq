@@ -217,6 +217,8 @@ fn Beast.part(self: Beast, b: squid.Frame, piece: Piece, mut sheet: Sheet) !allo
         }
     }
     for c in piece.cells {
+        // Where a fin runs out, cells beyond its edge have no skin under them.
+        if let .fin(_) = piece.part && c.round / math.TAU + 0.5 > 1.0 - (2.0 * c.u - 1.0).abs().pow(7.0) { continue }
         let d = picture.place(s, b, piece.part, c, picture.GAP)
         let colour = match c.colour { .red => 0, .yellow => 1, .plum => 2 }
         sheet.dot(d.at, d.r, colour)
@@ -259,7 +261,7 @@ pub fn Beast.draw(self: Beast) !alloc -> Sheet {
     for p in self.puffs {
         if p.born <= 0.0 { continue }
         // Over the text it is thin.
-        let size = p.size * (0.2 + 0.8 * space.smooth(0.95, 1.6, p.at.x)) * space.smooth(0.0, 0.25, p.born) * (1.0 - space.smooth(p.last * 0.35, p.last, p.born))
+        let size = p.size * (0.15 + 0.85 * space.smooth(1.2, 1.75, p.at.x)) * space.smooth(0.0, 0.25, p.born) * (1.0 - space.smooth(p.last * 0.35, p.last, p.born))
         if size > 0.0004 { sheet.dot(p.at, size * 1.25, 5) }
     }
     sheet.close(sheet.strips.len() / 4, dots)
