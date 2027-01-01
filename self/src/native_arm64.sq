@@ -723,6 +723,108 @@ fn Code.indexed(mut self: Code, insts: Vec(ir.Inst), j: i64, count: i64) !alloc 
     at + 2 - j
 }
 
+// Match a complete counted reduction at its zero initializer. Only one load,
+// no stores, no calls. Leave at least one scalar iteration for nonempty inputs:
+// even the loop temporaries then have their original values at the exit.
+fn Code.reduction(mut self: Code, f: ir.Func, entry: ir.Block) !alloc {
+    let .branch_if(.lt, index, limit, top, stop) = entry.last else { return }
+    let .some(.int(zero, 0)) = entry.insts.last() else { return }
+    if zero != index { return }
+    let body = f.blocks[top]
+    let ops = body.insts
+    let base = -1
+    let acc = -1
+    let next = -1
+    let op: ir.Op = .add
+    let temps: Vec(i64) = []
+    if ops.len() == 5 {
+        let .int(k, 3) = ops[0] else { return }
+        let .op(.shl, offset, i, shift) = ops[1] else { return }
+        let .op(.add, addr, p, delta) = ops[2] else { return }
+        let .load(value, a, 0, ty) = ops[3] else { return }
+        let .op(o, d, left, right) = ops[4] else { return }
+        let .jump(back) = body.last else { return }
+        if i != index || k != shift || delta != offset || addr != a || (ty != .i64 && ty != .u64) { return }
+        if d != left || right != value || (o != .bit_xor && o != .bit_or && o != .bit_and) { return }
+        base = p
+        acc = d
+        next = back
+        op = o
+        temps = [k, offset, addr, value]
+    } else if ops.len() == 2 {
+        let .op(.add, addr, p, i) = ops[0] else { return }
+        let .load(value, a, 0, .u8) = ops[1] else { return }
+        let .checked(.add, d, left, right, .i64, ok, _) = body.last else { return }
+        if i != index || addr != a || d != left || right != value || !f.blocks[ok].insts.is_empty() { return }
+        let .jump(back) = f.blocks[ok].last else { return }
+        base = p
+        acc = d
+        next = back
+        temps = [addr, value]
+    } else { return }
+    let step = f.blocks[next]
+    if step.insts.len() != 2 { return }
+    let .int(one, 1) = step.insts[0] else { return }
+    let .op(.add, d, i, k) = step.insts[1] else { return }
+    let .branch_if(.lt, x, n, yes, no) = step.last else { return }
+    if one != k || d != index || i != index || x != index || n != limit || yes != top || no != stop { return }
+    // A replay can trap before the scalar step defines its literal.
+    if self.frame_info.uses[one] != 1 { return }
+    // No temporary may overwrite an invariant or carry another recurrence.
+    temps.extend([index, limit, acc, base, one])
+    for j, r in temps {
+        for t in 0..j { if temps[t] == r { return } }
+    }
+    self.vector_prefix(op, base, index, limit, acc)
+}
+
+// Short forward branches within the prefix, independent of register spills.
+fn Code.here(mut self: Code, at: i64, cond: i64) !alloc {
+    let v = 0x54000000 | (((self.bytes.len() - at) >> 2) << 5) | cond
+    for i in 0..4 { self.bytes[at + i] = (v >> (i * 8)).wrap_u8() }
+}
+
+fn Code.vector_prefix(mut self: Code, op: ir.Op, base: i64, index: i64, limit: i64, acc: i64) !alloc {
+    // x9..12, x16..17 and v16..17 are reserved by native_regs.
+    let width = if op == .add { 16 } else { 2 }
+    self.read(limit, 11)
+    self.put(imm(0xf1000000, 11, 11, width)) // subs x11,x11,#width
+    let short = self.bytes.len()
+    self.put(0)
+    self.read(base, 9)
+    self.number(10, 0)
+    self.read(acc, 12)
+    if op != .add { self.put(if op == .bit_and { 0x4f07e7f0 } else { 0x4f00e410 }) } // movi v16.16b, #255 or #0
+    let start = self.bytes.len()
+    self.put(0x3cc10531) // ldr q17,[x9],#16
+    let overflow = 0
+    if op == .add {
+        // All increments are nonnegative. If the chunk doesn't fit, leave
+        // both index and sum unchanged and replay it at the scalar trap site.
+        self.put(0x6e303a30) // uaddlv h16,v17.16b
+        self.put(0x0e023e10) // umov w16,v16.h[0]
+        self.put(tri(ADDS, 16, 12, 16))
+        overflow = self.bytes.len()
+        self.put(0)
+        self.mov(12, 16, false)
+    } else {
+        self.put(if op == .bit_xor { 0x6e311e10 } else if op == .bit_or { 0x4eb11e10 } else { 0x4e311e10 })
+    }
+    self.put(imm(PLUS, 10, 10, width))
+    self.put(imm(0xf1000000, 11, 11, width))
+    self.put(0x5400000c | ((((start - self.bytes.len()) >> 2) & 0x7ffff) << 5)) // b.gt
+    if op == .add { self.here(overflow, 6) }
+    else {
+        self.put(0x4e183e10) // umov x16,v16.d[1]
+        self.put(rr(FROM_D, 17, 16))
+        self.put(tri(arithmetic(op), 12, 12, 16))
+        self.put(tri(arithmetic(op), 12, 12, 17))
+    }
+    self.set(acc, 12)
+    self.set(index, 10)
+    self.here(short, 13) // b.le
+}
+
 fn Code.blocks(mut self: Code, f: ir.Func) !alloc {
     self.edges = []
     let starts = Vec.filled(f.blocks.len(), 0)
@@ -745,7 +847,10 @@ fn Code.blocks(mut self: Code, f: ir.Func) !alloc {
                     self.compare(t.a, t.b, true)
                     self.choose(condition(t.cond, true), t.yes, t.no)
                 } else { self.last(.branch_if(t.cond, t.a, t.b, t.yes, t.no)) }
-            } else { self.last(b.last) }
+            } else {
+                if let .branch_if(.lt, _, _, _, _) = b.last { self.reduction(f, b) }
+                self.last(b.last)
+            }
             self.frame_info.clear_constants(b)
         }
     }
