@@ -1173,7 +1173,7 @@ const Ctx = struct {
         const ty = c.placeType(f.obj) orelse return null;
         if (c.s.types.kind(ty) != .map) return null;
         // A method of that name which a trait gave the map is a call like any other.
-        const m = c.traitMethod(ty, f.name) orelse c.method(ty, f.name.text) orelse return null;
+        const m = c.traitMethod(ty, f.name) orelse c.ownEntry(ty, f.name) orelse c.method(ty, f.name.text) orelse return null;
         return if (m == .fn_ and m.fn_ == c.s.core_methods.get("HashMap.entry").?) ty else null;
     }
 
@@ -2189,11 +2189,7 @@ const Ctx = struct {
         switch (s.types.kind(ty)) {
             .adt => |a| if (s.adts.items[a.id].methods.get(name)) |id| return .{ .fn_ = id },
             .vec => if (s.core_methods.get(s.diags.print("Vec.{s}", .{name}))) |id| return .{ .fn_ = id },
-            .map => {
-                // `entry` came after 0.2.1. A map that a trait of the program gave a method of that name still means that one.
-                if (std.mem.eql(u8, name, "entry")) if (c.implMethod(ty, name)) |m| return m;
-                if (s.core_methods.get(s.diags.print("HashMap.{s}", .{name}))) |id| return .{ .fn_ = id };
-            },
+            .map => if (s.core_methods.get(s.diags.print("HashMap.{s}", .{name}))) |id| return .{ .fn_ = id },
             .param => |p| {
                 var b = p.bounds >> sema.first_trait;
                 while (b != 0) : (b &= b - 1) for (s.traits.items[@ctz(b)].methods) |*m| {
@@ -2207,14 +2203,24 @@ const Ctx = struct {
             },
             .array, .fn_ => {},
         }
-        return c.implMethod(ty, name);
-    }
-
-    /// The method of that name which an `impl` of a trait gives this very type.
-    fn implMethod(c: *Ctx, ty: Type, name: []const u8) ?Method {
-        const s = c.s;
         for (s.impls.items) |im| if (im.target == ty) for (s.traits.items[im.trait].methods, im.methods) |m, id| {
             if (id != 0 and std.mem.eql(u8, m.name, name)) return .{ .fn_ = id };
+        };
+        return null;
+    }
+
+    /// Maps got `entry` after 0.2.1. A map that a trait of the program gave a method of that name still means that one.
+    /// It is written down like what generic code asks of a trait: in one use of a generic function a map may be of
+    /// such a type where the function by itself means the map's own `entry`, and that is what the use gets.
+    fn ownEntry(c: *Ctx, ty: Type, name: ast.Name) ?Method {
+        const s = c.s;
+        // The default of a field is checked anew wherever it is used, so nothing is written down for it.
+        const once = s.open_defaults.items.len == 0;
+        if (s.types.kind(ty) != .map or !std.mem.eql(u8, name.text, "entry") or (once and c.isInstance())) return null;
+        for (s.impls.items) |im| if (im.target == ty) for (s.traits.items[im.trait].methods, im.methods) |m, id| {
+            if (id == 0 or !std.mem.eql(u8, m.name, "entry")) continue;
+            if (once) s.by_trait.put(s.arena, Sema.spot(name.span), Sema.spot(m.decl.name.span)) catch @panic("out of memory");
+            return .{ .fn_ = id };
         };
         return null;
     }
@@ -2236,7 +2242,7 @@ const Ctx = struct {
             for (args) |a| _ = c.expr(a.expr, .err);
             return if (obj.ty == .never) obj else c.bad(span);
         }
-        const by_trait = c.traitMethod(obj.ty, name);
+        const by_trait = c.traitMethod(obj.ty, name) orelse c.ownEntry(obj.ty, name);
         if (by_trait == null and s.types.kind(obj.ty) == .array) if (c.arrayMethod(obj, name, args, span)) |n| return n;
         const m = by_trait orelse c.method(obj.ty, name.text) orelse {
             s.use(.{ .span = name.span, .def = null, .what = .{ .value = .{ .name = name.text, .ty = obj.ty } } });
@@ -2276,8 +2282,10 @@ const Ctx = struct {
                     const o = obj_ast orelse return c.bad(span);
                     switch (o.kind) {
                         .ident, .field, .index => receiver = c.place(o),
-                        else => if (c.entryMap(o) != null) {
-                            receiver = c.place(o);
+                        // `m.entry(k, start)` is checked already, as the call that it is.
+                        else => if (c.entryMap(o) != null and obj.kind == .call and s.insts.items[obj.kind.call.inst].fn_ == s.core_methods.get("HashMap.entry").?) {
+                            const made = obj.kind.call.args;
+                            receiver = c.node(obj.ty, o.span, .{ .entry = .{ .obj = made[0].node, .key = made[1].node, .start = made[2].node } });
                         } else return c.fail("MUT_NOT_A_PLACE", o.span, "`{s}` changes its receiver, but this value would be thrown away; give it a name with `let` first", .{name.text}),
                     }
                     if (receiver.ty == .err) {

@@ -1226,7 +1226,7 @@ fn Ctx.entry_map(mut self, e: tree.Expr) !alloc -> Option(i64) {
     let is_map = match self.s.types.kind(ty) { .map(_, _) => true, _ => false }
     if !is_map { return .none }
     // A method of that name which a trait gave the map is a call like any other.
-    let m = self.trait_method(ty, name) ?? self.method(ty, name.text)
+    let m = self.trait_method(ty, name) ?? self.own_entry(ty, name) ?? self.method(ty, name.text)
     if let .some(.func(id)) = m && id == self.s.core_methods["HashMap.entry"] { .some(ty) } else { .none }
 }
 
@@ -2234,11 +2234,7 @@ fn Ctx.method(self, ty: i64, name: str) !alloc -> Option(Method) {
     match self.s.types.kind(ty) {
         .adt(id, _) => if let .some(f) = self.s.adts[id].methods.get(name) { return .some(.func(f)) }
         .vec(_) => if let .some(f) = self.s.core_methods.get("Vec.${name}") { return .some(.func(f)) }
-        .map(_, _) => {
-            // `entry` came after 0.2.1. A map that a trait of the program gave a method of that name still means that one.
-            if name == "entry" && let .some(m) = self.impl_method(ty, name) { return .some(m) }
-            if let .some(f) = self.s.core_methods.get("HashMap.${name}") { return .some(.func(f)) }
-        }
+        .map(_, _) => if let .some(f) = self.s.core_methods.get("HashMap.${name}") { return .some(.func(f)) }
         .param(_, _, bounds) => {
             for i, t in self.s.traits { if bounds & sema.trait_bit(i) != 0 && let .some(m) = t.methods.find(|m| m.name == name) { return .some(.of_trait(m)) } }
             return .none
@@ -2246,14 +2242,28 @@ fn Ctx.method(self, ty: i64, name: str) !alloc -> Option(Method) {
         .simple => if let .some(f) = self.s.core_methods.get("${types.NAMES[ty]}.${name}") { return .some(.func(f)) }
         .array(_, _) | .func(_) => {}
     }
-    self.impl_method(ty, name)
-}
-
-/// The method of that name which an `impl` of a trait gives this very type.
-fn Ctx.impl_method(self, ty: i64, name: str) -> Option(Method) {
     for im in self.s.impls {
         if im.target != ty { continue }
         for i, m in self.s.traits[im.of].methods { if im.methods[i] != 0 && m.name == name { return .some(.func(im.methods[i])) } }
+    }
+    .none
+}
+
+/// Maps got `entry` after 0.2.1. A map that a trait of the program gave a method of that name still means that one.
+/// It is written down like what generic code asks of a trait: in one use of a generic function a map may be of
+/// such a type where the function by itself means the map's own `entry`, and that is what the use gets.
+fn Ctx.own_entry(mut self, ty: i64, name: tree.Name) !alloc -> Option(Method) {
+    // The default of a field is checked anew wherever it is used, so nothing is written down for it.
+    let once = self.s.open_defaults.is_empty()
+    let is_map = match self.s.types.kind(ty) { .map(_, _) => true, _ => false }
+    if !is_map || name.text != "entry" || (once && self.is_instance()) { return .none }
+    for im in self.s.impls {
+        if im.target != ty { continue }
+        for i, m in self.s.traits[im.of].methods {
+            if im.methods[i] == 0 || m.name != "entry" { continue }
+            if once { self.s.by_trait[sema.spot(name.span)] = sema.spot(m.decl.name.span) }
+            return .some(.func(im.methods[i]))
+        }
     }
     .none
 }
@@ -2276,7 +2286,7 @@ fn Ctx.method_call(mut self, obj: tir.Node, from: Option(tree.Expr), name: tree.
         self.look_at(args, ERR)
         return if obj.ty == NEVER { obj } else { bad(span) }
     }
-    let by_trait = self.trait_method(obj.ty, name)
+    let by_trait = self.trait_method(obj.ty, name) ?? self.own_entry(obj.ty, name)
     if by_trait.is_none() && let .array(elem, len) = self.s.types.kind(obj.ty) && (name.text == "len" || name.text == "to_vec") { return self.array_method(obj, elem, len, name, args, span) }
     let .some(m) = by_trait ?? self.method(obj.ty, name.text) else {
         self.s.use(name.span, .none, .value(name.text, obj.ty))
@@ -2317,12 +2327,17 @@ fn Ctx.method_call(mut self, obj: tir.Node, from: Option(tree.Expr), name: tree.
             if !self.s.fns[id].is_pub && self.s.fns[id].module != self.module { self.private(name, self.s.fns[id].module) }
             if !self.s.fns[id].params[0].is_mut { return self.call_fn(id, .some(obj), args, want, name.span, span) }
             let .some(o) = from else { return bad(span) }
-            let is_place = match o.kind {
+            let plain = match o.kind {
                 .ident(_) | .field(_, _) | .index(_, _) => true
-                _ => self.entry_map(o).is_some()
+                _ => false
             }
-            if !is_place { return self.fail("MUT_NOT_A_PLACE", o.span, "`${name.text}` changes its receiver, but this value would be thrown away; give it a name with `let` first") }
-            let receiver = self.place(o)
+            let receiver = obj
+            if plain { receiver = self.place(o) } else if self.entry_map(o).is_some() && let .call(inst, made) = obj.kind && self.s.insts[inst].func == self.s.core_methods["HashMap.entry"] {
+                // `m.entry(k, start)` is checked already, as the call that it is.
+                receiver = node(obj.ty, o.span, .entry(made[0].node, made[1].node, made[2].node))
+            } else {
+                return self.fail("MUT_NOT_A_PLACE", o.span, "`${name.text}` changes its receiver, but this value would be thrown away; give it a name with `let` first")
+            }
             if receiver.ty == ERR {
                 self.look_at(args, HOLE)
                 return receiver

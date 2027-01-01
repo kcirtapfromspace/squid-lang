@@ -59,3 +59,26 @@ fn own(mut m: HashMap(i64, bool), mut n: HashMap(i64, i64)) !alloc -> i64 {
     n.entry<i64, i64>(1, 0) += 1 //~ TYP_ARITY
     n.entry<NoSuchType>(1, 0) //~ TYP_ARITY
 }
+
+trait Loud {
+    fn entry(self, key: str, fallback: i64) !io -> i64
+}
+
+impl Loud for HashMap(str, i64) {
+    fn entry(self, key: str, fallback: i64) !io -> i64 {
+        print(key)
+        fallback
+    }
+}
+
+// By itself this means the map's own `entry`. A use with a map that has the trait's gets the map's own too, and no `!io`.
+fn count<K: Hash>(mut m: HashMap(K, i64), k: K) !alloc -> i64 {
+    m.entry(k, 0) += 1
+    m.entry(k, 0)
+}
+
+// Here it is the trait's, which prints.
+fn uses(mut m: HashMap(str, i64)) !alloc -> i64 { //~ EFF_MISSING
+    let n = count(mut m, "a")
+    n + m.entry("a", 0)
+}

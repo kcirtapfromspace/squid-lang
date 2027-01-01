@@ -82,6 +82,8 @@ struct Walk {
     f: Frame
     /// Above 0, checks are taken for granted: another walk shows them.
     quiet: i64 = 0
+    /// Above 0, a place is only looked at: reading `m.entry(k, start)` makes no entry then.
+    peeking: i64 = 0
     /// Where checks belong that come out of a function that is looked into.
     at: Option(tree.Span) = .none
     checks: Vec(Check) = []
@@ -1074,21 +1076,25 @@ fn Walk.read(mut self, p: Place) !alloc -> i64 {
             // The entry is made here, where the program takes the address, whether anything is written after or not.
             // What lies there is the old value or `start`: not known.
             let _ = self.read(q)
-            let new = self.t.unknown("…", .other)
-            self.write(q, new)
-            self.fact(self.has(new, k))
+            if self.peeking == 0 {
+                let new = self.t.unknown("…", .other)
+                self.write(q, new)
+                self.fact(self.has(new, k))
+            }
             self.nothing(ty)
         }
         .elsewhere(ty) => self.nothing(ty)
     }
 }
 
-/// The value without the checks, which `read` has done.
+/// The value without the checks, which `read` has done, and without what `read` does to a map.
 fn Walk.peek(mut self, p: Place) !alloc -> i64 {
     self.quiet += 1
+    self.peeking += 1
     let n = self.now.facts.len()
     let v = self.read(p)
     self.now.facts = self.now.facts[..n]
+    self.peeking -= 1
     self.quiet -= 1
     v
 }

@@ -17,11 +17,24 @@ impl Named for HashMap(str, str) {
 
 fn through<T: Ledger>(x: T) -> i64 { x.entry(2, 1) }
 
+// By itself this means the map's own `entry`, and so it does for a map that has the trait's.
+fn tally<K: Hash>(mut m: HashMap(K, i64), k: K) !alloc -> i64 {
+    m.entry(k, 0) += 1
+    m.entry(k, 0) + m.len()
+}
+
+// Here the map has the trait's already when the function is read by itself.
+fn inside<T: Show>(x: T) !alloc -> str {
+    let m: HashMap(i64, i64) = HashMap.new()
+    "${x} ${m.entry(1, 0)} ${m.len()}"
+}
+
 fn main() !io !alloc {
     let ledger: HashMap(i64, i64) = HashMap.new()
     print("${ledger.entry(1, 0)} ${ledger.len()} ${through(ledger)}")
     let names: HashMap(str, str) = HashMap.new()
     print("${names.entry("a")} ${names.len()}")
+    print("${tally(mut ledger, 5)} ${tally(mut ledger, 5)} ${ledger} ${ledger.entry(5, 0)} ${inside("x")} ${inside(7)}")
     // A map of another type has no such trait, and there it is the map's own.
     let other: HashMap(str, i64) = HashMap.new()
     other.entry("a", 0) += 1
