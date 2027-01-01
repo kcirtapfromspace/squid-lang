@@ -1,0 +1,113 @@
+/// In-memory fixtures. The gallery makes no requests and keeps no browsing history.
+import "ui/collection"
+
+pub struct Shelf {
+    query: str = ""
+    filter: i64 = 0
+    order: collection.Order = collection.Order {}
+    compact: bool = false
+    selected: str = ""
+    additional: Vec(str) = []
+    read: HashSet(str) = HashSet.new()
+}
+
+fn article(key: str, title: str, site: str) !alloc -> collection.Row {
+    collection.Row { key, cells: [title, site] }
+}
+
+fn saved() !alloc -> Vec(collection.Row) {
+    [
+        article("tide", "A field guide to tide pools", "Shoreline"),
+        article("train", "Night trains of the Alps", "Wayfinder"),
+        article("type", "Type at small sizes", "Letterform"),
+        article("garden", "The courtyard garden", "Habitat"),
+        article("wood", "Building a cedar canoe", "Workshop"),
+        article("map", "Mapping the ocean floor", "Shoreline"),
+        article("line", "Drawing a coastline", "Field Notes"),
+        article("city", "Walking through Kyoto", "Wayfinder"),
+        article("stars", "A dark sky atlas", "Field Notes"),
+        article("clay", "Porcelain and blue glaze", "Workshop"),
+        article("street", "The language of street signs", "Letterform"),
+        article("birds", "Following the Arctic tern", "Shoreline"),
+        article("light", "Borrowed light", "Habitat"),
+        article("seasons", "The garden in winter", "Habitat"),
+        article("dunes", "Sand dunes at dusk", "Wayfinder"),
+        article("color", "Color on uncoated paper", "Letterform"),
+        article("ice", "A walk on the glacier", "Field Notes"),
+        article("print", "Inside a letterpress studio", "Workshop")
+    ]
+}
+
+pub fn initial() !alloc -> Shelf {
+    let shelf = Shelf { selected: "tide" }
+    for key in ["train", "wood", "map", "stars", "street", "color"] { let _ = shelf.read.insert(key) }
+    shelf
+}
+
+pub fn Shelf.visible(self) !alloc -> collection.Table {
+    let rows: Vec(collection.Row) = []
+    for row in saved() {
+        let done = self.read.contains(row.key)
+        if (self.filter == 1 && done) || (self.filter == 2 && !done) { continue }
+        let cells = row.cells
+        cells.push(if done { "Read" } else { "Unread" })
+        rows.push(collection.Row { key: row.key, cells })
+    }
+    let full = collection.Table {
+        columns: [
+            collection.Column { title: "Title", width: 300.0, minimum: 150.0 },
+            collection.Column { title: "Source", width: 140.0, minimum: 100.0 },
+            collection.Column { title: "Status", width: 88.0, minimum: 72.0 }
+        ], rows, selected: self.selected, multiple: true, additional: self.additional
+    }.matching(self.query)
+    if self.order.column >= 0 {
+        full = full.sorted(self.order.column, self.order.descending) ?? full
+    }
+    if self.compact {
+        let list = collection.list("Title", full.rows.map(|r| collection.Row { key: r.key, cells: [r.cells[0]] }), self.selected)
+        list.multiple = true
+        list.additional = self.additional
+        return list
+    }
+    full
+}
+
+pub fn Shelf.toggle(mut self) !alloc {
+    let keys = self.visible().selected_keys()
+    let mark = keys.any(|k| !self.read.contains(k))
+    for key in keys {
+        if mark { let _ = self.read.insert(key) }
+        else { let _ = self.read.remove(key) }
+    }
+}
+
+test "an invisible selection cannot change a hidden item" {
+    let shelf = initial()
+    shelf.query = "letterform"
+    shelf.toggle()
+    assert(!shelf.read.contains("tide"))
+    shelf.compact = true
+    assert_eq(shelf.visible().rows.len(), 3)
+    shelf.query = ""
+    shelf.filter = 1
+    shelf.toggle()
+    assert_eq(shelf.visible().index(), -1)
+    shelf.filter = 2
+    shelf.order.column = 0
+    assert_eq(shelf.visible().key_at(shelf.visible().index()), "tide")
+}
+
+test "bulk changes ignore filtered selections including a hidden primary" {
+    let shelf = initial()
+    shelf.additional = ["type", "train"]
+    shelf.query = "letterform"
+    shelf.toggle()
+    assert(shelf.read.contains("type"))
+    assert(!shelf.read.contains("tide"))
+    shelf.query = ""
+    shelf.compact = true
+    shelf.toggle()
+    assert(shelf.read.contains("tide") && shelf.read.contains("train") && shelf.read.contains("type"))
+    shelf.toggle()
+    assert(!shelf.read.contains("tide") && !shelf.read.contains("train") && !shelf.read.contains("type"))
+}

@@ -1,0 +1,27 @@
+/// Synchronous AppKit alerts. Call on the main thread from an update handler.
+import "./objc"
+
+pub struct Alert {
+    title: str, detail: str, accept: str = "OK", cancel: str = "", warning: bool = false
+}
+
+/// Owned by the caller. Useful for attaching an alert to a native host.
+pub fn Alert.make(self) !alloc !ffi -> ptr {
+    let alert = objc.send(objc.class("NSAlert"), "new")
+    let _ = objc.send_ptr(alert, "setMessageText:", objc.text(self.title))
+    let _ = objc.send_ptr(alert, "setInformativeText:", objc.text(self.detail))
+    let _ = objc.send_int(alert, "setAlertStyle:", if self.warning { 0 } else { 1 })
+    let _ = objc.send_ptr(alert, "addButtonWithTitle:", objc.text(self.accept))
+    if !self.cancel.is_empty() {
+        let button = objc.send_ptr(alert, "addButtonWithTitle:", objc.text(self.cancel))
+        let _ = objc.send_ptr(button, "setKeyEquivalent:", objc.text("\u{1b}"))
+    }
+    alert
+}
+
+pub fn Alert.run(self) !alloc !ffi -> bool {
+    let alert = self.make()
+    let answer = objc.ask_int(alert, "runModal")
+    let _ = objc.send(alert, "release")
+    answer == 1000
+}

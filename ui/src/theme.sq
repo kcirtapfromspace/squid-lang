@@ -1,0 +1,49 @@
+/// Opaque sRGB colors for a raster surface, with one translucent hover overlay.
+pub struct Theme {
+    label: u32, secondary: u32, disabled: u32, strip: u32, surface: u32,
+    hover: u32, line: u32, field: u32, editor: u32, selection: u32,
+    accent: u32, good: u32, caution: u32, warning: u32, wash: u32
+}
+
+pub fn colors(dark: bool) -> Theme {
+    if dark {
+        Theme { label: 0xfff4f4f6, secondary: 0xffc3c3c9, disabled: 0xff797980,
+            strip: 0xff232325, surface: 0xff303033, hover: 0xff48484c, line: 0xff171719,
+            field: 0xff414145, editor: 0xff1e1e20, selection: 0xff205786, accent: 0xff64b5ff,
+            good: 0xff76e89b, caution: 0xffffd579, warning: 0xffffa49e, wash: 0x22ffffff }
+    } else {
+        Theme { label: 0xff242426, secondary: 0xff58585e, disabled: 0xffb1b1b7,
+            strip: 0xffe6e6e9, surface: 0xfff8f8fa, hover: 0xffdedee3, line: 0xffceced3,
+            field: 0xffebebef, editor: 0xffffffff, selection: 0xffb3d7ff, accent: 0xff0066cc,
+            good: 0xff176c3a, caution: 0xff775200, warning: 0xffac201a, wash: 0x66ffffff }
+    }
+}
+
+fn linear(byte: u32) -> f64 {
+    let s = (byte & 255).to_f64() / 255.0
+    if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).pow(2.4) }
+}
+
+fn luminance(c: u32) -> f64 {
+    0.2126 * linear(c >> 16) + 0.7152 * linear(c >> 8) + 0.0722 * linear(c)
+}
+
+fn contrast(a: u32, b: u32) -> f64 {
+    let x = luminance(a)
+    let y = luminance(b)
+    (max(x, y) + 0.05) / (min(x, y) + 0.05)
+}
+
+test "small text and focus colors in light and dark appearances" {
+    for dark in [false, true] {
+        let t = colors(dark)
+        for bg in [t.surface, t.strip, t.field, t.editor] {
+            assert(contrast(t.label, bg) >= 4.5)
+            assert(contrast(t.secondary, bg) >= 4.5)
+        }
+        for ink in [t.good, t.caution, t.warning] { assert(contrast(ink, t.field) >= 4.5) }
+        assert(contrast(t.label, t.selection) >= 4.5)
+        assert(contrast(t.accent, t.surface) >= 3.0)
+        assert(contrast(t.accent, t.editor) >= 3.0)
+    }
+}

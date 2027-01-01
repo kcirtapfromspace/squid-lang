@@ -1,0 +1,134 @@
+/// Stable row identities are independent of position, sorting and display strings.
+pub struct Row { key: str, cells: Vec(str) }
+pub struct Column { title: str, width: f64 = 150.0, minimum: f64 = 60.0 }
+/// A negative column means the original row order.
+pub struct Order { column: i64 = -1, descending: bool = false }
+pub struct Table {
+    order: Order = Order {}
+    columns: Vec(Column) = []
+    rows: Vec(Row) = []
+    selected: str = ""
+    multiple: bool = false
+    additional: Vec(str) = []
+    header: bool = true
+    alternating: bool = true
+}
+
+/// A one-column collection with no header. Use a unique key even when names repeat.
+pub fn list(title: str, rows: Vec(Row), selected: str) !alloc -> Table {
+    Table { columns: [Column { title }], rows, selected, header: false, alternating: false }
+}
+
+pub fn Table.validate(self) !alloc -> Result(unit) {
+    if self.columns.is_empty() { return .err(error("missing columns")) }
+    if self.order.column < -1 || self.order.column >= self.columns.len() { return .err(error("invalid sort column")) }
+    for c in self.columns {
+        if c.title.trim().is_empty() || !c.width.is_finite() || !c.minimum.is_finite() || c.minimum <= 0.0 || c.width < c.minimum {
+            return .err(error("invalid table column"))
+        }
+    }
+    if !self.additional.is_empty() {
+        if !self.multiple || self.selected.is_empty() { return .err(error("expected a primary selection and multiple mode")) }
+        let unique: HashSet(str) = HashSet.new()
+        let _ = unique.insert(self.selected)
+        for key in self.additional {
+            if key.is_empty() || unique.contains(key) { return .err(error("invalid additional selection")) }
+            let _ = unique.insert(key)
+        }
+    }
+    let seen: HashSet(str) = HashSet.new()
+    for r in self.rows {
+        if r.key.is_empty() || seen.contains(r.key) { return .err(error("missing or duplicate row key")) }
+        if r.cells.len() != self.columns.len() { return .err(error("row and column counts disagree")) }
+        let _ = seen.insert(r.key)
+    }
+    .ok
+}
+
+pub fn Table.index(self) -> i64 {
+    if !self.selected.is_empty() {
+        for i, row in self.rows { if row.key == self.selected { return i } }
+    }
+    -1
+}
+
+/// Only visible selections can participate in a bulk action.
+pub fn Table.indices(self) !alloc -> Vec(i64) {
+    let result: Vec(i64) = []
+    if self.additional.is_empty() {
+        let i = self.index()
+        if i >= 0 { result.push(i) }
+        return result
+    }
+    let keys: HashSet(str) = HashSet.new()
+    let _ = keys.insert(self.selected)
+    for key in self.additional { let _ = keys.insert(key) }
+    for i, row in self.rows { if keys.contains(row.key) { result.push(i) } }
+    result
+}
+
+pub fn Table.selected_keys(self) !alloc -> Vec(str) {
+    self.indices().map(|i| self.rows[i].key)
+}
+
+pub fn Table.key_at(self, index: i64) -> str {
+    if index < 0 || index >= self.rows.len() { "" } else { self.rows[index].key }
+}
+
+/// A projection can hide the selection. Clearing the filter restores it by key.
+pub fn Table.matching(self, query: str) !alloc -> Table {
+    let term = query.trim().lower()
+    if term.is_empty() { return self }
+    let result = self
+    result.rows = self.rows.filter(|r| r.cells.any(|c| c.lower().contains(term)))
+    result
+}
+
+pub fn Table.sorted(self, column: i64, descending: bool) !alloc -> Result(Table) {
+    self.validate()?
+    if column < 0 || column >= self.columns.len() { return .err(error("invalid sort column")) }
+    let result = self
+    result.order = Order { column, descending }
+    result.rows.sort_by(|a, b| if descending { a.cells[column] > b.cells[column] } else { a.cells[column] < b.cells[column] })
+    .ok(result)
+}
+
+test "filtering and stable sorting do not transfer selection between duplicate titles" {
+    let t = list("Saved", [Row { key: "a", cells: ["Two"] }, Row { key: "b", cells: ["One"] }, Row { key: "c", cells: ["Two"] }], "a")
+    let sorted = t.sorted(0, false)?
+    assert_eq(sorted.index(), 1)
+    assert_eq(sorted.key_at(2), "c")
+    assert_eq(t.index(), 0)
+    assert_eq(t.matching(" ONE ").index(), -1)
+    assert_eq(t.matching("tWo").index(), 0)
+    assert_eq(t.key_at(-1), "")
+    assert_eq(t.key_at(3), "")
+    assert(t.sorted(-1, true).is_err())
+}
+
+test "reject malformed tables before mounting" {
+    let t = list("Name", [], "")
+    t.validate()?
+    t.rows = [Row { key: "1", cells: [] }]
+    assert(t.validate().is_err())
+    t.rows = [Row { key: "1", cells: ["A"] }, Row { key: "1", cells: ["B"] }]
+    assert(t.validate().is_err())
+    t.rows = []
+    t.columns[0].minimum = 180.0
+    assert(t.validate().is_err())
+}
+
+test "selection follows the displayed order and excludes hidden keys" {
+    let t = list("Title", [Row { key: "a", cells: ["Two"] }, Row { key: "b", cells: ["One"] }], "a")
+    t.additional = ["b"]
+    assert(t.validate().is_err())
+    t.multiple = true
+    t.validate()?
+    assert_eq(t.sorted(0, false)?.selected_keys(), ["b", "a"])
+    assert_eq(t.matching("One").selected_keys(), ["b"])
+    assert_eq(t.selected_keys(), ["a", "b"])
+    t.additional = ["a"]
+    assert(t.validate().is_err())
+    t.additional = [""]
+    assert(t.validate().is_err())
+}

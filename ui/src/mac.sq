@@ -1,0 +1,279 @@
+/// A retained AppKit subtree. Mount on the main thread and dispose before closing the window.
+import "./kit"
+import "./table"
+import "./objc"
+
+pub struct Host {
+    parent: ptr, queue: ptr
+    controls: HashMap(str, ptr) = HashMap.new()
+    tables: HashMap(str, table.Native) = HashMap.new()
+    previous: HashMap(str, kit.Item) = HashMap.new()
+}
+
+pub fn host(parent: ptr) !alloc !ffi -> Host {
+    Host { parent, queue: objc.send(objc.class("NSMutableArray"), "new") }
+}
+
+fn string(p: ptr, selector: str, value: str) !alloc !ffi {
+    let _ = objc.send_ptr(p, selector, objc.text(value))
+}
+
+fn make(item: kit.Item, queue: ptr) !alloc !ffi -> ptr {
+    let name = match item.role {
+        .button | .primary | .icon | .check => "NSButton"
+        .toggle => "NSSwitch"
+        .slider => "NSSlider"
+        .stepper => "NSStepper"
+        .choice => "NSPopUpButton"
+        .segments => "NSSegmentedControl"
+        .progress | .spinner => "NSProgressIndicator"
+        .search => "NSSearchField"
+        .password => "NSSecureTextField"
+        .divider => "NSBox"
+        _ => "NSTextField"
+    }
+    let p = objc.send(objc.class(name), "new")
+    string(p, "setIdentifier:", item.key)
+    if item.interactive() && !item.editable() {
+        // An array is a target whose addObject: action enqueues the sending control.
+        let _ = objc.send_ptr(p, "setTarget:", queue)
+        let _ = objc.send_ptr(p, "setAction:", objc.selector("addObject:"))
+    }
+    match item.role {
+        .title | .label | .caption => {
+            let _ = objc.send_int(p, "setEditable:", 0)
+            let _ = objc.send_int(p, "setBordered:", 0)
+            let _ = objc.send_int(p, "setDrawsBackground:", 0)
+            let _ = objc.send_int(p, "setUsesSingleLineMode:", 1)
+            let _ = objc.send_int(p, "setLineBreakMode:", 4)
+            if item.role == .title { let _ = objc.send_ptr(p, "setFont:", objc.send_float(objc.class("NSFont"), "boldSystemFontOfSize:", 22.0)) }
+            if item.role == .caption {
+                let _ = objc.send_ptr(p, "setFont:", objc.send_float(objc.class("NSFont"), "systemFontOfSize:", 12.0))
+                let _ = objc.send_ptr(p, "setTextColor:", objc.send(objc.class("NSColor"), "secondaryLabelColor"))
+            }
+        }
+        .button | .primary | .icon => {
+            let _ = objc.send_int(p, "setBezelStyle:", 1)
+            if item.role == .primary { string(p, "setKeyEquivalent:", "\r") }
+            if item.role == .icon {
+                let _ = objc.send_int(p, "setBordered:", 0)
+                let _ = objc.send_int(p, "setImagePosition:", 1)
+            }
+        }
+        .check => { let _ = objc.send_int(p, "setButtonType:", 3) }
+        .field | .password => {
+            let _ = objc.send_int(p, "setBezelStyle:", 1)
+            let _ = objc.send_int(p, "setUsesSingleLineMode:", 1)
+            let _ = objc.send_int(objc.send(p, "cell"), "setScrollable:", 1)
+        }
+        .slider | .stepper | .progress => {
+            let _ = objc.send_float(p, "setMinValue:", 0.0)
+            let _ = objc.send_float(p, "setMaxValue:", 100.0)
+            if item.role == .progress { let _ = objc.send_int(p, "setIndeterminate:", 0) }
+        }
+        .spinner => {
+            let _ = objc.send_int(p, "setStyle:", 1)
+            let _ = objc.send_ptr(p, "startAnimation:", p)
+        }
+        .divider => { let _ = objc.send_int(p, "setBoxType:", 2) }
+        _ => {}
+    }
+    p
+}
+
+fn update(p: ptr, item: kit.Item, old: Option(kit.Item)) !alloc !ffi {
+    let before = old ?? kit.Item { key: "", role: .space }
+    if item.interactive() {
+        let _ = objc.send_int(p, "setEnabled:", if item.enabled { 1 } else { 0 })
+        string(p, "setAccessibilityLabel:", item.label)
+    }
+    if item.tip != before.tip { string(p, "setToolTip:", item.tip) }
+    match item.role {
+        .title | .label | .caption => string(p, "setStringValue:", item.label)
+        .button | .primary | .check => string(p, "setTitle:", item.label)
+        .icon => {
+            let image = objc.send_ptrs(objc.class("NSImage"), "imageWithSystemSymbolName:accessibilityDescription:", objc.text(item.symbol), objc.text(item.label))
+            let _ = objc.send_ptr(p, "setImage:", image)
+        }
+        .search | .field | .password => {
+            string(p, "setPlaceholderString:", item.label)
+            // Leave the field editor and marked text alone during unrelated renders.
+            if before.text != item.text { string(p, "setStringValue:", item.text) }
+        }
+        .choice => {
+            if item.options != before.options {
+                let _ = objc.send(p, "removeAllItems")
+                for option in item.options { string(p, "addItemWithTitle:", option) }
+            }
+            let _ = objc.send_int(p, "selectItemAtIndex:", item.value.to_i64())
+        }
+        .segments => {
+            if item.options != before.options {
+                let _ = objc.send_int(p, "setSegmentCount:", item.options.len())
+                for i, option in item.options { objc.segment(p, option, i) }
+            }
+            let _ = objc.send_int(p, "setSelectedSegment:", item.value.to_i64())
+        }
+        .progress | .slider | .stepper => { let _ = objc.send_float(p, "setDoubleValue:", item.value) }
+        _ => {}
+    }
+    if item.role == .check || item.role == .toggle { let _ = objc.send_int(p, "setState:", item.value.to_i64()) }
+}
+
+fn Host.remove(mut self, key: str) !alloc !ffi {
+    if let .some(native) = self.tables.remove(key) { native.dispose() }
+    if let .some(p) = self.controls.remove(key) {
+        let _ = objc.send(p, "removeFromSuperview")
+        let _ = objc.send(p, "release")
+    }
+    let _ = self.previous.remove(key)
+}
+
+pub fn Host.dispose(mut self) !alloc !ffi {
+    for key in self.controls.keys() { self.remove(key) }
+    let _ = objc.send(self.queue, "release")
+}
+
+/// Mount, update and remove by stable key. Content views use a bottom-left origin.
+pub fn Host.render<M>(mut self, view: kit.View(M)) !alloc !ffi {
+    let height = objc.ask_rect(self.parent, "bounds").size.height
+    let keep: HashSet(str) = HashSet.new()
+    let aligned: HashMap(str, i64) = HashMap.new()
+    for i, row in view.items {
+        if row.baseline.is_empty() { continue }
+        for child in row.children {
+            let c = view.items[child]
+            if (c.role == .label || c.role == .caption) && c.key != row.baseline { aligned[c.key] = i }
+        }
+    }
+    for item in view.items {
+        if item.group() || item.role == .space { continue }
+        let _ = keep.insert(item.key)
+        if let .some(prev) = self.previous.get(item.key) && prev.role != item.role { self.remove(item.key) }
+        let refocus = false
+        let sortable = item.role == .table && view.sorts.contains(item.key)
+        if let .some(native) = self.tables.get(item.key) && !native.compatible(view.tables[item.key], sortable) {
+            refocus = objc.same(native.table, objc.send(objc.send(self.parent, "window"), "firstResponder"))
+            self.remove(item.key)
+        }
+        let old = self.previous.get(item.key)
+        if !self.controls.contains(item.key) {
+            let control = if item.role == .table { objc.send(objc.class("NSScrollView"), "new") } else { make(item, self.queue) }
+            self.controls[item.key] = control
+            let _ = objc.send_ptr(self.parent, "addSubview:", control)
+        }
+        let p = self.controls[item.key]
+        // Layout-only changes must not reassign native titles, symbol images,
+        // selection or enabled state. Keep the last frame for baseline placement.
+        let before = old ?? kit.Item { key: "", role: .space }
+        before.frame = item.frame
+        let changed = before != item
+        if changed && item.role != .table { update(p, item, old) }
+        if old != .some(item) { self.previous[item.key] = item }
+        // Wait for the reference control's final frame before placing a label.
+        if aligned.contains(item.key) { continue }
+        let r = item.frame
+        let frame = objc.Rect { origin: objc.Point { x: r.x, y: height - r.y - r.h }, size: objc.Size { width: r.w, height: r.h } }
+        if objc.ask_rect(p, "frame") != frame {
+            let animate = item.animate && old.is_some() && !objc.ask_bool(self.parent, "inLiveResize")
+                && !objc.ask_bool(objc.send(objc.class("NSWorkspace"), "sharedWorkspace"), "accessibilityDisplayShouldReduceMotion")
+            let _ = objc.send_rect(if animate { objc.send(p, "animator") } else { p }, "setFrame:", frame)
+        }
+        if item.role == .table {
+            let data = view.tables[item.key]
+            if old.is_none() { self.tables[item.key] = table.mount(p, data, item.key, sortable) }
+            else { self.tables[item.key].update(data) }
+            if changed {
+                let t = self.tables[item.key].table
+                if refocus && item.enabled { let _ = objc.focus(t) }
+                string(t, "setAccessibilityLabel:", item.label)
+                let _ = objc.send_int(t, "setEnabled:", if item.enabled { 1 } else { 0 })
+                if !item.tip.is_empty() || old.is_some() { string(t, "setToolTip:", item.tip) }
+            }
+        }
+    }
+    if !aligned.is_empty() {
+        let scale = max(1.0, objc.ask_float(objc.send(self.parent, "window"), "backingScaleFactor"))
+        for key, index in aligned {
+            let row = view.items[index]
+            let target = self.controls[row.baseline]
+            let p = self.controls[key]
+            let r = self.previous[key].frame
+            let size = objc.Size { width: r.w, height: r.h }
+            if objc.ask_rect(p, "frame").size != size { let _ = objc.send_size(p, "setFrameSize:", size) }
+            let ref = self.previous[row.baseline].frame
+            let y = ref.y + objc.ask_float(target, "firstBaselineOffsetFromTop") - objc.ask_float(p, "firstBaselineOffsetFromTop")
+            let top = clamp((y * scale).round() / scale, row.frame.y, row.frame.y + max(0.0, row.frame.h - r.h))
+            let frame = objc.Rect { origin: objc.Point { x: r.x, y: height - top - r.h }, size }
+            if objc.ask_rect(p, "frame") != frame { let _ = objc.send_rect(p, "setFrame:", frame) }
+        }
+    }
+    for key in self.controls.keys() { if !keep.contains(key) { self.remove(key) } }
+}
+
+pub fn Host.next<M>(self, view: kit.View(M)) !alloc !ffi -> Option(kit.Event(M)) {
+    while objc.ask_int(self.queue, "count") > 0 {
+        let p = objc.send(self.queue, "firstObject")
+        let key = objc.string(objc.send(p, "identifier"))
+        let live = self.controls.contains(key) && objc.same(self.controls[key], p)
+        let _ = objc.send_int(self.queue, "removeObjectAtIndex:", 0)
+        if !live { continue }
+        let .some(item) = view.find(key) else { continue }
+        let value = match item.role {
+            .check | .toggle => objc.ask_int(p, "state").to_f64()
+            .choice => objc.ask_int(p, "indexOfSelectedItem").to_f64()
+            .segments => objc.ask_int(p, "selectedSegment").to_f64()
+            .slider | .stepper => objc.ask_float(p, "doubleValue")
+            _ => 0.0
+        }
+        if let .some(event) = view.event(key, value, "") { return .some(event) }
+    }
+    .none
+}
+
+/// Clicking a button need not resign first responder. Deliver current edits
+/// before its action, leaving unfinished IME composition in the field editor.
+pub fn Host.edits<M>(mut self, view: kit.View(M)) !alloc !ffi -> Vec(kit.Event(M)) {
+    let events: Vec(kit.Event(M)) = []
+    for item in view.items {
+        if !item.enabled { continue }
+        if item.role == .table && self.tables.contains(item.key) {
+            if let .some(message) = view.sorts.get(item.key) {
+                if let .some(order) = self.tables[item.key].request() { events.push(kit.Event { message, order }) }
+            }
+            let p = self.tables[item.key].table
+            let indices = objc.row_indices(p)
+            if indices != self.tables[item.key].indices {
+                self.tables[item.key].indices = indices
+                if let .some(event) = view.selection(item.key, objc.ask_int(p, "selectedRow"), indices) { events.push(event) }
+            }
+            continue
+        }
+        if !item.editable() || !self.controls.contains(item.key) { continue }
+        let p = self.controls[item.key]
+        let editor = objc.send(p, "currentEditor")
+        if objc.ask_bool(editor, "hasMarkedText") { continue }
+        let text = if objc.knows(editor, "string") { objc.string(objc.send(editor, "string")) } else { objc.string(objc.send(p, "stringValue")) }
+        if text == self.previous[item.key].text { continue }
+        // The native control already holds this value. Reassigning it would reset the caret.
+        self.previous[item.key].text = text
+        if let .some(event) = view.event(item.key, 0.0, text) { events.push(event) }
+    }
+    events
+}
+
+/// Get the accessible control inside its scroll view, if present.
+pub fn Host.control(self, key: str) -> Option(ptr) {
+    if let .some(native) = self.tables.get(key) { return .some(native.table) }
+    self.controls.get(key)
+}
+
+/// Focus a mounted control without relying on its position in the view tree.
+pub fn Host.focus(self, key: str, select_all: bool) !alloc !ffi -> bool {
+    let .some(item) = self.previous.get(key) else { return false }
+    if !item.interactive() || !item.enabled { return false }
+    let .some(p) = self.control(key) else { return false }
+    if !objc.focus(p) { return false }
+    if select_all && item.editable() { let _ = objc.send_ptr(p, "selectText:", p) }
+    true
+}

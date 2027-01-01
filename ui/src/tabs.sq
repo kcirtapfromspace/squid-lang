@@ -1,0 +1,41 @@
+/// Windowed tab strip with a fixed new-tab target. Requires at least 208 points.
+pub struct Strip { first: f64, each: f64, start: i64, end: i64, plus: f64, overflow: bool }
+
+pub fn fit(width: f64, n: i64, selected: i64) -> Strip {
+    let overflow = n.to_f64() * 96.0 > width - 56.0
+    let first = if overflow { 36.0 } else { 8.0 }
+    let room = width - first - if overflow { 76.0 } else { 48.0 }
+    let count = max(1, min(n, (room / 96.0).floor().to_i64()))
+    let start = max(0, min(n - count, selected - count / 2))
+    let each = min(220.0, (room / count.to_f64()).floor())
+    Strip { first, each, start, end: min(n, start + count), overflow,
+        plus: first + each * min(n, count).to_f64() + if overflow { 32.0 } else { 4.0 } }
+}
+
+pub enum Hit { add, pick(i64), close(i64), empty }
+pub fn Strip.hit(self, x: f64, y: f64, n: i64) -> Hit {
+    if x >= self.plus && x < self.plus + 28.0 { return .add }
+    if self.overflow {
+        if x < self.first && self.start > 0 { return .pick(self.start - 1) }
+        if x >= self.plus - 32.0 && x < self.plus && self.end < n { return .pick(self.end) }
+    }
+    let i = self.start + ((x - self.first) / self.each).floor().to_i64()
+    if x < self.first || i >= self.end { return .empty }
+    if x > self.first + self.each * (i - self.start + 1).to_f64() - 26.0 && y >= 10.0 && y < 34.0 { return .close(i) }
+    .pick(i)
+}
+
+test "a selected tab stays visible and every displayed tab maps back to its index" (w: i64, k: i64, j: i64) {
+    let width = 208.0 + (w % 2000).abs().to_f64()
+    let n = 1 + (k % 100).abs()
+    let selected = (j % n).abs()
+    let s = fit(width, n, selected)
+    assert(s.start <= selected && selected < s.end)
+    assert(s.plus + 28.0 <= width && s.each >= 96.0)
+    assert_eq(s.hit(s.plus + 14.0, 22.0, n), .add)
+    for i in s.start..s.end {
+        let x = s.first + s.each * (i - s.start).to_f64()
+        assert_eq(s.hit(x + 12.0, 22.0, n), .pick(i))
+        assert_eq(s.hit(x + s.each - 17.0, 22.0, n), .close(i))
+    }
+}
