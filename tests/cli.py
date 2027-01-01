@@ -82,6 +82,11 @@ with tempfile.TemporaryDirectory() as tmp:
         p.stdout.close()
         check("early close keeps diagnostic status", p.wait(timeout=10) == 1 and not p.stderr.read())
 
+    # Five hundred warnings once left no room for the error after them.
+    (tmp / "both.sq").write_text("".join(f"fn idle{i}() !io {{}}\n" for i in range(600)) + "fn main() { missing() }\n")
+    both = squidc("check", "--json", "both.sq", cwd=tmp, want=1)
+    check("warnings do not hide an error", both.count('"severity":"warning"') == 500 and both.count("NAM_UNKNOWN") == 1, both[-300:])
+
     # With only warnings the status must stay zero, even on the very first write.
     (tmp / "warning.sq").write_text("pub fn generic<T>(x: T) -> T { x }\n")
     reader, writer = os.pipe()

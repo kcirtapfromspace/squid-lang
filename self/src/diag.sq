@@ -73,11 +73,13 @@ pub fn Diags.repaired(self, file: i64) !alloc -> Option(Repaired) {
 }
 
 /// The same place is reported once: generic functions are checked once for each use.
-/// Nobody reads the five-hundredth mistake.
+/// Nobody reads the five-hundredth mistake. Warnings count apart, or they would push out an error.
 pub fn Diags.add(mut self, d: Diag) !alloc {
-    if self.list.len() < 500 {
-        let place = Place { span: d.span, code: d.code }
-        if self.seen.contains(place) { return }
+    let place = Place { span: d.span, code: d.code }
+    if self.seen.contains(place) { return }
+    let listed = min(self.errors, 500)
+    let same = if d.warning { self.list.len() - listed } else { listed }
+    if same < 500 {
         self.seen.insert(place)
         self.list.push(d)
     }

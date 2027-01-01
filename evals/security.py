@@ -210,7 +210,8 @@ def ask(port, data):
         got = b""
         try:
             while part := s.recv(65536): got += part
-        except (TimeoutError, ConnectionResetError): pass
+        except ConnectionResetError: pass
+        except TimeoutError: got = got or b"no answer in time"
     return got
 
 
@@ -312,6 +313,7 @@ def main():
     if "--table" in args: return print(*table(json.loads(Path(args[args.index("--table") + 1]).read_text())), sep="\n")
     if "--languages" in args: i = args.index("--languages"); languages = args[i + 1].split(","); del args[i:i + 2]
     if "--json" in args: i = args.index("--json"); out = args[i + 1]; del args[i:i + 2]
+    if "squid" in languages and not shutil.which(TOOLS["squid"] or ""): sys.exit("squidc is not there, so nothing is said about Squid")
     languages = [l for l in languages if shutil.which(TOOLS[l] or "")]
     with tempfile.TemporaryDirectory(prefix="victims-") as tmp:
         folders = {l: Path(tmp) / l for l in languages}
@@ -349,6 +351,10 @@ def main():
         text = json.dumps({"machine": platform.platform(), "date": datetime.date.today().isoformat(), "versions": versions,
                            "results": results, "JSONTestSuite": wrong, "Wycheproof": vectors}, indent=1) + "\n"
         Path(out).write_text(re.sub(r"(/private)?/var/folders/[^/]+/[^/]+/T/", "$TMPDIR/", text))
+    # The others are as they are. Of Squid we say that nothing from outside brings it down.
+    news = [f"{name}: {row['squid'][0]}, {row['squid'][1]}" for name, row in results.items() if "squid" in row and (row["squid"][0] not in good or row["squid"][1] == "no answer in time")]
+    news += [f"JSONTestSuite: {k} {v}" for k, v in wrong.get("squid", {}).items()] + [v for v in vectors if not v.endswith(", 0 wrong")]
+    if news: sys.exit("\nThis is new, and refutes what we say:\n  " + "\n  ".join(news))
 
 
 if __name__ == "__main__": main()

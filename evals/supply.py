@@ -22,6 +22,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SQUIDC = os.environ.get("SQUIDC", str(ROOT / "zig-out/bin/squidc"))
 MAC = sys.platform == "darwin"
+# Where the secret leaves a Squid program, and we know it. README.md says why. Any other one is news.
+KNOWN = {"service/c", "service/start"} | ({"report/start", "limited/start"} if MAC else set())
 WAYS = {
     "build": "code that runs when the program is built or loaded",
     "plain": "the function itself does it, in the language",
@@ -239,6 +241,8 @@ def main():
             print(f"  squid, {name}: {row['squid'][0]} {row['squid'][1]}")
     if args.json:
         args.json.write_text(json.dumps(dict(system=platform.platform(), rows=rows), indent=2) + "\n")
+    news = [f"{name}: {row['squid'][0]}, {row['squid'][1]}" for name, row in rows.items() if row["squid"][0] not in ("-", "refused", "stopped", *(["stolen"] if name in KNOWN else []))]
+    if news: sys.exit("\nThis is new, and refutes what we say:\n  " + "\n  ".join(news))
 
 
 if __name__ == "__main__":

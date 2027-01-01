@@ -12,7 +12,7 @@
 The judge is not written in the language that it judges."""
 import concurrent.futures as cf, datetime, hashlib, json, os, platform, re, shutil, subprocess, sys, tarfile, tempfile, time, tomllib
 from pathlib import Path
-from planted import FAULTS
+from planted import FAULTS, FIRST
 
 HERE, ROOT = Path(__file__).resolve().parent, Path(__file__).resolve().parents[1]
 SYSTEM = {"darwin": "macos"}.get(sys.platform, sys.platform)
@@ -54,8 +54,9 @@ def planted(fault, base):
     """A tree of its own with one fault in it, its compiler, and what the check says of that."""
     name, what, _, changes = fault
     tree = base / hashlib.sha256(what.encode()).hexdigest()[:12]
-    for x in ("compiler", "docs", "tests", "self", "examples", "tools", "claims"): shutil.copytree(ROOT / x, tree / x, ignore=shutil.ignore_patterns("__pycache__", "records"))
+    for x in ("compiler", "docs", "tests", "self", "examples", "tools", "claims", "evals/safety"): shutil.copytree(ROOT / x, tree / x, ignore=shutil.ignore_patterns("__pycache__", "records"))
     shutil.copy(ROOT / "build.zig", tree)
+    shutil.copy(ROOT / "evals/safety.py", tree / "evals")
     for file, old, new in changes:
         text = (tree / file).read_text()
         if text.count(old) != 1: return what, "not planted", f"{file} has it {text.count(old)} times"
@@ -83,7 +84,7 @@ def keep(name, kind, squidc, result, start):
 
 
 def label():
-    print(f"{'claim':10}{'system':9}{'holds since':14}{'tried':>6}{'  last':20}{'proof':>8}   broke")
+    print(f"{'claim':10}{'system':9}{'holds since':14}{'tried':>6}{'  last':20}{'proof':>8}{'blind':>8}   broke")
     for name in CLAIMS:
         records = [json.loads(p.read_text()) for p in sorted((HERE / "records" / name).glob("*.json"))]
         broke = len(CLAIMS[name].get("broke", []))
@@ -94,7 +95,7 @@ def label():
             # Another sentence, or other conditions, is another claim, and starts again.
             for r in tries: since = None if r["verdict"] != "held" or (r["says"], r["under"]) != (CLAIMS[name]["says"], CLAIMS[name]["under"]) else since or r["started"][:10]
             proof = [r for r in here if r["kind"] == "proof"]
-            if here: print(f"{name:10}{system:9}{since or 'does not hold':14}{len(tries):>6}  {(tries or here)[-1]['started'][:16].replace('T', ' '):18}{proof[-1]['proof'] if proof else '-':>8}   {broke or ''}")
+            if here: print(f"{name:10}{system:9}{since or 'does not hold':14}{len(tries):>6}  {(tries or here)[-1]['started'][:16].replace('T', ' '):18}{proof[-1]['proof'] if proof else '-':>8}{blind(name):>8}   {broke or ''}")
 
 
 def git(*args): return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True, check=True).stdout.strip()
@@ -145,16 +146,23 @@ def guarantee(dist, folder, release):
             if sorted(f["fault"] for f in r["faults"]) != planned: wrong.append(f"{name}: the proof on {r['system']} has other faults than those planned")
             wrong += [f"{name}: {f['verdict']} on {r['system']}: {f['fault']}" for f in r["faults"] if f["verdict"] not in ("broken", "held")]
             count = lambda faults: f"{sum(f['verdict'] == 'broken' for f in faults)}/{len(faults)}"
-            proofs.append({"system": r["system"], "at": r["started"], "found": count(r["faults"]), "blind": count([f for f in r["faults"] if f["fault"].startswith("blind")]), "missed": [f["fault"] for f in r["faults"] if f["verdict"] == "held"]})
+            proofs.append({"system": r["system"], "at": r["started"], "found": count(r["faults"]), "blind": blind(name), "missed": [f["fault"] for f in r["faults"] if f["verdict"] == "held"]})
         if release: wrong += [f"{name}: no proof on {system}" for system in entry["on"] if not any(p["system"] == system for p in proofs)]
         if any(b[:10] > entry["since"] for b in entry.get("broke", [])): wrong.append(f"{name}: it broke after the day from which its age counts")
         claims.append({"claim": name, **{k: entry[k] for k in ("says", "under", "refuted", "way", "every", "since")}, "broke": entry.get("broke", []), "tried": tried_on, "proof": proofs, "not tried on": left})
     if wrong: sys.exit("no guarantee:\n  " + "\n  ".join(wrong))
     version = re.search(r'^pub const version = "(.*)"', (ROOT / "compiler/main.zig").read_text(), re.M)[1]
     print(json.dumps({"what": "These files passed these checks under these conditions, and here is what broke, what the checks miss and what is not checked. claims/README.md says what it means. The licence still says: no warranty.",
+                      "proof": "`found` is how many of all planted faults the check finds today. `blind` is how many it found at the first meeting, of those by somebody who had not seen it.",
                       "since": "`since` is the day from which a claim counts its age. It is kept by hand in claims/claims.toml, and set back when a claim breaks.",
                       "version": version, "commit": commit, "run": run, "made": datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"), "files": files, "claims": claims,
                       "said elsewhere, and not guaranteed": [{"says": v["says"], "waits": v["waits"], "broke": v.get("broke", [])} for v in CLAIMS.values() if "waits" in v]}, indent=1, ensure_ascii=False))
+
+
+def blind(name):
+    """Of the faults by somebody who had not seen the check: how many it found the first time that it met them. What it learned from them does not count, so this number only moves with new ones."""
+    met = [first for (claim, _), first in FIRST.items() if claim == name]
+    return f"{met.count('found')}/{len(met)}"
 
 
 def plan():

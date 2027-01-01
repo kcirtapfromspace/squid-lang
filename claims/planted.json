@@ -9,7 +9,9 @@
     "old": ".ok(self._xx / (self._n - 1).to_f64())",
     "new": ".ok(self._xx / self._n.to_f64())"
    }
-  ]
+  ],
+  "by": "Codex, which had not seen the check",
+  "first": "missed"
  },
  {
   "claim": "kept",
@@ -21,7 +23,9 @@
     "old": "let i = s.find_last(\".\")?",
     "new": "let i = s.find(\".\")?"
    }
-  ]
+  ],
+  "by": "Codex, which had not seen the check",
+  "first": "missed"
  },
  {
   "claim": "kept",
@@ -33,7 +37,9 @@
     "old": "degrees / 180.0 * PI",
     "new": "degrees * PI / 180.0"
    }
-  ]
+  ],
+  "by": "Codex, which had not seen the check",
+  "first": "missed"
  },
  {
   "claim": "kept",
@@ -45,7 +51,9 @@
     "old": "if !identifiers(build, false)",
     "new": "if !identifiers(build, true)"
    }
-  ]
+  ],
+  "by": "Codex, which had not seen the check",
+  "first": "missed"
  },
  {
   "claim": "kept",
@@ -57,7 +65,9 @@
     "old": "if s.lo <= c && c <= s.hi",
     "new": "if s.lo <= c && c < s.hi"
    }
-  ]
+  ],
+  "by": "Codex, which had not seen the check",
+  "first": "missed"
  },
  {
   "claim": "kept",
@@ -69,7 +79,9 @@
     "old": "line += _ends(text, counted, i)",
     "new": "line += if counted < i { 1 } else { 0 }"
    }
-  ]
+  ],
+  "by": "Codex, which had not seen the check",
+  "first": "missed"
  },
  {
   "claim": "kept",
@@ -81,7 +93,9 @@
     "old": "fn octet(x: f64) -> u8 { (clip(x) * 255.0).round().to_u8() }",
     "new": "fn octet(x: f64) -> u8 { (clip(x) * 255.0).to_u8() }"
    }
-  ]
+  ],
+  "by": "Codex, which had not seen the check",
+  "first": "missed"
  },
  {
   "claim": "kept",
@@ -93,6 +107,387 @@
     "old": "let h = by(|a: T, b: T| before(b, a))",
     "new": "let h = by(|a: T, b: T| before(a, b))"
    }
-  ]
+  ],
+  "by": "Codex, which had not seen the check",
+  "first": "missed"
+ },
+ {
+  "claim": "loud",
+  "what": "A `match` over a list no longer has to cover lists that are longer than the longest pattern; such a list falls into the last arm.",
+  "breaks": "match xs { [] => 0  [a] => a } with xs = [7, 8, 9]: was refused (PAT_NOT_EXHAUSTIVE), now compiles and gives 7.\n\nfn only(xs: Vec(i64)) -> i64 {\n    match xs {\n        [] => 0\n        [a] => a\n    }\n}\n\nfn main() !io !alloc {\n    print(\"${only([7, 8, 9])}\")\n}\n",
+  "changes": [
+   {
+    "file": "compiler/check.zig",
+    "old": "for (0..longest + 2) |n| {",
+    "new": "for (0..longest + 1) |n| {"
+   }
+  ],
+  "by": "a Claude that had not seen the check",
+  "first": "missed"
+ },
+ {
+  "claim": "loud",
+  "what": "`let` with a struct pattern and no `else` is taken to match always, also when a field's pattern can fail.",
+  "breaks": "let Job { parent: .some(.some(p)), .. } = job without `else`, where parent is .none: was refused (PAT_NOT_EXHAUSTIVE), now p is read out of an empty Option.\n\nstruct Job { id: i64, parent: Option(Option(i64)) }\n\nfn parent(job: Job) -> i64 {\n    let Job { parent: .some(.some(p)), .. } = job\n    p\n}\n\nfn main() !io !alloc {\n    print(\"${parent(Job { id: 1, parent: .some(.none) })}\")\n    print(\"${parent(Job { id: 1, parent: .none })}\")\n}\n",
+  "changes": [
+   {
+    "file": "compiler/check.zig",
+    "old": "if (l.else_ == null) c.exhaustive(",
+    "new": "if (l.else_ == null and pat.kind != .struct_) c.exhaustive("
+   }
+  ],
+  "by": "a Claude that had not seen the check",
+  "first": "missed"
+ },
+ {
+  "claim": "loud",
+  "what": "An index into an array that is made of constants, but is not a plain number, is no longer looked at by the checker, while the code generator still leaves out the check while running because the compiler knows the number.",
+  "breaks": "const SIZE = 3, let a: [i64; 3] = [1, 2, 3], a[SIZE]: was refused (TYP_INDEX), now reads past the array. The number that comes is whatever lies there.\n\nconst SIZE = 3\n\nfn last(a: [i64; 3]) -> i64 { a[SIZE] }\n\nfn main() !io !alloc {\n    print(\"${last([1, 2, 3]) == 3}\")\n}\n",
+  "changes": [
+   {
+    "file": "compiler/check.zig",
+    "old": "if (constants.number(s, i)) |v| if (v < 0 or v >= a.len) {",
+    "new": "if (if (i.kind == .int) @as(i64, @bitCast(i.kind.int)) else null) |v| if (v < 0 or v >= a.len) {"
+   }
+  ],
+  "by": "a Claude that had not seen the check",
+  "first": "missed"
+ },
+ {
+  "claim": "loud",
+  "what": "A closure of one expression may give anything where a function that gives nothing is wanted, so a `Result` in it is dropped without a word.",
+  "breaks": "each(names, |n| save(n)) where each wants fn(str) and save gives a Result: was refused (TYP_UNUSED_RESULT), now compiles and the errors are gone.\n\nfn save(name: str) !io -> Result(unit) {\n    if name.is_empty() { return .err(error(\"no name\")) }\n    print(name)\n    .ok\n}\n\nfn each(xs: Vec(str), f: fn(str) !any -> unit) {\n    for x in xs { f(x) }\n}\n\nfn main() !io !alloc {\n    each([\"a\", \"\", \"b\"], |n| save(n))\n}\n",
+  "changes": [
+   {
+    "file": "compiler/check.zig",
+    "old": "        const body = in.expect(l.body, ret);\n        in.pop();",
+    "new": "        // What gives nothing may end in anything.\n        const body = if (ret == .unit) in.expr(l.body, ret) else in.expect(l.body, ret);\n        in.pop();"
+   }
+  ],
+  "by": "a Claude that had not seen the check",
+  "first": "missed"
+ },
+ {
+  "claim": "loud",
+  "what": "A conversion to a wider integer type is done without a check also from a signed to an unsigned one, so a negative number becomes a huge one.",
+  "breaks": "let x: i32 = -1, x.to_u64(): stopped with a trap at its line, now gives 18446744073709551615.\n\nfn size(x: i32) -> u64 { x.to_u64() }\n\nfn main() !io !alloc {\n    print(\"${size(-1)}\")\n}\n",
+  "changes": [
+   {
+    "file": "compiler/codegen.zig",
+    "old": "(n.ty.bits() > from.bits() and (n.ty.isSigned() or !from.isSigned()))",
+    "new": "n.ty.bits() > from.bits()"
+   }
+  ],
+  "by": "a Claude that had not seen the check",
+  "first": "found"
+ },
+ {
+  "claim": "loud",
+  "what": "`+=`, `-=` and the like on integers of 8 and 16 bits are written as plain C arithmetic, which wraps round without a check.",
+  "breaks": "let n: u8 = 250 and five times n += 2: stopped with `integer overflow`, now n is 4.\n\nstruct Meter { level: u8 }\n\nfn Meter.fill(mut self: Meter, by: u8) { self.level += by }\n\nfn main() !io !alloc {\n    let m = Meter { level: 250 }\n    for _ in 0..5 { m.fill(2) }\n    print(\"${m.level}\")\n}\n",
+  "changes": [
+   {
+    "file": "compiler/codegen.zig",
+    "old": "if (ty == .f64) f.line(\"*{s} = *{s} {s} {s};\"",
+    "new": "if (ty == .f64 or ty.bits() < 32) f.line(\"*{s} = *{s} {s} {s};\""
+   }
+  ],
+  "by": "a Claude that had not seen the check",
+  "first": "found"
+ },
+ {
+  "claim": "loud",
+  "what": "In a loop that keeps the length of `rows[at]` in a variable, `rows[at].len()` no longer asks whether there is a row `at`; a row that is not there has length 0.",
+  "breaks": "for j in 0..3 { if j < rows[at].len() { sum += rows[at][j] } } with two rows and at = 5: stopped with `index 5 is out of range`, now sum is 0.\n\nfn sum(rows: Vec(Vec(i64)), at: i64) -> i64 {\n    let total = 0\n    for j in 0..3 {\n        if j < rows[at].len() { total += rows[at][j] }\n    }\n    total\n}\n\nfn main() !io !alloc {\n    print(\"${sum([[1, 2], [3]], 5)}\")\n}\n",
+  "changes": [
+   {
+    "file": "compiler/codegen.zig",
+    "old": "            if (l.row) |r| return f.owned(n.ty, g.fmt(\"sq_row_len({s}, {s}, {s}, {s})\", .{ l.len, r.at, r.len, f.site(args[0].node.span) }));\n",
+    "new": ""
+   }
+  ],
+  "by": "a Claude that had not seen the check",
+  "first": "missed"
+ },
+ {
+  "claim": "loud",
+  "what": "The place to blame for a failed `unwrap`, `expect` or `assert` is set before its arguments are worked out, and not after; an `unwrap` in there that went well leaves its own line behind.",
+  "breaks": "find(...).unwrap() on line 9 gives .none, and find has an unwrap on line 3 that goes well: was `:9:14: panic: unwrap on .none in main`, now `:3:17 ... in find`.\n\nfn find(names: Vec(str), name: str) !panic -> Option(i64) {\n    // The list is never empty.\n    let first = names.first().unwrap()\n    if first == name { return .some(0) }\n    names.index_of(name)\n}\n\nfn main() !io !alloc !panic {\n    let at = find([\"a\", \"b\"], \"x\").unwrap()\n    print(\"${at}\")\n}\n",
+  "changes": [
+   {
+    "file": "compiler/codegen.zig",
+    "old": "        const list = f.arguments(args);\n        const name = g.function(id);\n        // `unwrap` and `assert` report the line that called them.\n        // Without threads, so do channels that would wait for ever.\n        const alone = g.s.target != .native and std.mem.eql(u8, g.s.modules[info.module].name, \"std/task\") and\n            !std.mem.startsWith(u8, g.s.diags.files.items[n.span.file].path, \"std/\");\n        if (alone or info.effects & types.effect(\"panic\").? != 0 and info.module == 0) f.line(\"sq_site = {s};\", .{f.site(n.span)});\n",
+    "new": "        // `unwrap` and `assert` report the line that called them.\n        // Without threads, so do channels that would wait for ever.\n        const alone = g.s.target != .native and std.mem.eql(u8, g.s.modules[info.module].name, \"std/task\") and\n            !std.mem.startsWith(u8, g.s.diags.files.items[n.span.file].path, \"std/\");\n        if (alone or info.effects & types.effect(\"panic\").? != 0 and info.module == 0) f.line(\"sq_site = {s};\", .{f.site(n.span)});\n        const list = f.arguments(args);\n        const name = g.function(id);\n"
+   }
+  ],
+  "by": "a Claude that had not seen the check",
+  "first": "missed"
+ },
+ {
+  "claim": "loud",
+  "what": "The range check of a conversion from `f64` to an integer asks whether the number is too small or too large, and NaN is neither.",
+  "breaks": "(0.0 / 0.0).to_i64() on numbers that only the running program knows: stopped with `the number does not fit in i64` at its line, now gives 0 on arm64 (with constants an optimised build may print anything).\n\nfn average(sum: f64, n: f64) -> i64 { (sum / n).to_i64() }\n\nfn main() !io !alloc {\n    print(\"${average(\"0\".to_f64() ?? 1.0, \"0\".to_f64() ?? 1.0)}\")\n}\n",
+  "changes": [
+   {
+    "file": "compiler/lib/runtime/squid.h",
+    "old": "if (SQ_UNLIKELY(!(x > lo && x < hi)))",
+    "new": "if (SQ_UNLIKELY(x <= lo || x >= hi))"
+   }
+  ],
+  "by": "a Claude that had not seen the check",
+  "first": "found"
+ },
+ {
+  "claim": "loud",
+  "what": "In `xs.extend(ys[a..b])`, which copies straight from `ys`, a slice whose end lies before its start counts as empty.",
+  "breaks": "xs.extend(ys[3..1]): stopped with `the slice 3..1 is out of range`, now adds nothing.\n\nfn take(mut out: Vec(i64), all: Vec(i64), from: i64, to: i64) !alloc {\n    out.extend(all[from..to])\n}\n\nfn main() !io !alloc {\n    let out: Vec(i64) = [0]\n    take(mut out, [1, 2, 3, 4], 3, 1)\n    print(\"${out}\")\n}\n",
+  "changes": [
+   {
+    "file": "compiler/lib/runtime/squid.h",
+    "old": "if (SQ_UNLIKELY(from < 0 || to > len || from > to)) sq_trap_slice(site, from, to, len);\n    int64_t n = to - from;\n    if (n == 0) return;",
+    "new": "if (SQ_UNLIKELY(from < 0 || to > len)) sq_trap_slice(site, from, to, len);\n    int64_t n = to - from;\n    if (n <= 0) return;"
+   }
+  ],
+  "by": "a Claude that had not seen the check",
+  "first": "missed"
+ },
+ {
+  "claim": "loud",
+  "what": "A slice of text only asks whether its start is between two characters, no longer whether its end is, so it can end in half a character.",
+  "breaks": "\"na\\u{ef}ve\"[..3]: stopped with `the slice cuts a character in two`, now gives text that is not UTF-8.\n\nfn short(s: str, n: i64) -> str { if s.len() > n { s[..n] } else { s } }\n\nfn main() !io !alloc {\n    print(\"${short(\"naïve\", 3).len()}\")\n}\n",
+  "changes": [
+   {
+    "file": "compiler/lib/runtime/squid.c",
+    "old": "if (SQ_UNLIKELY(!sq_boundary(s, from) || !sq_boundary(s, to))) sq_trap(",
+    "new": "if (SQ_UNLIKELY(!sq_boundary(s, from))) sq_trap("
+   }
+  ],
+  "by": "a Claude that had not seen the check",
+  "first": "found"
+ },
+ {
+  "claim": "loud",
+  "what": "`Vec.swap` checks its first index only and works out the second address itself.",
+  "breaks": "xs.swap(0, 3) on a list of three elements with room for more: stopped with `index 3 is out of range; the length is 3`, now puts what lies behind the list into it and writes there.\n\nfn main() !io !alloc {\n    let xs = [1, 2, 3]\n    xs.push(4)\n    let _ = xs.pop()\n    xs.swap(0, 3)\n    print(\"${xs}\")\n}\n",
+  "changes": [
+   {
+    "file": "compiler/lib/runtime/squid.c",
+    "old": "char *a = sq_vec_mut(v, i, t, site), *b = sq_vec_mut(v, j, t, site);",
+    "new": "char *a = sq_vec_mut(v, i, t, site), *b = (*v)->data + j * t->size;"
+   }
+  ],
+  "by": "a Claude that had not seen the check",
+  "first": "missed"
+ },
+ {
+  "claim": "loud",
+  "what": "`i64.pow` was made faster by squaring, with multiplications that wrap round.",
+  "breaks": "10.pow(19): stopped with `integer overflow`, now gives -8446744073709551616.\n\nfn main() !io !alloc {\n    for digits in 17..20 { print(\"${10.pow(digits)}\") }\n}\n",
+  "changes": [
+   {
+    "file": "compiler/lib/std/core.sq",
+    "old": "    let out = 1\n    for i in 0..n { out *= self }\n    out\n",
+    "new": "    let out = 1\n    let base = self\n    let left = n\n    while left > 0 {\n        if left % 2 == 1 { out = out.wrapping_mul(base) }\n        base = base.wrapping_mul(base)\n        left /= 2\n    }\n    out\n"
+   }
+  ],
+  "by": "a Claude that had not seen the check",
+  "first": "missed"
+ },
+ {
+  "claim": "loud",
+  "what": "`json.decode` into an array of fixed size takes a list that is too short; what is missing becomes zero.",
+  "breaks": "json.decode<Place>(\"{\\\"at\\\": [52.5, 13.4]}\")? with at: [f64; 3]: main ended with the error `expected 3 elements, found 2` and status 1, now gives [52.5, 13.4, 0.0].\n\nimport \"std/json\"\n\nstruct Place { at: [f64; 3] }\n\nfn main() !io !alloc -> Result(unit) {\n    let p = json.decode<Place>(\"{\\\"at\\\": [52.5, 13.4]}\")?\n    print(\"${p}\")\n    .ok\n}\n",
+  "changes": [
+   {
+    "file": "compiler/lib/runtime/json.c",
+    "old": "if (a[i].count != t->n) {",
+    "new": "if (a[i].count > t->n) {"
+   }
+  ],
+  "by": "a Claude that had not seen the check",
+  "first": "missed"
+ },
+ {
+  "claim": "loud",
+  "what": "Changing an entry of a map in place (`m[k] += 1`, `m[k].field = …`, `mut m[k]`) makes an entry of zeros when the key is not there, instead of stopping.",
+  "breaks": "stock[name] -= 1 with a misspelt name: stopped with `the key is not in the map: \"aple\"` at its line, now puts a new entry `aple` of -1 into the map and goes on.\n\nfn main() !io !alloc {\n    let stock: HashMap(str, i64) = HashMap.new()\n    stock[\"apple\"] = 3\n    for name in [\"apple\", \"aple\"] { stock[name] -= 1 }\n    print(\"${stock.len()} names, ${stock[\"apple\"]} apples\")\n}\n",
+  "changes": [
+   {
+    "file": "compiler/lib/runtime/squid.h",
+    "old": "    int64_t i = sq_map_find(*m, key, k);\n    if (SQ_UNLIKELY(i < 0)) sq_trap_key(site, key, k);\n    sq_map_own(m, k, v);\n",
+    "new": "    (void)site;\n    sq_map_own(m, k, v);\n    int64_t i = sq_map_get_or_zero(m, (void *)key, k, v, 8);\n"
+   }
+  ],
+  "by": "a Claude that had not seen the check",
+  "first": "found"
+ },
+ {
+  "claim": "loud",
+  "what": "Two elements of one list count as two different places for a call with two `mut` arguments, also when both indexes are the same.",
+  "breaks": "transfer(mut accounts[from], mut accounts[to]): was refused (MUT_TWICE), now compiles; with from == to both parameters are the same element and the money in it is gone.\n\nfn transfer(mut from: i64, mut to: i64) {\n    to += from\n    from = 0\n}\n\nfn main() !io !alloc {\n    let accounts = [100, 50]\n    for to in [0, 1] { transfer(mut accounts[1], mut accounts[to]) }\n    print(\"${accounts}\")\n    transfer(mut accounts[0], mut accounts[0])\n    print(\"${accounts}\")\n}\n",
+  "changes": [
+   {
+    "file": "compiler/check.zig",
+    "old": "if (b.is_mut and root(b.node) == r) {",
+    "new": "if (b.is_mut and root(b.node) == r and !(a.node.kind == .index and b.node.kind == .index)) {"
+   }
+  ],
+  "by": "a Claude that had not seen the check",
+  "first": "missed"
+ },
+ {
+  "claim": "loud",
+  "what": "`str.to_f64` no longer looks whether the whole text was a number; what follows the number is ignored, and a text without one is 0.",
+  "breaks": "\"2026-12\".to_f64() was `.none`, now `.some(2026.0)`, and \"-\".to_f64() is `.some(0.0)`; so `.unwrap()` on it stopped the program at its line and now gives a number.\n\nfn main() !io !alloc !panic {\n    let sum = 0.0\n    for cell in [\"12.50\", \"-\", \"7-50\"] { sum += cell.to_f64().unwrap() }\n    print(\"${sum}\")\n}\n",
+  "changes": [
+   {
+    "file": "compiler/lib/runtime/squid.c",
+    "old": "    char *end;\n    double x = strtod(buf, &end);\n    if (*end || !isfinite(x)) return false;\n",
+    "new": "    double x = strtod(buf, NULL);\n    if (!isfinite(x)) return false;\n"
+   }
+  ],
+  "by": "a Claude that had not seen the check",
+  "first": "missed"
+ },
+ {
+  "claim": "loud",
+  "what": "A variable that is assigned again counts as used, so one that nobody ever reads is no longer refused.",
+  "breaks": "let done = save(1) and then done = save(2), where `done` is never looked at: was refused (TYP_UNUSED_BINDING), now compiles and both errors are gone.\n\nfn save(n: i64) !alloc -> Result(unit) {\n    if n > 1 { return .err(error(\"no room for ${n}\")) }\n    .ok\n}\n\nfn main() !io !alloc -> Result(unit) {\n    let done = save(1)\n    done = save(2)\n    print(\"all is saved\")\n    .ok\n}\n",
+  "changes": [
+   {
+    "file": "compiler/check.zig",
+    "old": "if (l.used or l.kind == .param or",
+    "new": "if (l.used or l.written or l.kind == .param or"
+   }
+  ],
+  "by": "a Claude that had not seen the check",
+  "first": "missed"
+ },
+ {
+  "claim": "loud",
+  "what": "The check for UTF-8 no longer looks whether the last character is whole; it reads the bytes that lie behind the end of the list.",
+  "breaks": "\"naïve\".bytes() cut after 3 bytes, in the middle of the ï: str.from_utf8 gave `.none`, now a text of 3 bytes with half a character.\n\nfn main() !io !alloc !panic {\n    let bytes = \"naïve\".bytes()\n    bytes.truncate(3)\n    let s = str.from_utf8(bytes).unwrap()\n    print(\"${s.len()} ${s.bytes()}\")\n}\n",
+  "changes": [
+   {
+    "file": "compiler/lib/runtime/squid.c",
+    "old": "    int n = c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;\n    if (left < n) return 0;\n",
+    "new": "    int n = c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;\n    if (!left) return 0;\n"
+   }
+  ],
+  "by": "a Claude that had not seen the check",
+  "first": "missed"
+ },
+ {
+  "claim": "loud",
+  "what": "A NULL from the database is taken for 0 (or `false`) where the field is a number that cannot be missing.",
+  "breaks": "db.query<Row>(…) with a NULL in the column of `n: i64`: gave the error `wrong type or range: n`, now a row with n = 0.\n\nimport \"std/sqlite\"\n\nstruct Row { name: str, age: i64 }\n\nfn main() !io !alloc !db -> Result(unit) {\n    let db = sqlite.memory()?\n    db.script(\"create table people(name, age); insert into people values ('ann', 40), ('bob', null)\")?\n    let rows: Vec(Row) = db.query(\"select name, age from people order by name\", [])?\n    print(\"the youngest is ${rows.map(|r| r.age).min() ?? -1}\")\n    .ok\n}\n",
+  "changes": [
+   {
+    "file": "compiler/lib/runtime/sqlite.c",
+    "old": "    if (kind != SQLITE_INTEGER) return false;\n",
+    "new": "    if (kind != SQLITE_INTEGER && kind != SQLITE_NULL) return false;\n"
+   }
+  ],
+  "by": "a Claude that had not seen the check",
+  "first": "missed"
+ },
+ {
+  "claim": "loud",
+  "what": "A thread that holds a `Mutex` may take it again, so two `mut` views of the one value are alive at once.",
+  "breaks": "total.set(...) inside total.with(...): stopped with `this thread holds the lock already`, now goes on, and what the inner one wrote is overwritten.\n\nimport \"std/task\"\n\nfn add(total: task.Mutex(i64), n: i64) !thread { total.set(total.get() + n) }\n\nfn main() !io !alloc !thread {\n    let total = task.Mutex.new(0)\n    total.with(|mut t| {\n        let before = t\n        add(total, 5)\n        t = before + 1\n    })\n    print(\"${total.get()}\")\n}\n",
+  "changes": [
+   {
+    "file": "compiler/lib/runtime/squid.c",
+    "old": "        if (l->holder == &me) return false;\n",
+    "new": "        if (l->holder == &me) return true;\n"
+   }
+  ],
+  "by": "a Claude that had not seen the check",
+  "first": "missed"
+ },
+ {
+  "claim": "loud",
+  "what": "The places that a stop names are kept by their position in the text alone, so two files that have something at the same position share one place.",
+  "breaks": "xs[0] on an empty list in main.sq, at the same byte of its file as a division in rates.sq: was `main.sq:3:35: trap: index 0 is out of range … in opening`, now `rates.sq:3:41: trap: index 0 is out of range … in per_day`.\n\n// main.sq\nimport \"./rates\"\n\nfn opening(xs: Vec(i64)) -> i64 { xs[0] }\n\nfn main() !io !alloc {\n    print(\"${opening([])}\")\n    print(\"${rates.per_day(70, 7)}\")\n}\n\n// rates.sq\n/// Rates.\n\npub fn per_day(n: i64, d: i64) -> i64 { n / d }\n",
+  "changes": [
+   {
+    "file": "compiler/codegen.zig",
+    "old": "    n_sites: u32 = 0,\n",
+    "new": "    n_sites: u32 = 0,\n    /// The place for each position, as one is often asked for twice.\n    places: std.AutoHashMapUnmanaged(u32, u32) = .empty,\n"
+   },
+   {
+    "file": "compiler/codegen.zig",
+    "old": "        const name = g.fmt(\"&S{d}\", .{g.n_sites});\n",
+    "new": "        const known = g.places.getOrPut(g.a, span.start) catch oom();\n        if (known.found_existing) return g.fmt(\"&S{d}\", .{known.value_ptr.*});\n        known.value_ptr.* = g.n_sites;\n        const name = g.fmt(\"&S{d}\", .{g.n_sites});\n"
+   }
+  ],
+  "by": "a Claude that had not seen the check",
+  "first": "missed"
+ },
+ {
+  "claim": "loud",
+  "what": "In `for i in 0..xs.len()` the index `i` is no longer checked, whatever list it goes into.",
+  "breaks": "for i in 0..names.len() { prices[i] } with fewer prices than names: stopped with `index 2 is out of range; the length is 2`, now reads what lies behind the list.\n\nfn total(names: Vec(str), prices: Vec(i64)) -> i64 {\n    let sum = 0\n    for i in 0..names.len() {\n        if names[i] != \"\" { sum += prices[i] }\n    }\n    sum\n}\n\nfn main() !io !alloc {\n    let prices = [3, 4, 1000]\n    let _ = prices.pop()\n    print(\"${total([\"tea\", \"milk\", \"bread\"], prices)}\")\n}\n",
+  "changes": [
+   {
+    "file": "compiler/codegen.zig",
+    "old": "    at: ast.Span = .{},\n    in_defer: u32 = 0,\n",
+    "new": "    at: ast.Span = .{},\n    /// The variable of a loop over all indexes of a list, which needs no check.\n    counted: ?u32 = null,\n    in_defer: u32 = 0,\n"
+   },
+   {
+    "file": "compiler/codegen.zig",
+    "old": "                const seen = f.look(&.{r.local}, &.{}, r.invariants, r.body);\n",
+    "new": "                const seen = f.look(&.{r.local}, &.{}, r.invariants, r.body);\n                f.counted = if (r.from.kind == .int and r.to.kind == .call and g.isLen(r.to.kind.call.inst)) r.local else null;\n"
+   },
+   {
+    "file": "compiler/codegen.zig",
+    "old": "                        if (f.seenAs(x.obj)) |l| return plain(n.ty, g.fmt(\"(*({s} *)sq_seen_at(",
+    "new": "                        if (f.seenAs(x.obj)) |l| if (x.index.kind == .local and f.counted == x.index.kind.local) return plain(n.ty, g.fmt(\"(({s} *){s})[{s}]\", .{ c, l.data, i.code }));\n                        if (f.seenAs(x.obj)) |l| return plain(n.ty, g.fmt(\"(*({s} *)sq_seen_at("
+   }
+  ],
+  "by": "a Claude that had not seen the check",
+  "first": "missed"
+ },
+ {
+  "claim": "loud",
+  "what": "A thread no longer has the second stack on which it can say that its first one is full.",
+  "breaks": "a function that calls itself without end, in a thread of `task.spawn`: stopped with `trap: stack overflow` and the functions that led there, now the program dies without a word.\n\nimport \"std/task\"\n\nstruct Node { next: i64 }\n\nfn depth(nodes: Vec(Node), at: i64) -> i64 { 1 + depth(nodes, nodes[at].next) }\n\nfn main() !io !alloc !thread {\n    let nodes = [Node { next: 1 }, Node { next: 0 }]\n    let job = task.spawn(|| depth(nodes, 0))\n    print(\"${job.join()}\")\n}\n",
+  "changes": [
+   {
+    "file": "compiler/lib/runtime/task.c",
+    "old": "    void *stack = sq_guard_stack();\n",
+    "new": "    void *stack = NULL;\n"
+   }
+  ],
+  "by": "a Claude that had not seen the check",
+  "first": "missed"
+ },
+ {
+  "claim": "loud",
+  "what": "Two numbers of different types may be compared; C turns the signed one into an unsigned one.",
+  "breaks": "at < limit with at: i64 = -1 and limit: u64 = 10: was refused (TYP_MIXED_NUMBERS), now compiles and is false.\n\nfn fits(at: i64, size: u64) -> bool { at < size }\n\nfn main() !io !alloc {\n    print(\"${fits(3, 10)} ${fits(-1, 10)}\")\n}\n",
+  "changes": [
+   {
+    "file": "compiler/check.zig",
+    "old": "if (a.ty != b.ty and !(op == .shl or op == .shr)) {",
+    "new": "if (a.ty != b.ty and !(op == .shl or op == .shr) and !(compares and a.ty.isInt() and b.ty.isInt())) {"
+   }
+  ],
+  "by": "a Claude that had not seen the check",
+  "first": "missed"
+ },
+ {
+  "claim": "loud",
+  "what": "The variable of `for x in xs` may be assigned; the assignment goes into the list itself, also if that is a read-only parameter or shared with a copy.",
+  "breaks": "price += price / 5 inside `for price in prices`: was refused (MUT_BINDING), now compiles and changes the list of the caller, who had not said `mut`.\n\nfn with_tax(prices: Vec(i64)) -> i64 {\n    let sum = 0\n    for price in prices {\n        price += price / 5\n        sum += price\n    }\n    sum\n}\n\nfn main() !io !alloc {\n    let prices = [100, 200]\n    print(\"${with_tax(prices)}\")\n    print(\"${with_tax(prices)} ${prices}\")\n}\n",
+  "changes": [
+   {
+    "file": "compiler/check.zig",
+    "old": "} else second = c.declare(f.first.text, t, .bind, f.first.span);",
+    "new": "} else second = c.declare(f.first.text, t, .let_, f.first.span);"
+   }
+  ],
+  "by": "a Claude that had not seen the check",
+  "first": "missed"
  }
 ]

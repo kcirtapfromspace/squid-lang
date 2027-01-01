@@ -23,21 +23,28 @@ check = "tests/kept.py"
 except = { "squidc-x86_64-macos.tar.gz" = "GitHub's Intel Mac has no libpq, which a part of the library needs" }
 cases = { linux = 3570, macos = 3570 }
 
+[loud]
+says = "Mistakes with numbers, sizes, indices, missing values, errors and threads are refused, or stop the program and say where, or do no harm. None of those that we try goes on in silence."
+under = "22 common mistakes (evals/safety), every mistake that is marked in tests/errors, and the edges (claims/checks/edges.py): every type of whole number with `+ - * / % << >>`, with every conversion to it, and compared with every other; indexes, slices, maps and `unwrap` in ten places of a program, and in loops that could leave a check out; patterns, `Result`, `mut` and closures that have to be refused; text, bytes, JSON and values of SQLite that do not fit their type; full stacks and locks that are held already, also in threads. Each edge has a twin that is right and has to work. As tests or with `squidc run`, and optimised by `squidc build`. Where is the line and the column; for a full stack and inside of the library, the function. Not: numbers of type `f64`, which have infinity and no limits. Not five mistakes that Squid does let pass: `lost-update`, `rounded-id` and `shift-loses-bit` are silent, `deadlock` waits for ever, `circle` only grows. Not: mistakes that nobody has written down yet. Whoever shows one that goes on adds it."
+refuted = "One of them that goes on, or names another place."
+way = "tested"
+every = "change"
+since = "2027-01-01"
+on = ["linux", "macos"]
+check = "claims/checks/loud.py"
+cases = { linux = 2297, macos = 2297 }
+
 # From here on: said in our documents, and not on the label. `waits` is what is missing.
 
 [held]
 says = "A finished program cannot do what its `main` does not say, not even through C."
-waits = "Too wide. C can still read the clock and the environment, a program that may start others is not held at all, and on a Mac only programs with foreign code are, unless `--confined` is given. To be cut into sentences by system, one for each thing that the kernel refuses. evals/supply.py prints that a secret was stolen, and ends as if all were well."
+waits = "Too wide. C can still read the clock and the environment, a program that may start others is not held at all, and on a Mac only programs with foreign code are, unless `--confined` is given. To be cut into sentences by system, one for each thing that the kernel refuses."
 broke = ["2026-12-31 0.2.0 on Macs: C code got out of the sandbox (0.2.1)"]
 
 [memory]
 says = "A program that calls no C of its own cannot touch memory that is not its own."
 waits = "The random programs are the same ones each time. They need new seeds, a least number of finished ones, and planted faults."
 broke = ["2026-12-30 `?` on an Option inside its own type read freed memory (67eee35)", "2026-12-31 0.2.0: `f(mut a, a?)` read freed memory (0.2.1)"]
-
-[loud]
-says = "No mistake with memory, sizes, indices, missing values or errors goes on in silence."
-waits = "evals/safety.py finds a silent case and ends as if all were well. It has to know which cases may be silent, and fail for all others."
 
 [proved]
 says = "A check that `squidc prove` calls proved never stops a program."
@@ -46,12 +53,13 @@ broke = ["2026-12-30 a bound that held on one path only was called proved, found
 
 [input]
 says = "What comes from outside cannot stop a program that uses the library, or make it work or remember without end."
-waits = "evals/security.py prints crashes and hangs, and ends as if all were well. `Without end` needs numbers: so much time and memory for each byte."
+waits = "evals/security.py has no cases for most of the library, and no planted faults. `Without end` needs numbers: so much time and memory for each byte."
 broke = ["2026-12-30 keys chosen to collide made a HashMap slow", "2026-12-31 a client could end a server with HTTP/3, not released (8e312fa)"]
 
 [twins]
 says = "Two compilers, written in two languages, make the same C and the same messages of every program that we tried."
 waits = "New random programs each time; the command named for it left them out."
+broke = ["2027-01-01 `each(|x| { xs[0] = x })`: one explained the mistake, the other stopped with a trap of its own (0.2.1 has it)"]
 
 [fast]
 says = "On twelve programs that nobody had tuned for, Squid takes 1.10 times as long as Rust or less, and none takes more than 1.5 times."

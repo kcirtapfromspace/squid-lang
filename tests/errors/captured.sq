@@ -1,0 +1,18 @@
+// A closure has copies, whatever part of them it wants to change.
+struct Box { n: i64, xs: Vec(i64) }
+
+fn each(f: fn(i64) !any) { f(1) }
+
+fn main() !io !alloc !panic {
+    let b = Box { n: 1, xs: [1] }
+    let xs = [1]
+    let m: HashMap(str, i64) = HashMap.new()
+    each(|x| { b.n = x }) //~ MUT_CAPTURED
+    each(|x| { b.xs[0] = x }) //~ MUT_CAPTURED
+    each(|x| { xs[0] = x }) //~ MUT_CAPTURED
+    each(|x| { xs[0] += x }) //~ MUT_CAPTURED
+    each(|x| { xs = [x] }) //~ MUT_CAPTURED
+    each(|x| { xs.push(x) }) //~ MUT_CAPTURED
+    each(|x| { m["a"] = x }) //~ MUT_CAPTURED
+    print(b.n + xs[0] + m.len())
+}
