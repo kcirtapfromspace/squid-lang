@@ -1,0 +1,33 @@
+fn pick<U>(a: U, b: U, use_b: bool) -> U {
+    if use_b { b } else { a }
+}
+
+fn same<U>(x: U) -> U { x }
+
+fn main() !alloc !io {
+    let g: fn(i64) !alloc -> i64 = |y| {
+        let xs = [y, y + 1]
+        xs[0] + xs[1]
+    }
+    // Generic call joins pure and !alloc closures into fn(i64) !alloc -> i64.
+    let f1 = pick(|y: i64| y + 1, |y| {
+        let xs = [y, 10]
+        xs[0] + xs[1]
+    }, true)
+    let f2 = pick(|y: i64| y + 1, g, false)
+    print("${f1(5)} ${f2(5)}")
+
+    // Vec literal joins pure and !alloc function values.
+    let fns = [|y: i64| y + 1, g]
+    print("${fns[0](3)} ${fns[1](3)}")
+
+    // if / match / ?? join pure and !alloc function values when no outer type restricts them.
+    let pure = same(|y: i64| y + 2)
+    let chosen = if false { pure } else { g }
+    let matched = match 1 {
+        0 => pure
+        _ => g
+    }
+    let fallback = Option.some(pure) ?? g
+    print("${chosen(4)} ${matched(4)} ${fallback(4)}")
+}

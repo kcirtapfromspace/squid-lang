@@ -1633,7 +1633,8 @@ fn Ctx.expr_kind(mut self, e: tree.Expr, want: i64) !alloc !panic -> tir.Node {
         .dot(name, args) => self.dot(name, args, want, e.span)
         .record(p, fields) => self.record(p, fields, want, e.span)
         .list(xs) => {
-            let elem = self.s.elem_of(want) ?? HOLE
+            let want_elem = self.s.elem_of(want) ?? HOLE
+            let elem = want_elem
             let len = if let .array(_, n) = self.s.types.kind(want) { n } else { -1 }
             if len >= 0 && xs.len() != len {
                 for x in xs { let _ = self.expr(x, elem) }
@@ -1642,9 +1643,13 @@ fn Ctx.expr_kind(mut self, e: tree.Expr, want: i64) !alloc !panic -> tir.Node {
             if xs.is_empty() { return node(if len >= 0 { want } else { self.s.types.get(.vec(elem)) }, e.span, .vec_new([])) }
             let out: Vec(tir.Node) = []
             for x in xs {
-                let found = self.expect(x, elem)
-                let n = self.part(found)
-                if n.ty != NEVER && self.s.types.mentions(elem, .hole) { elem = n.ty }
+                let hint = if want_elem == HOLE && let .func(_) = self.s.types.kind(elem) { self.s.types.fn_hint(elem) } else { elem }
+                let raw = self.part(self.expr(x, hint))
+                if want_elem == HOLE && raw.ty != NEVER {
+                    if self.s.types.mentions(elem, .hole) { elem = raw.ty }
+                    else if let .some(joined) = self.s.types.join_fn(elem, raw.ty) { elem = joined }
+                } else if raw.ty != NEVER && self.s.types.mentions(elem, .hole) { elem = raw.ty }
+                let n = self.fit(raw, elem)
                 if n.ty == UNIT { self.err("TYP_NO_VALUE", x.span, "there is no value here") }
                 out.push(n)
             }
@@ -1731,10 +1736,27 @@ fn Ctx.choose(mut self, conds: Vec(tree.Cond), then_: tree.Block, else_: Option(
     let partial = self.s.types.mentions(want, .hole)
     // `if x { 0 } else { n }`: the 0 is what n is.
     let first: Option(tir.Node) = if partial && block_needs_context(then_) && !needs_context(other_) { .some(self.expr(other_, want)) } else { .none }
-    let then = self.block(then_, if let .some(x) = first && x.ty != NEVER && x.ty != ERR { x.ty } else { want })
+    let then_hint = if let .some(x) = first && x.ty != NEVER && x.ty != ERR {
+        if want == HOLE && let .func(_) = self.s.types.kind(x.ty) { self.s.types.fn_hint(x.ty) } else { x.ty }
+    } else { want }
+    let then = self.block(then_, then_hint)
     self.pop()
-    let other = first ?? self.expect(other_, if partial && then.ty != NEVER && then.ty != ERR { then.ty } else { want })
-    let ty = if then.ty == NEVER { other.ty } else { then.ty }
+    let ty = if let .some(x) = first {
+        if x.ty == NEVER { then.ty }
+        else if want == HOLE && then.ty != NEVER && then.ty != ERR { self.s.types.join_fn(x.ty, then.ty) ?? then.ty }
+        else { then.ty }
+    } else { then.ty }
+    let other = if let .some(x) = first { x } else {
+        let else_want = if partial && then.ty != NEVER && then.ty != ERR { then.ty } else { want }
+        if want == HOLE && let .func(_) = self.s.types.kind(else_want) {
+            let raw = self.expr(other_, self.s.types.fn_hint(else_want))
+            if let .some(joined) = self.s.types.join_fn(else_want, raw.ty) {
+                ty = joined
+                raw
+            } else { self.fit(raw, else_want) }
+        } else { self.expect(other_, else_want) }
+    }
+    if then.ty == NEVER { ty = other.ty }
     // The first branch may have been vague, such as `.none`.
     if partial && other.ty != NEVER && self.s.types.mentions(ty, .hole) {
         ty = other.ty
@@ -1898,8 +1920,10 @@ fn Ctx.coalesce(mut self, at: tree.Span, l: tree.Expr, r: tree.Expr, want: i64, 
         return self.fail("TYP_OPERATOR", at, "`??` gives a default for an `Option` or a `Result`, not for ${self.s.show_type(a.ty)}")
     }
     // `a ?? b` where b may be missing too.
-    let other = self.expr(r, inner)
+    let hint = if want == HOLE && let .func(_) = self.s.types.kind(inner) { self.s.types.fn_hint(inner) } else { inner }
+    let other = self.expr(r, hint)
     if other.ty == a.ty && other.ty != inner { return node(a.ty, span, .coalesce(a, other)) }
+    if want == HOLE && let .some(joined) = self.s.types.join_fn(inner, other.ty) { return node(joined, span, .coalesce(a, other)) }
     node(if inner == HOLE { other.ty } else { inner }, span, .coalesce(a, self.fit(other, inner)))
 }
 
@@ -1968,7 +1992,14 @@ fn Ctx.matches(mut self, subject: tree.Expr, arms: Vec(tree.Arm), want: i64, spa
             let pattern = self.pattern(a.pattern, n.ty, .bind)
             if self.s.diags.errors > had { wrong = true }
             let guard: Option(tir.Node) = if let .some(g) = a.guard { .some(self.expect(g, BOOL)) } else { .none }
-            let body = self.expect(a.body, if partial && ty != NEVER { ty } else { want })
+            let arm_want = if partial && ty != NEVER { ty } else { want }
+            let body = if want == HOLE && let .func(_) = self.s.types.kind(arm_want) {
+                let raw = self.expr(a.body, self.s.types.fn_hint(arm_want))
+                if let .some(joined) = self.s.types.join_fn(arm_want, raw.ty) {
+                    ty = joined
+                    raw
+                } else { self.fit(raw, arm_want) }
+            } else { self.expect(a.body, arm_want) }
             self.pop()
             if body.ty != NEVER { ends = false }
             if body.ty == ERR { failed = true }
@@ -2540,7 +2571,11 @@ fn Ctx.call_fn(mut self, id: i64, receiver: Option(tir.Node), args: Vec(tree.Arg
     }
     let n = info.type_params.len()
     let slots = Vec.filled(n, HOLE)
-    if let .some(r) = receiver { self.s.types.infer(params[0].ty, r.ty, mut slots) }
+    let pinned = Vec.filled(n, false)
+    if let .some(r) = receiver {
+        self.s.types.infer(params[0].ty, r.ty, mut slots)
+        for k in 0..n { if slots[k] != HOLE { pinned[k] = true } }
+    }
     for i in 0..self.given.len() {
         if self.given[i].span != span { continue }
         // Only the types that the receiver does not tell.
@@ -2552,6 +2587,7 @@ fn Ctx.call_fn(mut self, id: i64, receiver: Option(tir.Node), args: Vec(tree.Arg
         for k in 0..n {
             if slots[k] != HOLE { continue }
             slots[k] = self.resolve(tys[next])
+            pinned[k] = true
             next += 1
         }
     }
@@ -2559,12 +2595,26 @@ fn Ctx.call_fn(mut self, id: i64, receiver: Option(tir.Node), args: Vec(tree.Arg
     if let .some(r) = receiver { out[0] = tir.Arg { node: r, is_mut: params[0].is_mut } }
     // First what has a type of its own, then the caller's wishes, then literals, then closures.
     for round in 0..3 {
-        if round == 1 && want != HOLE && want != ERR { self.s.types.infer(info.ret, want, mut slots) }
+        if round == 1 && want != HOLE && want != ERR {
+            self.s.types.infer(info.ret, want, mut slots)
+            for k in 0..n { if slots[k] != HOLE { pinned[k] = true } }
+        }
         for i, a in args {
             if turn(a.expr, n) != round { continue }
             let p = params[i + skip]
-            let x = self.argument(a, self.s.types.subst(p.ty, slots), p.is_mut, "`${p.name}`")
-            self.s.types.infer(p.ty, x.node.ty, mut slots)
+            let wanted = self.s.types.subst(p.ty, slots)
+            let x = if !p.is_mut && let .param(_, slot_idx, _) = self.s.types.kind(p.ty) && !pinned[slot_idx] && let .func(_) = self.s.types.kind(wanted) {
+                let arg = self.argument(a, self.s.types.fn_hint(wanted), false, "`${p.name}`")
+                if let .some(joined) = self.s.types.join_fn(wanted, arg.node.ty) {
+                    slots[slot_idx] = joined
+                    arg
+                } else { tir.Arg { node: self.fit(arg.node, wanted), is_mut: false } }
+            } else {
+                let arg = self.argument(a, wanted, p.is_mut, "`${p.name}`")
+                self.s.types.infer(p.ty, arg.node.ty, mut slots)
+                if p.is_mut { for k in 0..n { if slots[k] != HOLE { pinned[k] = true } } }
+                arg
+            }
             out[i + skip] = x
         }
     }

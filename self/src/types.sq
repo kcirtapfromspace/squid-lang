@@ -209,6 +209,27 @@ pub fn Types.infer(self, pattern: i64, actual: i64, mut slots: Vec(i64)) !alloc 
     }
 }
 
+/// When two function types share parameters and return type, their join carries both sets of effects.
+pub fn Types.join_fn(mut self, a: i64, b: i64) !alloc -> Option(i64) {
+    if a == b { return if let .func(_) = self.kinds[a] { .some(a) } else { .none } }
+    let .func(fa) = self.kinds[a] else { return .none }
+    let .func(fb) = self.kinds[b] else { return .none }
+    if fa.params.len() != fb.params.len() || fa.ret != fb.ret { return .none }
+    if ((fa.effects | fb.effects) & ANY) != 0 { return .none }
+    for i, p in fa.params {
+        let q = fb.params[i]
+        if p.ty != q.ty || p.is_mut != q.is_mut { return .none }
+    }
+    .some(self.get(.func(FnKind { params: fa.params, effects: fa.effects | fb.effects, ret: fa.ret })))
+}
+
+/// Same signature as `ty`, allowing any effects while inferring a peer closure or function value.
+pub fn Types.fn_hint(mut self, ty: i64) !alloc -> i64 {
+    let .func(f) = self.kinds[ty] else { return ty }
+    if (f.effects & ANY) != 0 { return ty }
+    self.get(.func(FnKind { params: f.params, effects: ANY, ret: f.ret }))
+}
+
 test "equal types have equal numbers" {
     let t = Types {}
     let a = t.get(.adt(3, [I64, STR]))

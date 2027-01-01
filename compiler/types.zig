@@ -301,4 +301,23 @@ pub const Types = struct {
     pub fn substHoles(t: *Types, ty: Type, slots: []const Type) Type {
         return t.subst(ty, slots);
     }
+
+    /// When two function types share parameters and return type, their join carries both sets of effects.
+    pub fn joinFn(t: *Types, a: Type, b: Type) ?Type {
+        if (a == b) return if (t.kind(a) == .fn_) a else null;
+        const ka = t.kind(a);
+        const kb = t.kind(b);
+        if (ka != .fn_ or kb != .fn_) return null;
+        if (ka.fn_.params.len != kb.fn_.params.len or ka.fn_.ret != kb.fn_.ret) return null;
+        if ((ka.fn_.effects | kb.fn_.effects) & any_effect != 0) return null;
+        for (ka.fn_.params, kb.fn_.params) |p, q| if (p.ty != q.ty or p.is_mut != q.is_mut) return null;
+        return t.get(.{ .fn_ = .{ .params = ka.fn_.params, .effects = ka.fn_.effects | kb.fn_.effects, .ret = ka.fn_.ret } });
+    }
+
+    /// Same signature as `ty`, allowing any effects while inferring a peer closure or function value.
+    pub fn fnHint(t: *Types, ty: Type) Type {
+        const k = t.kind(ty);
+        if (k != .fn_ or k.fn_.effects & any_effect != 0) return ty;
+        return t.get(.{ .fn_ = .{ .params = k.fn_.params, .effects = any_effect, .ret = k.fn_.ret } });
+    }
 };

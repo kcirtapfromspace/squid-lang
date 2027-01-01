@@ -10,7 +10,7 @@
 
 `--record` keeps what came out in records/. Leaves with 0 when all held, 1 when one broke, 2 when it cannot say.
 The judge is not written in the language that it judges."""
-import concurrent.futures as cf, datetime, hashlib, json, os, platform, re, shutil, subprocess, sys, tarfile, tempfile, time, tomllib
+import concurrent.futures as cf, datetime, hashlib, json, os, platform, re, shutil, signal, subprocess, sys, tarfile, tempfile, time, tomllib
 from pathlib import Path
 from planted import FAULTS, FIRST
 
@@ -26,11 +26,18 @@ def cases(name, root, squidc):
     """What each case of a check says: held, broken or unclear. A check that breaks off has said nothing about the rest."""
     env = dict(os.environ, SQUIDC=str(squidc), SQUID_TEST_JOBS="4")
     # A check that is asked for more cases than for every change, as before a release, may take its time.
-    try: p = subprocess.run([sys.executable, root / CLAIMS[name]["check"]], cwd=root, env=env, capture_output=True, text=True, timeout=7200 if os.environ.get("SQUID_CLAIMS_SIZE") == "release" else 900)
-    except subprocess.TimeoutExpired as t:
+    limit = 7200 if os.environ.get("SQUID_CLAIMS_SIZE") == "release" else 900
+    cmd = [sys.executable, root / CLAIMS[name]["check"]]
+    proc = subprocess.Popen(cmd, cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        out, err = proc.communicate(timeout=limit)
+        p = subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+    except subprocess.TimeoutExpired:
+        try: os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError: proc.kill()
+        out, err = proc.communicate()
         # What it said until then counts, and the rest is unclear.
-        text = lambda x: x.decode(errors="replace") if isinstance(x, bytes) else x or ""
-        p = subprocess.CompletedProcess(t.cmd, 124, text(t.stdout), text(t.stderr) + "\nthe check was not done in time")
+        p = subprocess.CompletedProcess(cmd, 124, out or "", (err or "") + "\nthe check was not done in time")
     if name == "kept":
         found = [{"case": f"{v}, {kind}", "outcome": "held", "count": int(n)} for v, a, b, c, _ in re.findall(r"^([\d.]+): (\d+) of \d+ programs, (\d+) of \d+ signatures, (-?\d+) of \d+ tests of the library, (\d+) exceptions", p.stdout, re.M) for kind, n in (("programs", a), ("signatures", b), ("tests of the library", c))]
         # Whoever writes an exception down has a reason. It is a break all the same.

@@ -15,7 +15,7 @@ pub fn JsonError.show(self: JsonError) !alloc -> str {
 extern fn _encode<T: Show>(x: T, pretty: bool) !alloc -> str from "squid"
 extern fn _decode<T>(text: str, mut out: Vec(T), mut message: str, mut path: str) !alloc -> i64 from "squid"
 
-/// Compact JSON. `.none` and non-finite numbers become null. Unsupported types give a diagnostic string.
+/// Compact JSON. `.none` and non-finite numbers become null (so nested `Option(Option(T))` cannot distinguish `.none` from `.some(.none)`). `HashSet` encodes as an array. Unsupported types give a diagnostic string.
 pub fn encode<T: Show>(x: T) !alloc -> str { _encode(x, false) }
 
 /// JSON indented by two spaces.
@@ -152,6 +152,21 @@ test "large floats stay floats" {
         assert_eq(v.as_i64(), .none)
         assert_eq(v.as_f64(), .some(x))
     }
+}
+
+test "hashset round trip" {
+    let empty: HashSet(i64) = HashSet.new()
+    assert_eq(encode(empty), "[]")
+    let empty_back: Result(HashSet(i64), JsonError) = decode("[]")
+    assert_eq(empty_back?, empty)
+    let words = HashSet.from(["one", "two", "one"])
+    assert_eq(encode(words), "[\"one\",\"two\"]")
+    let back: Result(HashSet(str), JsonError) = decode("[\"one\",\"two\",\"one\"]")
+    assert_eq(back?, words)
+    let bad: Result(HashSet(i64), JsonError) = decode("[1,\"oops\"]")
+    assert_eq(bad.error().unwrap().path, "[1]")
+    let wrong: Result(HashSet(i64), JsonError) = decode("{}")
+    assert(wrong.is_err())
 }
 
 test "deep values are freed" {

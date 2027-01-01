@@ -238,6 +238,11 @@ static bool json_option(const SqType *t) {
            !t->variants[1].n;
 }
 
+static bool json_set(const SqType *t) {
+    return t->kind == SQ_STRUCT && t->n == 1 && !strncmp(t->name, "HashSet(", 8) && !strcmp(t->fields[0].name, "_map") &&
+           t->fields[0].type->kind == SQ_MAP && t->fields[0].type->value->kind == SQ_BOOL;
+}
+
 static bool json_dynamic(const SqType *t) {
     if (t->kind != SQ_ENUM || t->n != 7 || strcmp(t->name, "Value")) return false;
     const char *names[] = {"null", "bool", "int", "float", "str", "list", "object"};
@@ -326,6 +331,30 @@ static bool json_struct(Json *j, int64_t i, void *p, const SqType *t) {
         return json_fail(j, "missing required field");
     }
     return true;
+}
+
+static bool json_read_set(Json *j, int64_t i, SqMap **out, const SqType *t) {
+    const SqType *key = t->elem, *value = t->value;
+    JsonToken *a = j->tokens;
+    int64_t n = a[i].count;
+    if (!n) return true;
+    char local[256];
+    void *elem = key->size <= sizeof local ? local : sq_alloc(key->size);
+    bool ok = true;
+    int64_t idx = 0;
+    for (int64_t k = i + 1; k < a[i].next; k = a[k].next, idx++) {
+        memset(elem, 0, key->size);
+        if (!json_read(j, k, elem, key)) {
+            sq_drop_as(key, elem);
+            ok = json_index_error(j, idx);
+            break;
+        }
+        int64_t at = sq_map_get_or_zero(out, elem, key, value, n);
+        *(bool *)sq_map_value(*out, at) = true;
+        sq_drop_as(key, elem);
+    }
+    if (elem != local) free(elem);
+    return ok;
 }
 
 static bool json_map(Json *j, int64_t i, SqMap **out, const SqType *t) {
@@ -514,6 +543,10 @@ static bool json_read(Json *j, int64_t i, void *p, const SqType *t) {
         if (c == '{') return json_map(j, i, p, t);
         break;
     case SQ_STRUCT:
+        if (json_set(t)) {
+            if (c == '[') return json_read_set(j, i, (SqMap **)((char *)p + t->fields[0].offset), t->fields[0].type);
+            break;
+        }
         if (c == '{') return json_struct(j, i, p, t);
         break;
     case SQ_ENUM: return json_enum(j, i, p, t, c);
@@ -641,10 +674,18 @@ static void json_write(JsonWriter *w, const void *p, const SqType *t, int depth)
         w->error = "nesting exceeds 200";
         return;
     }
-    bool array = t->kind == SQ_VEC || t->kind == SQ_ARRAY;
+    bool is_set = json_set(t);
+    bool array = t->kind == SQ_VEC || t->kind == SQ_ARRAY || is_set;
     json_char(w, array ? '[' : '{');
     int64_t count = 0;
-    if (array) {
+    if (is_set) {
+        const SqType *mt = t->fields[0].type;
+        SqMap *m = *(SqMap *const *)sq_field(p, t->fields);
+        for (int64_t i = 0; i < sq_map_len(m); i++) {
+            json_line(w, depth + 1, count++ != 0);
+            json_write(w, sq_map_key(m, i), mt->elem, depth + 1);
+        }
+    } else if (array) {
         const SqVec *v = t->kind == SQ_VEC ? *(SqVec *const *)p : NULL;
         const char *data = v ? v->data : p;
         int64_t n = v ? v->len : t->n;

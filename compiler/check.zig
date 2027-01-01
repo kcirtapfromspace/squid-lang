@@ -1611,8 +1611,12 @@ const Ctx = struct {
                 const out = c.list(*const Node, xs.len);
                 var elem = want_elem;
                 for (xs, out) |x, *o| {
-                    o.* = c.part(c.expect(x, elem));
-                    if ((elem == .hole or s.types.mentions(elem, .hole)) and o.*.ty != .never) elem = o.*.ty;
+                    const hint = if (want_elem == .hole and s.types.kind(elem) == .fn_) s.types.fnHint(elem) else elem;
+                    const raw = c.part(c.expr(x, hint));
+                    if (want_elem == .hole and raw.ty != .never) {
+                        if (elem == .hole or s.types.mentions(elem, .hole)) elem = raw.ty else if (s.types.joinFn(elem, raw.ty)) |joined| elem = joined;
+                    } else if ((elem == .hole or s.types.mentions(elem, .hole)) and raw.ty != .never) elem = raw.ty;
+                    o.* = c.fit(raw, elem);
                     if (o.*.ty == .unit) _ = c.fail("TYP_NO_VALUE", x.span, "there is no value here", .{});
                 }
                 for (out) |*o| o.* = c.settle(o.*, elem);
@@ -1662,10 +1666,23 @@ const Ctx = struct {
                 const partial = want == .hole or s.types.mentions(want, .hole);
                 // `if x { 0 } else { n }`: the 0 is what n is.
                 const first: ?*const Node = if (partial and needsContext(&.{ .kind = .{ .block = f.then }, .span = f.then.span }) and !needsContext(f.else_.?)) c.expr(f.else_.?, want) else null;
-                var then = c.block(f.then, if (first) |x| (if (x.ty != .never and x.ty != .err) x.ty else want) else want);
+                const then_hint = if (first) |x| (if (x.ty != .never and x.ty != .err) (if (want == .hole and s.types.kind(x.ty) == .fn_) s.types.fnHint(x.ty) else x.ty) else want) else want;
+                var then = c.block(f.then, then_hint);
                 c.pop();
-                const other = first orelse c.expect(f.else_.?, if (partial and then.ty != .never and then.ty != .err) then.ty else want);
-                var ty = if (then.ty == .never) other.ty else then.ty;
+                var ty = if (first) |x| (if (x.ty == .never) then.ty else if (want == .hole and then.ty != .never and then.ty != .err) (s.types.joinFn(x.ty, then.ty) orelse then.ty) else then.ty) else then.ty;
+                const other = if (first) |x| x else blk: {
+                    const else_want = if (partial and then.ty != .never and then.ty != .err) then.ty else want;
+                    if (want == .hole and s.types.kind(else_want) == .fn_) {
+                        const raw = c.expr(f.else_.?, s.types.fnHint(else_want));
+                        if (s.types.joinFn(else_want, raw.ty)) |joined| {
+                            ty = joined;
+                            break :blk raw;
+                        }
+                        break :blk c.fit(raw, else_want);
+                    }
+                    break :blk c.expect(f.else_.?, else_want);
+                };
+                if (then.ty == .never) ty = other.ty;
                 // The first branch may have been vague, such as `.none`.
                 if (partial and s.types.mentions(ty, .hole) and other.ty != .never) {
                     ty = other.ty;
@@ -1788,8 +1805,10 @@ const Ctx = struct {
                 if (x == null or (x.?.id != s.option and x.?.id != s.result)) return c.fail("TYP_OPERATOR", op_span, "`??` gives a default for an `Option` or a `Result`, not for {s}", .{s.show(a.ty)});
                 const inner = x.?.args[0];
                 // `a ?? b` where b may be missing too.
-                const other = c.expr(r, inner);
+                const hint = if (want == .hole and s.types.kind(inner) == .fn_) s.types.fnHint(inner) else inner;
+                const other = c.expr(r, hint);
                 if (other.ty == a.ty and other.ty != inner) return c.node(a.ty, span, .{ .coalesce = .{ .value = a, .other = other } });
+                if (want == .hole) if (s.types.joinFn(inner, other.ty)) |joined| return c.node(joined, span, .{ .coalesce = .{ .value = a, .other = other } });
                 return c.node(if (inner == .hole) other.ty else inner, span, .{ .coalesce = .{ .value = a, .other = c.fit(other, inner) } });
             },
             else => {},
@@ -1907,7 +1926,15 @@ const Ctx = struct {
             const pat = c.pattern(a.pattern, n.ty, .bind);
             if (s.diags.errors > before) wrong = true;
             const guard = if (a.guard) |g| c.expect(g, .bool_) else null;
-            const body = c.expect(a.body, if (partial and ty != .never) ty else want);
+            const arm_want = if (partial and ty != .never) ty else want;
+            const body = if (want == .hole and s.types.kind(arm_want) == .fn_) blk: {
+                const raw = c.expr(a.body, s.types.fnHint(arm_want));
+                if (s.types.joinFn(arm_want, raw.ty)) |joined| {
+                    ty = joined;
+                    break :blk raw;
+                }
+                break :blk c.fit(raw, arm_want);
+            } else c.expect(a.body, arm_want);
             c.pop();
             if (body.ty != .never) ends = false;
             if (body.ty == .err) failed = true;
@@ -2464,8 +2491,14 @@ const Ctx = struct {
             return c.bad(span);
         }
         var slots: [8]Type = @splat(.hole);
+        var pinned: [8]bool = @splat(false);
         const n = info.type_params.len;
-        if (receiver) |r| s.types.infer(info.params[0].ty, r.ty, slots[0..n]);
+        if (receiver) |r| {
+            s.types.infer(info.params[0].ty, r.ty, slots[0..n]);
+            for (0..n) |k| if (slots[k] != .hole) {
+                pinned[k] = true;
+            };
+        }
         for (c.given.items) |*g| if (std.meta.eql(g.span, span)) {
             // Only the types that the receiver does not tell.
             var open: usize = 0;
@@ -2473,8 +2506,9 @@ const Ctx = struct {
             g.used = true;
             if (g.types.len != open) return c.fail("TYP_ARITY", span, "`{s}` takes {d} type{s} here, not {d}", .{ info.full_name, open, if (open == 1) "" else "s", g.types.len });
             var next: usize = 0;
-            for (slots[0..n]) |*slot| if (slot.* == .hole) {
+            for (slots[0..n], 0..) |*slot, k| if (slot.* == .hole) {
                 slot.* = c.resolve(g.types[next]);
+                pinned[k] = true;
                 next += 1;
             };
         };
@@ -2482,12 +2516,30 @@ const Ctx = struct {
         if (receiver) |r| out[0] = .{ .node = r, .is_mut = info.params[0].is_mut };
         // First what has a type of its own, then the caller's wishes, then literals, then closures.
         for (0..3) |round| {
-            if (round == 1 and want != .hole and want != .err) s.types.infer(info.ret, want, slots[0..n]);
+            if (round == 1 and want != .hole and want != .err) {
+                s.types.infer(info.ret, want, slots[0..n]);
+                for (0..n) |k| if (slots[k] != .hole) {
+                    pinned[k] = true;
+                };
+            }
             for (args, info.params[skip..], out[skip..]) |a, p, *o| {
                 const turn: usize = if (n == 0) 0 else if (a.expr.kind == .lambda) 2 else if (needsContext(a.expr)) 1 else 0;
                 if (turn != round) continue;
-                o.* = c.argument(a, s.types.subst(p.ty, slots[0..n]), p.is_mut, p.name);
-                s.types.infer(p.ty, o.node.ty, slots[0..n]);
+                const wanted = s.types.subst(p.ty, slots[0..n]);
+                if (!p.is_mut and s.types.kind(p.ty) == .param and !pinned[s.types.kind(p.ty).param.index] and s.types.kind(wanted) == .fn_) {
+                    const slot_idx = s.types.kind(p.ty).param.index;
+                    var arg = c.argument(a, s.types.fnHint(wanted), false, p.name);
+                    if (s.types.joinFn(wanted, arg.node.ty)) |joined| {
+                        slots[slot_idx] = joined;
+                    } else arg.node = c.fit(arg.node, wanted);
+                    o.* = arg;
+                } else {
+                    o.* = c.argument(a, wanted, p.is_mut, p.name);
+                    s.types.infer(p.ty, o.node.ty, slots[0..n]);
+                    if (p.is_mut) for (0..n) |k| if (slots[k] != .hole) {
+                        pinned[k] = true;
+                    };
+                }
             }
         }
         for (out) |o| if (o.node.ty == .err) return c.bad(span);

@@ -7,7 +7,7 @@ sanitizers and the leak count, and must print what the model prints.
 
     tests/fuzz.py [COUNT] [FIRST_SEED]
 """
-import concurrent.futures as cf, os, pathlib, random, subprocess, sys, tempfile, threading
+import concurrent.futures as cf, os, pathlib, random, shutil, subprocess, sys, tempfile, threading
 
 HERE = pathlib.Path(__file__).resolve().parent
 SQUIDC = os.environ.get("SQUIDC", str(HERE.parent / "zig-out/bin/squidc"))
@@ -1323,8 +1323,6 @@ def one(seed, folder):
         if p.returncode: return f"seed {seed}: {path}\n{p.stdout[-1500:]}{p.stderr[-1500:]}"
     if ok:
         path.unlink()
-        for f in (pathlib.Path(folder) / "cache/build").glob(f"fuzz{seed}-*"):
-            subprocess.run(["rm", "-rf", str(f)])
         return trap
     at = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), min(len(got), len(want)))
     return f"seed {seed}: {path}\n  line {at}: got {got[at:at + 1]}, wanted {want[at:at + 1]}{' and a trap' if trap else ''}; exit {p.returncode}\n  {p.stderr[:1500]}"
@@ -1344,6 +1342,8 @@ def main():
             traps += r is True
             skipped += r is None
     size = lambda r: pathlib.Path(r.split()[2]).stat().st_size
+    if not bad:
+        shutil.rmtree(folder, ignore_errors=True)
     print("\n".join(sorted(worst, key=size)[:4]))
     print(f"{count - bad} of {count} programs agree with the model ({traps} end in the trap that it foresees, {skipped} too long to run)")
     sys.exit(bad > 0)
