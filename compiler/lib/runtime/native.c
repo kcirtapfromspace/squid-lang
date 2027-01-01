@@ -145,8 +145,50 @@ typedef struct {
     const char *start, *end, *name;
     size_t len;
     int lines;
-    bool small;
+    bool small, local;
+    unsigned parts;
+    int next;
 } NbFn;
+
+// Generated function instances have names f<decimal id>_<name>. These
+// identifiers occur literally, including when taken as values. Scan even
+// strings and comments: extra matches only keep an extra definition.
+static bool nb_instance(const char *p) {
+    return p[0] == 'f' && p[1] >= '0' && p[1] <= '9';
+}
+
+static unsigned nb_bucket(const char *p, unsigned n) {
+    unsigned id = 0;
+    for (p++; *p >= '0' && *p <= '9'; p++) id = id * 10 + (*p - '0');
+    return id % n;
+}
+
+typedef struct {
+    NbFn *fn;
+    int *bucket, *queue, count, n;
+} NbRefs;
+
+// Each newly reached body is queued once per part, including in cycles.
+static void nb_refs(NbRefs *r, const char *p, const char *end, unsigned parts) {
+    while (p < end && (p = memchr(p, 'f', end - p))) {
+        if (nb_instance(p)) {
+            for (int i = r->bucket[nb_bucket(p, r->n)]; i; i = r->fn[i - 1].next) {
+                NbFn *f = &r->fn[i - 1];
+                if ((f->parts & parts) == parts || f->len > (size_t)(end - p) || memcmp(p, f->name, f->len)) continue;
+                f->parts |= parts;
+                r->queue[r->count++] = i - 1;
+            }
+        }
+        p++;
+    }
+}
+
+static void nb_follow(NbRefs *r, unsigned parts) {
+    while (r->count) {
+        NbFn *f = &r->fn[r->queue[--r->count]];
+        nb_refs(r, f->start, f->end, parts);
+    }
+}
 enum { NB_MAX = 12 };
 typedef struct {
     NbText runtime, modules, head, part[NB_MAX];
@@ -234,10 +276,24 @@ static bool nb_split(NbBuild *b, NbPlan *plan, const char *code, bool release) {
         NB_PUT(first, types);
         return true;
     }
+    // Keep prototypes shared. In release builds give each part just the
+    // inline instances it can reach. Leave #line and dev layouts alone.
+    NbRefs refs = {fn, nb_alloc(b, n * sizeof(int)), nb_alloc(b, n * sizeof(int)), 0, n};
+    unsigned all = (1u << plan->count) - 1;
+    for (int i = 0; i < n; i++) {
+        NbFn *f = &fn[i];
+        if (release && f->small && nb_instance(f->name)) {
+            f->local = true;
+            unsigned k = nb_bucket(f->name, n);
+            f->next = refs.bucket[k];
+            refs.bucket[k] = i + 1;
+        }
+    }
     // Shared mutable constants live in part zero. Type descriptions and
     // literal sites are immutable and can stay local to each translation unit.
     for (const char *q = types + 1, *e; q < body; q = e) {
         e = nb_next(q);
+        bool prototype = false;
         if (NB_IS(q, "static ") && !NB_IS(q, "static const ") && !NB_IS(q, "static inline ")) {
             const char *paren = memchr(q, '(', e - q);
             if (!paren) {
@@ -245,6 +301,7 @@ static bool nb_split(NbBuild *b, NbPlan *plan, const char *code, bool release) {
                 nb_add(b, first, q + 7, e - q - 7);
             } else {
                 const char *name = nb_name(q, paren);
+                prototype = true;
                 bool small = false;
                 for (int i = 0; i < n; i++)
                     if (fn[i].small && fn[i].len == (size_t)(paren - name) && !memcmp(fn[i].name, name, fn[i].len)) {
@@ -256,17 +313,38 @@ static bool nb_split(NbBuild *b, NbPlan *plan, const char *code, bool release) {
             }
             q += 7;
         }
+        if (release && !prototype) nb_refs(&refs, q, e, all);
         nb_add(b, head, q, e - q);
     }
     int part = 0, used = 0;
     for (int i = 0; i < n; i++) {
         NbFn f = fn[i];
         if (!f.small && part + 1 < plan->count && used >= (part + 1) * lines / plan->count) part++;
+        if (f.local) continue;
+        if (release && f.small) nb_refs(&refs, f.start, f.end, all);
         NbText *t = f.small ? head : &plan->part[part];
         const char *prefix = f.small ? "static inline " : "SQ_DEF ";
         NB_PUT(t, prefix);
         nb_add(b, t, f.start + 7, f.end - f.start - 7);
         if (!f.small) used += f.lines;
+    }
+    if (release) {
+        nb_follow(&refs, all);
+        // The final trace table contains every symbol as a string.
+        const char *trace = strstr(p, "\nconst SqTraceName sq_trace_names[] = {");
+        for (int j = 0; j < plan->count; j++) {
+            NbText *t = &plan->part[j];
+            unsigned bit = 1u << j;
+            if (!j) nb_refs(&refs, p, trace ? trace : p + strlen(p), bit);
+            if (t->n) nb_refs(&refs, t->s, t->s + t->n, bit);
+            nb_follow(&refs, bit);
+            for (int i = 0; i < n; i++) {
+                NbFn *f = &fn[i];
+                if (!(f->parts & bit)) continue;
+                NB_PUT(t, "static inline ");
+                nb_add(b, t, f->start + 7, f->end - f->start - 7);
+            }
+        }
     }
     NB_PUT(first, p);
     return true;

@@ -21730,3 +21730,11 @@ The held-out filter loop shifted each index, added it to a base, then loaded a w
 A checked result can go straight to its register because it is undefined on the failing edge. Multiply must compute the high half before overwriting either operand. The machine test now exercises overlapping operands, a reused address and a stride differing from the access width. Explicit SQUIDC_SELF takes precedence over the sibling worktree.
 
 On Apple M5 Max, five paired forced-native samples after subtracting zero-work runs gave 21.2% fewer instructions for filter and 19.6% fewer for heat. The four other loops also improved. See bench/native_loops/run.py. These are instruction counts on one Mac.
+
+## squid-r2-incremental · 2027-01-01
+
+### Codex design and checks
+
+Changing the guide error message in self rebuilt twelve program objects. Its small function lived in the common header, so every part depended on the text of the message. Keep the prototypes there. Give each release part the inline function instances it reaches, including those called by other small functions. Scan the generated names literally, even in comments and strings, except for the final table of trace names. Follow shared helper references in every part. Keep the existing keys over the actual C bytes and leave development and profile builds alone.
+
+The guide edit now rebuilds one program object, a change to fatal rebuilds five, and a change to the layout of Pos still rebuilds twelve. tests/incremental.py compares the ordered object keys and bytes and the program's behavior with a clean build. It also covers recursive helpers, changes to flags and compiler, failed compiles and links and competing builders. bench/incremental.py times through linking. Independent review and regeneration of the two native version stamps remain for integration.
