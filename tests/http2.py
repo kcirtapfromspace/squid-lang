@@ -268,6 +268,23 @@ class Client:
     def counts(self): return tuple(int(x) for x in self.get("/count")[2].split())
 
 
+class Visitor(Client):
+    """Somebody who asks now and then. The server lets go of whoever is silent for `idle`, a second here, and then this one comes back. Any other goodbye counts."""
+    def __init__(self, port):
+        super().__init__(port)
+        self.port, self.last = port, time.monotonic()
+
+    def get(self, *args, **more):
+        try: got = super().get(*args, **more)
+        except (Gone, ConnectionError):
+            if time.monotonic() - self.last < 1 or self.goodbye not in (None, NO_ERROR): raise
+            self.s.close()
+            self.__init__(self.port)
+            got = super().get(*args, **more)
+        self.last = time.monotonic()
+        return got
+
+
 def until(what, seconds=5):
     """Waits until it is so."""
     end = time.monotonic() + seconds * STRETCH
@@ -682,7 +699,7 @@ def attacks(binary):
                 while True: c.step()
             return i, c.goodbye
 
-    with https.running(binary, 2) as (p, port), Client(port) as other:
+    with https.running(binary, 2) as (p, port), Visitor(port) as other:
         other.get("/")
         asked = ask("/sleep?s=0.001")
         runs = other.counts()[0]

@@ -20766,3 +20766,8 @@ would have said 14 of 14.
 every other outcome of its case, a missing `squidc` was left out in silence, and equal mistakes were counted again above 500. All are repaired. It refused to write faults for this claim ("possible cybersecurity risk"), so a Claude that had not seen the check wrote both lots.
 
 **Left open**: in a trap inside of the library, the line of the program that called is missing; there is only the function. `deadlock`, `lost-update`, `rounded-id`, `shift-loses-bit` and `circle` still go on. A new lot of blind faults for every release.
+
+## Round 42: a second is not long, 2027-01-01
+
+The release 0.0.3 was held up by `http2` on one of GitHub's machines: while the server was attacked, it said goodbye to the other client, which had done nothing wrong, with the code for "no error". The server was right. The one in this test lets go of whoever is silent for a second, and the other client is silent while an attack runs. Here the longest takes 0.17 s, and there it took more than one. In a container with a quarter of a
+processor the test fails each time, with the same message, and so it could be repaired and not only repeated: the other client comes back if it was silent for more than a second and the goodbye was a polite one. Everything else still counts.
