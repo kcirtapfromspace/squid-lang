@@ -43,3 +43,19 @@ fn main() !io !alloc {
     b.entry(1, 0) += 1 //~ MUT_NOT_A_PLACE
     print("${m} ${b.entry(1, 0)}")
 }
+
+trait Ledger {
+    fn entry(self, key: i64, fallback: i64) -> i64
+}
+
+impl Ledger for HashMap(i64, bool) {
+    fn entry(self, key: i64, fallback: i64) -> i64 { key + fallback }
+}
+
+// A method of that name which a trait gave the map is a call, not a place. Types written at the call are checked.
+fn own(mut m: HashMap(i64, bool), mut n: HashMap(i64, i64)) !alloc -> i64 {
+    m.entry(1, 0) += 1 //~ MUT_NOT_A_PLACE
+    n.entry<NoSuchType>(1, 0) += 1 //~ TYP_ARITY
+    n.entry<i64, i64>(1, 0) += 1 //~ TYP_ARITY
+    n.entry<NoSuchType>(1, 0) //~ TYP_ARITY
+}

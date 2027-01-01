@@ -1018,7 +1018,7 @@ enum Place {
     item(Place, i64, i64, tree.Span)
     /// map, key
     entry(Place, i64, i64, tree.Span)
-    /// `m.entry(key, start)`: map, key. The key is there once it is read or written.
+    /// `m.entry(key, start)`: map, key. Reading it makes the entry: the map is another one after.
     made(Place, i64, i64)
     /// What a lock guards, and what else has no name here.
     elsewhere(i64)
@@ -1070,9 +1070,13 @@ fn Walk.read(mut self, p: Place) !alloc -> i64 {
             self.check(self.has(m, k), span, "the key may be missing", false)
             self.nothing(ty)
         }
-        .made(q, _, ty) => {
-            // What lies there is the old value or `start`: not known. The write that follows says what became of the map.
+        .made(q, k, ty) => {
+            // The entry is made here, where the program takes the address, whether anything is written after or not.
+            // What lies there is the old value or `start`: not known.
             let _ = self.read(q)
+            let new = self.t.unknown("…", .other)
+            self.write(q, new)
+            self.fact(self.has(new, k))
             self.nothing(ty)
         }
         .elsewhere(ty) => self.nothing(ty)

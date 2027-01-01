@@ -1,0 +1,29 @@
+// A map that a trait of the program gave a method `entry` means that one, as it did before maps had one of their own.
+trait Ledger {
+    fn entry(self, key: i64, fallback: i64) -> i64
+}
+
+trait Named {
+    fn entry(self, key: str) !alloc -> str
+}
+
+impl Ledger for HashMap(i64, i64) {
+    fn entry(self, key: i64, fallback: i64) -> i64 { (self.get(key) ?? fallback) + 42 }
+}
+
+impl Named for HashMap(str, str) {
+    fn entry(self, key: str) !alloc -> str { "<${self.get(key) ?? "?"}>" }
+}
+
+fn through<T: Ledger>(x: T) -> i64 { x.entry(2, 1) }
+
+fn main() !io !alloc {
+    let ledger: HashMap(i64, i64) = HashMap.new()
+    print("${ledger.entry(1, 0)} ${ledger.len()} ${through(ledger)}")
+    let names: HashMap(str, str) = HashMap.new()
+    print("${names.entry("a")} ${names.len()}")
+    // A map of another type has no such trait, and there it is the map's own.
+    let other: HashMap(str, i64) = HashMap.new()
+    other.entry("a", 0) += 1
+    print("${other} ${other.entry("b", 7)}")
+}

@@ -22,6 +22,7 @@ struct Pair { xs: [i64;2] }
 const END = 2
 fn P.reset(mut self: P) { self.x = 0 }
 fn change(mut x: i64) { x = 2 }
+fn idle(mut x: i64) { }
 fn climb(mut x: i64, n: i64) {
     x = 2
     if n > 0 { climb(mut x, n - 1) }
@@ -151,7 +152,11 @@ BAD = [
     (KEY, "", "missing mut argument", "fn missing() !alloc { let m: HashMap(i64, i64) = HashMap.new(); change(mut m[0]); let _ = m.len() }"),
     (KEY, "", "compound assignment reads", "fn compound() !alloc { let m: HashMap(i64, i64) = HashMap.new(); m[0] += 1; let _ = m.len() }"),
     (KEY, "", "entry makes one key only", "fn other_key() !alloc { let m: HashMap(i64, i64) = HashMap.new(); m.entry(1, 0) += 1; let _ = m[2] }"),
-    (POST, "", "entry changes the length", "fn grown() !alloc -> i64 ensures result == 0 { let m: HashMap(i64, i64) = HashMap.new(); m.entry(1, 0) += 1; m.len() }"),
+    (POST, "HashMap.new()", "entry changes the length", "fn grown(m0: HashMap(i64, i64)) !alloc -> i64 requires m0.len() == 0 ensures result == 0 { let m = m0; m.entry(1, 0) += 1; m.len() }"),
+    (POST, "HashMap.new()", "entry is made though nothing is written", "fn reserved(m0: HashMap(i64, Vec(i64))) !alloc -> i64 requires m0.len() == 0 ensures result == 0 { let m = m0; m.entry(1, []).reserve(1); m.len() }"),
+    (POST, "HashMap.new()", "entry is made though the function leaves it alone", "fn lent(m0: HashMap(i64, i64)) !alloc -> i64 requires m0.len() == 0 ensures result == 0 { let m = m0; idle(mut m.entry(1, 0)); m.len() }"),
+    (POST, "HashMap.new()", "entry is made by a read", "fn looked(m0: HashMap(i64, i64)) !alloc -> i64 requires m0.len() == 0 ensures result == 0 { let m = m0; let _ = m.entry(1, 0); m.len() }"),
+    (POST, "HashMap.new()", "the right side sees the map before the entry", "fn before_entry(m0: HashMap(i64, i64)) !alloc -> i64 requires !m0.contains(1) ensures result == 1 { let m = m0; m.entry(1, 0) += if m.contains(1) { 1 } else { 100 }; m[1] }"),
     (POST, "", "entry gives what is there, not its start", "fn kept() !alloc -> i64 ensures result == 0 { let m: HashMap(i64, i64) = HashMap.new(); m[1] = 5; m.entry(1, 0) }"),
     (INDEX, "", "remove at length", "fn remove() !alloc { let v = [1]; let _ = v.remove(1) }"),
     (INDEX, "", "swap second index", "fn swap() !alloc { let v = [1]; v.swap(0, 1); let _ = v.len() }"),
