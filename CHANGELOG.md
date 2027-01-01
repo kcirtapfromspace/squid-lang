@@ -12,6 +12,7 @@ curl -fsSL https://squid-lang.org/install.sh | sh
 ## 0.0.3 (2027-01-01)
 
 - **Releases are counted from now on**: this one is 0.0.3, the third, and the next will be 0.0.4. 0.2.0 and 0.2.1 keep their names, and this one is newer than both. A number says which came later, and no longer looks as if it said how finished Squid is. The promise below holds as before.
+- **A new home.** The repository is `github.com/bilateralco/squid-lang` and its trunk is `main`, so `git clone` needs no `-b v1`. The old address forwards. The website has a repository of its own, `bilateralco/squid-lang.org`, and its page of changes is `squid-lang.org/changelog/`.
 - **`squidc run` and `squidc test` start at once.** They make machine code by themselves, for ARM and Intel, on macOS and Linux. A program of one line runs 0.01 s after an edit instead of 0.16 s, and the whole compiler, 26,000 lines, after 0.23 s instead of 3.
   Such a program takes about 1.7 times as long as the test build by C before it. `squidc build` still makes the fast one. What our machine code cannot do goes by way of C as before; `SQUID_NATIVE=no` sends everything there.
 - **No C compiler to install.** The installer fetches one, LLVM as the Zig project builds it (50 MB, from ziglang.org), and `squidc` uses it for every program that needs no library of the system. `SQUID_CC` and `CC` still come first.
@@ -52,6 +53,7 @@ curl -fsSL https://squid-lang.org/install.sh | sh
 - Fixed: an answer of `http.stream` with the status 205 could have a body.
 - Fixed: the compiler stopped with a trap of its own, and no explanation, when a closure changed a part of something from outside, as in `each(|x| { xs[0] = x })`. It says now that a closure holds a copy. 0.2.1 has this fault.
 - Fixed: a program with 500 warnings could be refused with "4 errors" and none of them shown. Warnings and errors have a limit each.
+- Fixed: with Node.js 20 or 22 as the WebAssembly runtime (where wasmtime is not installed), `squidc run --target wasm` and `squidc test --target wasm` could end with a segmentation fault of Node once the program had taken some tens of megabytes of memory.
 - `--sanitize` builds faster where C compilers were slow with long functions: 6 seconds instead of 40 for one of our tests, with Clang on Linux. The reports name the same functions and lines.
 
 ## 0.2.1 (2026-12-31)

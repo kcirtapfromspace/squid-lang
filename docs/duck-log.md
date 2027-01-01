@@ -20771,3 +20771,70 @@ every other outcome of its case, a missing `squidc` was left out in silence, and
 
 The release 0.0.3 was held up by `http2` on one of GitHub's machines: while the server was attacked, it said goodbye to the other client, which had done nothing wrong, with the code for "no error". The server was right. The one in this test lets go of whoever is silent for a second, and the other client is silent while an attack runs. Here the longest takes 0.17 s, and there it took more than one. In a container with a quarter of a
 processor the test fails each time, with the same message, and so it could be repaired and not only repeated: the other client comes back if it was silent for more than a second and the goodbye was a polite one. Everything else still counts.
+
+## Round 43: the collector that started inside a shortcut, 2027-01-01
+
+The release was held up once more, by `std/toml failed (exit -11)` in the suite `wasm` on GitHub's ARM machine, with no output. That machine has Node 22.24.0 and no wasmtime, so `squidc` had replaced itself with `node`, and Node itself had died of SIGSEGV. The line in both compilers said that Node 20 and 22 "often crash at the end when their garbage collector uses threads", and `--single-threaded-gc` was the answer to that. It was an answer to a symptom.
+
+**The cause.** Node binds the functions of WASI as "fast API" functions of V8: WebAssembly calls `fd_write` and the others directly, with no frame in between that says a call into C++ begins here. `uvwasi_fd_write` takes memory through Node's allocator, which tells V8 how much, and V8 may answer with a garbage collection right there when one is due. One becomes due as the memory of the program grows: a program that reached 42 MB had one, a program that reached 25 MB had none, and the toml test, which takes 393 MB under the sanitizer, has 120. V8 12.4 (Node 22) then walks the stack, takes whoever made the fast call for optimized JavaScript, looks for its code on the JavaScript heap and reads WebAssembly code as an object. The ten core files of the first session end at that place (`InnerPointerToCodeCache::GetCacheEntry`, called by `CommonFrame::IterateTurbofanOptimizedFrame`). In the one that was opened again the collection was started by `uvwasi_fd_write` in `FastCallback`, and the address being looked up is the return address of the call to `FastCallback`. A collection that starts anywhere else, at a growth of the memory for instance, does no harm, which is why it looked like luck: the toml test writes 14 times and grows far more often.
+
+Node 20.20 has the same shortcut and fails in another way: the program runs to its end, all 20,000 lines and `done`, and Node then dies in JavaScript (one backtrace: `Builtins_KeyedLoadIC_Megamorphic` under the interpreter). That is the crash "at the end" of the old comment. What the collector does to the stack there was not looked at.
+
+**What was tried**, on Node 22.24.0, arm64 Linux, with a program that takes 80 MB at once and then writes 20,000 lines to standard error (`press`), 60 runs each, with today's flags and one more:
+
+| Flag added | Bad runs of 60 |
+|---|---|
+| none | 60 |
+| `--no-wasm-code-gc` | 60 |
+| `--no-wasm-tier-up`, `--liftoff-only`, `--no-liftoff`, `--no-wasm-dynamic-tiering` | 60 each |
+| `--single-threaded` | 60 |
+| `--no-wasm-to-js-generic-wrapper` | 60 |
+| `--no-allow-allocation-in-fast-api-call` | 60, and V8 says why: `Check failed: ... !isolate()->InFastCCall()` |
+| `--no-incremental-marking` | 0, but only because the collection then comes at the growth itself in this program |
+| `--no-turbo-fast-api-calls` | 0 |
+
+The guess that went into the task, that code of WebAssembly was replaced or freed under a running frame, was wrong: no flag about tiers or code changes anything.
+
+**The repair** is `--no-turbo-fast-api-calls` on the command line for node, in both compilers. With it no fast callback of WASI is entered at all. Counted with breakpoints on all of them: the toml test enters them 46 times before, which is every call of WASI that it makes, and 0 times after. A program that does nothing but call WASI, 2.2 million times, takes 0.21 s instead of 0.19.
+
+| Node, on arm64 Linux where nothing else is said | Program | Bad before | Bad after |
+|---|---|---|---|
+| 22.24.0 | `press` | 60 of 60 | 0 of 2,000 |
+| 22.24.0 | the toml test | 1 of 3,300 | 0 of 6,000 |
+| 22.24.0 | `grow` (3,000 strings of 40 kB) | 0 of 3,300 | 0 of 3,000 |
+| 20.20.2 | `press` | 60 of 60 | 0 of 1,000 |
+| 20.20.2 | `grow` | 66 of 120 | 0 of 1,000 |
+| 20.20.2 | the toml test | 0 of 120 | 0 of 300 |
+| 20.20.2, collector with threads | the toml test, `grow` | 59 and 64 of 120 | 0 and 0 of 120 |
+| 22.24.0, x64 under emulation | `press` | 20 of 20 | 0 of 20 |
+| 24.24.0 and 26.15.1 | `press` | 0 of 60 | 0 of 60 |
+| 24.24.0 and 26.15.1 | the toml test, `grow` | 0 of 200 each | 0 of 200 each |
+| 22.24.0, macOS on ARM | `press` | 20 of 20 | 0 of 20 |
+
+For the toml test on Node 22 the old rate is one in 3,300 here, so 6,000 good runs say little by themselves; to see twenty failures' worth would take 66,000. What carries the claim is the count of fast calls and the programs in which the fault was frequent. On Node 20 the flag alone also ends the crash that the collector on one thread was brought in for. That flag stays all the same: without it the same 120 runs took three to four times as long on Node 20, one after the other on the same machine (the toml test 84 s against 25 s, `grow` 25 s against 7 s). With the repair and without that flag there was no bad run either: 300 each of `press`, `grow` and the toml test on Node 22, 300 each of `press` and `grow` on Node 20.
+
+Node 18.20.8 knows the flag as well, and cannot run our loader at all (`wasi.getImportObject is not a function`), before as after.
+
+**The test** in `tests/wasm.py` is `press` by way of `squidc run --target wasm`: exit 0, `done`, and 20,000 lines on standard error. With the compiler of before it fails on Node 22.24 (20 of 20 runs, exit -11 after about 105 lines), with this one in 0 of 200, and with the compiler written in Squid in 0 of 50. It can fail only where Node 20 or 22 runs the programs, as on GitHub's ARM machine today. With wasmtime, or with Node 24 and later, it passes whatever the flags are.
+
+**Codex** read the commit five times. It found nothing to change in the code: the flags are the same in both compilers, and nothing else in the repository starts Node with its WASI. Twice it said that the comments promised when V8 starts a collection, which nobody can; they say "can" now. It asked for more of standard error in the message of the test, which went from 40 characters to 200. It did not run the suite and did not see the fault itself. After that a measurement showed that our own number was wrong as well: we had written that a collection is due after 64 MB of growth, and 42 MB reached in steps are enough (40 bad runs of 40; at 25 MB, 0 of 40). The comments give no number any more. They had also said of Node 20 what was only seen on Node 22, and now say of each what it does. Codex found nothing in the last form.
+
+**Left open**: `tests/self.py all` does not run the suite `wasm`, so nothing on GitHub starts Node through the compiler written in Squid; it was done by hand here. The suite `wasm` has limits that a slow machine meets before it meets a fault. In the Linux container it passed once, and then stopped three times while the Mac under it had a load of 50 to 130 from other work, each time as a Python traceback and not as a line of the suite: twice at the case with `channel.sq`, which gives `squidc run` 20 seconds including the build (13 to 19 s there, with Zig on a folder shared from the Mac; 7 s with Zig on the container's own disk; 0.4 s for the case once it is built), and once at the 100 random programs of `fuzz.py`, which have ten minutes and were at the eightieth. Run alone there, they took 755 s and all 100 agreed, as did the 100 of `flow.py` in 214 s. `squidc build` cannot take the build out of the 20 seconds, as it fills another place in the cache than `squidc run`. And on this Mac, with Node 26, the toml test takes 1.8 s, of which 1.6 s is the system's, against 0.34 s on Linux.
+
+## Round 44: a new home, a trunk called main, and a page of changes, 2027-01-01
+
+The owner moved the repository to the organisation `bilateralco`, and asked for the current release on `main`, a changelog on squid-lang.org, and the website in a repository of its own.
+
+**The address.** The old one stood in 44 files, 54 times: clone commands, the installer, the links of the site, the commands that check a release. GitHub forwards the old address, and the installer of 0.2.1 still finds its files through it.
+
+**The trunk.** `main` held the first Squid, so every link and every clone command had to name `v1`. `main` went forward to the tip of `v1` (aba4ed9), which needed no merge, and PR #4 has `main` as its base. Links, the book and the workflows name `main`; `ci` runs on a push to `main` and on pull requests. The branch `v1` stays for now as the older name, and the tag `v0` keeps the first Squid.
+
+**The page.** `/changelog/` is made from `CHANGELOG.md`, which stays the one place where changes are written down. A release is a heading with its number and nothing else, so `/changelog/#0.0.3` leads to it; under it stand the date and the way to its files on GitHub. For that `slug` keeps dots, which no other heading of the site has. `/changes/`, `/releases/` and `/release/` answer 308 to the new address. The front page, the readme, the head of the changelog and the title of a release call Squid an early alpha.
+
+**The website** is `bilateralco/squid-lang.org`, with the history of `site/` (59 commits, by `git subtree split`) and this repository as the submodule `squid/`, at the commit that the site is built from. The workflow `site` went with it, so that one place publishes the image. `site/` itself is still here. Its 39 files, 8,095 lines, are what `tests/self.py` compares the two compilers on, next to the examples and the tests, and `tests/libs_media.py` takes four of its modules to make a font. Taking the folder out is a change of its own, with a decision about those two.
+
+**Codex** read the first two commits and found three things; all were right. The new notes of a release had a colon and a space in a plain YAML value, so `release.yml` did not parse: the tag would have made no draft. `/changes/index.html` led nowhere. And the path filter of `site.yml` lacked `tools/install.sh`, which ended with the workflow. Our own test then caught the repair of the second: cut without its slash, `index.html` made `/changesindex.html` an older address of the changelog.
+
+A test of the site that no workflow runs, `site/tests/live.py`, had been wrong since `/try/` started a program of its own: it expected `script-src 'none'` there. It is repaired in the new repository, and not in the copy here.
+
+**Left open**: `site/` here, as said. The cluster still names the image of the old owner. Nothing of this is deployed.
