@@ -32,6 +32,7 @@ static void tls_cleanup(CURL *c) {
 /// `curl_easy_perform`, but it can be stopped. The connections belong to `m`. On success `c` stays in it.
 static CURLcode tls_perform(CURL *c, CURLM *m) {
     CURLcode rc = CURLE_FAILED_INIT;
+    sq_settle();
     if (!curl_multi_add_handle(m, c)) {
         for (;;) {
             if (sq_stopping()) {
@@ -60,6 +61,7 @@ static CURLcode tls_perform(CURL *c, CURLM *m) {
 }
 /// For a connection that stays open.
 static CURLcode tls_open(CURL *c) {
+    sq_settle();
     if (!sq_group) return curl_easy_perform(c);
     CURLM *m = curl_multi_init();
     if (!m) return CURLE_OUT_OF_MEMORY;

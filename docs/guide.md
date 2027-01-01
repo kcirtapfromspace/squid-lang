@@ -290,6 +290,13 @@ A finished program can do only what its `main` says, C code included: the kernel
 | `explore` | goes through every order of events: broken rules, deadlocks, states with no way to a goal |
 | `--target wasm`, `--target web` | WASI command, or ES module (`app.wasm`, `app.js`, `app.d.ts`) exporting the main file's `pub fn`s |
 
+What `print` and `write` say is sent at once, into a pipe or a file as to a terminal, so the log of a service shows
+each line as it comes. A program that prints more than a hundred lines a second gathers the rest: those go out with a
+line a hundredth of a second later, before the program waits for anything (a sleep, standard input, the network, a
+lock, a thread, another program, a pipe with a name), and when it ends, also by a trap or `proc.exit`. `io.flush()`
+sends them now; it is for a long calculation or a call into C after many lines, and after `io.write_bytes`, which
+gathers until then or until the program waits.
+
 With `import "std/net"`, `net.connect_tls("example.org", 443, 5.0, net.Tls {})?` gives the same
 `Conn` as `net.connect`. The five seconds include the handshake. Use `set_timeout` for reads and writes.
 One thread can read while another writes. The client checks the certificate chain and the server name.

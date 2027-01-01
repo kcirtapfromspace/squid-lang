@@ -182,9 +182,9 @@ static SqVec *sqx_ws__random(int64_t n) {
     char b[16];
     return n <= 16 && sq_random(b, (size_t)n) ? sq_bytes_new(b, n) : NULL;
 }
-static void sqx_ws__read_lock(SqHandle *h) { pthread_mutex_lock(&((WsConn *)h)->read_lock); }
+static void sqx_ws__read_lock(SqHandle *h) { sq_lock_settled(&((WsConn *)h)->read_lock); }
 static void sqx_ws__read_unlock(SqHandle *h) { pthread_mutex_unlock(&((WsConn *)h)->read_lock); }
-static void sqx_ws__write_lock(SqHandle *h) { pthread_mutex_lock(&((WsConn *)h)->write_lock); }
+static void sqx_ws__write_lock(SqHandle *h) { sq_lock_settled(&((WsConn *)h)->write_lock); }
 static void sqx_ws__shutdown(SqHandle *h) { ws_conn_shutdown((WsConn *)h); }
 /// The handshake is over, and its time limit.
 static void sqx_ws__connected(SqHandle *h) {
@@ -346,10 +346,16 @@ static int ws_poll_ms(int64_t ms) { return ms > INT_MAX ? INT_MAX : ms < 0 ? 0 :
 static bool ws_write_bytes(WsConn *c, const char *data, int64_t len, SqStr *err) {
     int unsent = -1, idle = 0;
     int64_t moved = 0;
+    bool settled = false;
     for (int64_t i = 0; i < len;) {
         int64_t n = ws_send_some(c, data + i, len - i, err);
         if (n < 0) return false;
         i += n;
+        // Once: the other side takes nothing now, and what was printed must not wait for it.
+        if (!n && !settled) {
+            sq_settle();
+            settled = true;
+        }
         if (n) {
             unsent = -1;
             idle = 0;
@@ -466,7 +472,7 @@ static bool sqx_ws__send_close(SqHandle *h, SqVec *frame, SqStr *err) {
     WsConn *c = (void *)h;
     bool first = ws_owe(c, WS_CLOSE, frame->data, frame->len);
     // If it was not the first, that one may still wait behind a message.
-    pthread_mutex_lock(&c->write_lock);
+    sq_lock_settled(&c->write_lock);
     int r = ws_pay(c, true, err);
     bool ok = c->close_out;
     if (!ok && r >= 0) ws_set_err(err, "connection closed"); // `receive` has tried it, in vain.
@@ -554,6 +560,7 @@ static bool ws_close_over(WsConn *c, int64_t now, bool full, int64_t *next) {
 /// Returns: 0 = got bytes, 1 = EOF, 2 = timeout, 5 = ping dead, -1 = error.
 static int64_t sqx_ws__raw_fill(SqHandle *h, SqStr *err) {
     WsConn *c = (void *)h;
+    bool settled = false;
     for (;;) {
         if (c->cut) return 1;
         if (c->server_stopping && !c->stop_notified) {
@@ -644,6 +651,9 @@ static int64_t sqx_ws__raw_fill(SqHandle *h, SqStr *err) {
 
         struct pollfd fds[2] = {{c->fd, POLLIN | (full ? POLLOUT : 0), 0}, {c->stop_fd, POLLIN, 0}};
         int r;
+        // Once: nothing has come, and what was printed must not wait for it.
+        if (!settled) sq_settle();
+        settled = true;
         do r = poll(fds, c->stop_fd >= 0 && !c->stop_notified ? 2 : 1, sq_slice(ws_poll_ms(until - now)));
         while (r < 0 && errno == EINTR);
         if (r < 0) {
@@ -657,7 +667,7 @@ static int64_t sqx_ws__raw_fill(SqHandle *h, SqStr *err) {
 static void sqx_ws__linger(SqHandle *h, bool reading) {
     WsConn *c = (void *)h;
     // The Close may still be owed, or wait behind the message of another thread.
-    pthread_mutex_lock(&c->write_lock);
+    sq_lock_settled(&c->write_lock);
     bool sent = !c->closed && !c->cut && ws_pay(c, true, NULL) >= 0;
     if (sent) {
         pthread_mutex_lock(&c->io_lock);
@@ -669,6 +679,7 @@ static void sqx_ws__linger(SqHandle *h, bool reading) {
     pthread_mutex_unlock(&c->write_lock);
     if (sent && !c->close_received && (reading || !pthread_mutex_trylock(&c->read_lock))) {
         char rest[8192];
+        sq_settle(); // Up to two seconds for the other side's Close.
         for (int64_t now, until = ws_now() + 2000; !c->cut && !sq_stopping() && (now = ws_now()) < until;) {
             int64_t n = ws_receive_some(c, rest, sizeof rest, NULL);
             if (n == 0 || n == -2) break;

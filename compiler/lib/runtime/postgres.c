@@ -131,6 +131,7 @@ static bool pg_cond_wait(pthread_cond_t *c, pthread_mutex_t *lock, double until)
 /// Polls `fd` for `events` until monotonic deadline `until` (`INFINITY` for no limit).
 /// Returns 1 when ready, 0 on timeout, -1 on poll error.
 static int pg_poll_fd(int fd, short events, double until, short *revents) {
+    sq_settle();
     for (;;) {
         int ms = -1;
         if (!isinf(until)) {
@@ -564,6 +565,7 @@ static PGconn *pg_dial_plainly(const char *url, const char *address, double unti
     const char *kws[] = {"fallback_application_name", "keepalives_idle", "keepalives_interval", "keepalives_count",
                          "tcp_user_timeout",          "dbname",          "client_encoding",     address ? "hostaddr" : NULL, NULL};
     const char *vals[] = {"squid", "30", "10", "3", "60000", url, "UTF8", address, NULL};
+    sq_settle(); // It may look a name up before it returns.
     PGconn *c = PQconnectStartParams(kws, vals, 1);
     if (!c) { pg_set_err(code, msg, "", "out of memory"); return NULL; }
     const char *err = NULL;
@@ -713,6 +715,7 @@ static void pg_return(PgPool *p, PgConn *slot, bool healthy) {
 
 static bool pg_borrow(PgPool *p, PgConn **out, bool *is_fresh, SqStr *code, SqStr *msg) {
     double until = sq_seconds() + p->wait;
+    bool settled = false;
     pthread_mutex_lock(&p->lock);
     for (;;) {
         if (p->idle) {
@@ -747,6 +750,14 @@ static bool pg_borrow(PgPool *p, PgConn **out, bool *is_fresh, SqStr *code, SqSt
             *out = slot;
             *is_fresh = true;
             return true;
+        }
+        // All connections are out. What was printed does not wait for one; once, and without the lock.
+        if (!settled && atomic_load_explicit(&sq_out.held, memory_order_relaxed)) {
+            settled = true;
+            pthread_mutex_unlock(&p->lock);
+            sq_out_send();
+            pthread_mutex_lock(&p->lock);
+            continue;
         }
         if (!pg_cond_wait(&p->avail, &p->lock, until)) goto timed_out;
     }
@@ -1736,11 +1747,20 @@ static int64_t sqx_postgres__next(SqHandle *h, double seconds, SqStr *payload, S
     if (isnan(seconds) || seconds < 0) { pg_set_err(code, msg, "", "seconds must be non-negative"); return -1; }
     double until = isinf(seconds) ? INFINITY : sq_seconds() + seconds;
     PgListener *l = (PgListener *)h;
-    bool polled = false;
+    bool polled = false, settled = false;
     int64_t ret = 0;
     pthread_mutex_lock(&l->lock);
     for (;;) {
         if (l->polling) {
+            // Another thread waits for the server with this listener. What was printed does not wait with us;
+            // once, and without the lock.
+            if (!settled && until > sq_seconds() && atomic_load_explicit(&sq_out.held, memory_order_relaxed)) {
+                settled = true;
+                pthread_mutex_unlock(&l->lock);
+                sq_out_send();
+                pthread_mutex_lock(&l->lock);
+                continue;
+            }
             if (!pg_cond_wait(&l->cond, &l->lock, until)) break;
             continue;
         }

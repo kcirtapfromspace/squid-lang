@@ -53,6 +53,7 @@ static int net_flags(int fd) {
 static int net_wait(int fd, short events, int ms) {
     struct pollfd p = {fd, events, 0};
     int r;
+    sq_settle();
     if (sq_group) {
         double end = sq_seconds() + ms * .001;
         for (;;) {
@@ -264,7 +265,7 @@ static int net_more(NetSocket *s) {
 static int64_t sqx_net__read(SqHandle *h, int64_t limit, SqVec **data) {
     if (limit <= 0) return EINVAL;
     NetSocket *s = (void *)h;
-    pthread_mutex_lock(&s->reading);
+    sq_lock_settled(&s->reading);
     int e = s->at < s->end ? 0 : net_more(s);
     if (!e) {
         int64_t n = limit < s->end - s->at ? limit : s->end - s->at;
@@ -281,7 +282,7 @@ static int64_t sqx_net__line(SqHandle *h, int64_t limit, SqStr *line) {
     NetSocket *s = (void *)h;
     int64_t e = 0, n = 0;
     char *lf = NULL;
-    pthread_mutex_lock(&s->reading);
+    sq_lock_settled(&s->reading);
     for (;;) {
         int64_t have = s->end - s->at;
         if (have > n) lf = memchr(s->buf + s->at + n, '\n', have - n);
@@ -305,7 +306,7 @@ static int64_t sqx_net__line(SqHandle *h, int64_t limit, SqStr *line) {
 static int64_t sqx_net__write(SqHandle *h, SqVec *data) {
     NetSocket *s = (void *)h;
     int e = 0;
-    pthread_mutex_lock(&s->writing);
+    sq_lock_settled(&s->writing);
     for (int64_t i = 0; !e && i < sq_vec_len(data);) {
         ssize_t n = 0;
         if (!s->closed) {

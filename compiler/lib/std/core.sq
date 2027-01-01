@@ -17,10 +17,11 @@ pub fn error(message: str) -> Error { Error { message } }
 
 // ---- output and stopping
 
-/// Writes any value and ends the line.
+/// Writes any value and ends the line. It is sent at once, into a pipe or a file too. Beyond a hundred lines a
+/// second they gather, and go out before the program waits for anything and when it ends.
 pub extern fn print<T: Show>(x: T) !io from "squid"
 
-/// Writes text as it is.
+/// Writes text as it is. Sent like a line of `print`.
 pub extern fn write(text: str) !io from "squid"
 
 /// Writes any value to standard error and ends the line.

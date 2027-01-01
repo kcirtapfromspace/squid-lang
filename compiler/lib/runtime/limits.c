@@ -32,7 +32,7 @@ static SqStr limits_set(const char *(*narrow)(const char *), const SqVec *first,
     static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
     const char *why = NULL;
     char *lines = limits_lines(first, a, second, b, &why);
-    pthread_mutex_lock(&one);
+    sq_lock_settled(&one); // Its holder may be waiting for the gate.
     if (lines) why = narrow(lines);
     SqStr said = limits_said(why);
     pthread_mutex_unlock(&one);

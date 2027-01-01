@@ -111,6 +111,7 @@ static bool sqx_proc_stopping(void) { return sq_stop_flag; }
 
 static bool sqx_proc_wait_stop(double seconds) {
     double end = sq_seconds() + seconds;
+    if (seconds > 0 && !sq_stop_flag) sq_settle();
     while (!sq_stop_flag && !sq_stopping()) {
         double left = end - sq_seconds();
         if (!(left > 0)) break;
@@ -184,6 +185,7 @@ static int sq_proc_pump(pid_t pid, struct pollfd *p, SqStr input, double timeout
     double end = sq_seconds() + timeout;
     int status;
     for (;;) {
+        sq_settle(); // The callback may have printed what the command is to answer.
         bool done = p[1].fd < 0 && p[2].fd < 0;
         // Keep the leader unreaped while descendants can still hold a pipe.
         if (done) {
@@ -306,6 +308,7 @@ static int32_t sqx_proc__run(SqVec *argv, SqVec *vars, bool change, SqStr cwd, S
                              double timeout, bool lines, SqFn callback, int64_t *code, SqVec **out, SqVec **err) {
     int pipes[6] = {-1,-1,-1,-1,-1,-1};
     pid_t pid = 0;
+    sq_settle();
     int e = sq_proc_start(argv, vars, change, cwd, &pid, pipes, false, false);
     if (e) return e;
     close(pipes[0]);
@@ -357,6 +360,7 @@ static int sq_filter_error(int fd, SqFn f) {
         }
         SqVec *out = ((SqVec *(*)(SqEnv *, SqVec *))f.fn)(f.env, piece);
         sq_vec_drop(piece, &sq_t_u8);
+        sq_settle(); // The filter may have printed, and both the write below and the next read can wait.
         // Drain even after a write failure so the child can finish.
         for (int64_t i = 0; !e && i < sq_vec_len(out);) {
             ssize_t k = write(2, out->data + i, out->len - i);
@@ -403,6 +407,7 @@ static int32_t sqx_proc__attach(SqVec *argv, SqVec *vars, bool change, SqStr cwd
         // Wait without collecting it first: until it is collected its number
         // belongs to nobody else, so no signal can reach a stranger.
         siginfo_t info;
+        sq_settle(); // Also what the filter printed last.
         while (waitid(P_PID, pid, &info, WEXITED | WNOWAIT) && errno == EINTR) {}
         sq_child = 0;
         do { r = waitpid(pid, &status, 0); } while (r < 0 && errno == EINTR);

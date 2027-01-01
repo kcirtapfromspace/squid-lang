@@ -93,6 +93,7 @@ static bool sqx_term__begin(void) {
     return true;
 }
 static bool sqx_term__end(void) {
+    sq_settle(); // The settings take effect when the terminal has shown everything, and that can be slow.
     int r = term_set(&term_saved);
     term_active = false;
     if (atomic_exchange(&term_screen, false) && !term_display(false)) r = -1;
@@ -116,6 +117,7 @@ static bool sqx_term__read(int64_t ms, SqVec **out) {
     if (!term_owner || ms < 0 || ms > INT_MAX) return false;
     struct pollfd p = {0, POLLIN, 0};
     int64_t end = term_ms() + ms;
+    if (ms) sq_settle();
     do {
         if (sq_stopping()) return true;
         int r = poll(&p, 1, sq_slice((int)ms));

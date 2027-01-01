@@ -279,6 +279,43 @@ first pair used `SQUID_CFLAGS=-O1` to match ordinary `run`. Markdown read 5,000 
 The executable for `fn main() {}` grew from 74,352 to 74,688 bytes at -O1 and from 74,384 to
 74,736 in release mode.
 
+## What was printed
+
+`print` and `write` put their text into stdio's buffer and end in `sq_out_line` (`squid.c`). It sends the buffer at
+once if a count allows: a hundred lines, and one more for each hundredth of a second. Otherwise the line stays, and
+`sq_out.held` says so. While it is set, a line costs a load and a count of the thread's own; the clock is asked after
+1, 3, 7, … 511 lines that passed. `io.write_bytes` only sets it.
+
+What was left must not wait with the program, so whoever is about to block calls `sq_settle()` first: sleeps, reads
+of standard input, network waits, a name that is looked up, the lock, channels, events, `join`, other programs and
+what their callbacks printed. A file of a disk is no wait; a pipe with a name or a device is, so `fs.c` asks what a
+file is, but only while something is held (`sq_file_settle`, `sq_path_settle`). Four rules for a new wait:
+
+- Once for each wait, before it, and not in every round of a loop that wakes now and then. A thread that waits
+  while another prints would otherwise do nothing but send, and the one that prints would be held up by it.
+- Not with a lock that others need, as the reader of standard output may be slow: unlock, send, lock, and look again
+  at what is waited for (`sq_task_send` in `task.c`).
+- Not where the program only might wait, or waits for a moment. Before a call that is made a million times a second,
+  such as taking a lock that is free or a value that is there, it would make each printed line a write of its own. A
+  thread that takes from a channel waits a millisecond of its wait first (`sq_task_nap`): one that prints what another
+  sends it took twice the processor time without that.
+- A lock of the runtime that its holder keeps while it waits for the outside, as that of a connection, of an open file
+  or of standard input while another thread reads, is taken with `sq_lock_settled`: waiting for it is waiting for the
+  outside too, and it costs nothing when the lock is free.
+
+Not seen at all: a wait inside foreign code, SQLite's five seconds for a database that another program holds, and
+a file that the system calls an ordinary one and that waits all the same, as `/proc/kmsg` does on Linux.
+A flush that a signal interrupts is tried again on Apple's C library, which still has the bytes; glibc and musl have
+dropped them by then, so there the failure stays marked and the program ends with 1, as after any interrupted `print`.
+
+The threads of a server wait in many places, so there its accepting thread does it, which wakes every 10 ms anyway,
+and after a stop the thread that waits for the last answers, every 50 ms.
+Everything that ends a program sends the buffer as before: `sq_finish`, `proc.exit`, `sq_die`. The handler for a
+full stack does not, as before: stdio may not be called from a signal handler, least of all by a thread that may be
+in the middle of a `print`. So the lines that were held then are lost. What did arrive is the beginning of what was
+printed, with nothing in it twice; it can end inside a line, where the buffer was full the last time.
+`tests/output.py` has a case for each kind of wait and of end.
+
 ## Locks and the server
 
 `Mutex` and `sqlite.Db` use `SqLock` in `squid.c`: about two threads spin for 40 µs, the others sleep, and
@@ -372,6 +409,7 @@ becomes a JavaScript error and ends the instance, because its memory may be half
 | `lengths.py` | constants that are lengths of arrays, which the compiler works out before it checks anything: random expressions against a model and against the same in a running function |
 | `regex.py` | random patterns and texts, against Python's `re` |
 | `cli.py` `lsp.py` | every command and exit code; the language server's answers |
+| `output.py` | what a program prints is in the pipe or the file before the program waits, and all of it however the program ends |
 | `self.py` | the compiler in Squid against the one in Zig, and against itself |
 | `confine.py` | a hostile C library in programs that say little, and what it still can do |
 | `docs.py` | the whole programs in `README.md` and `docs/guide.md`, and `examples/` |

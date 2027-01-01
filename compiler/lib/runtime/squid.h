@@ -56,6 +56,7 @@ typedef int pthread_mutex_t;
 static inline int pthread_mutex_init(pthread_mutex_t *l, const void *a) { return *l = 0; }
 static inline int pthread_mutex_destroy(pthread_mutex_t *l) { return 0; }
 static inline int pthread_mutex_lock(pthread_mutex_t *l) { return 0; }
+static inline int pthread_mutex_trylock(pthread_mutex_t *l) { return 0; }
 static inline int pthread_mutex_unlock(pthread_mutex_t *l) { return 0; }
 static inline int sq_pid(void) { return 1; }
 #define flockfile(f) ((void)(f))
@@ -819,6 +820,28 @@ static inline int sq_slice(int ms) {
     return sq_group && (ms < 0 || ms > SQ_SLICE_MS) ? SQ_SLICE_MS : ms;
 }
 #endif
+
+/// `held` is set while something that was printed may lie in the buffer of standard output. Whoever is about to
+/// wait, for a clock, a reader, a lock or another thread, sends it first: `sq_settle`, with no lock of its own held
+/// that others need, as the one who reads standard output may be slow.
+/// The rest is for `squid.c`: how many lines may still go out alone, when that was last added to (in hundredths of a
+/// second), and how many lines pass before the clock is asked again. Those change with stdout's lock only; they are
+/// atomic because a tool that looks for races does not know that lock everywhere. All of it lies on a line of the
+/// cache by itself: every `print` of every thread reads `held`.
+typedef struct { _Atomic uint32_t held, left, look; _Atomic int64_t since; } __attribute__((aligned(64))) SqOut;
+extern SqOut sq_out;
+void sq_out_send(void);
+static inline void sq_settle(void) {
+    if (SQ_UNLIKELY(atomic_load_explicit(&sq_out.held, memory_order_relaxed))) sq_out_send();
+}
+/// For a lock that its holder keeps while it waits for the outside: that of a connection or a file while another
+/// thread reads it. Waiting for such a lock is waiting for the outside too.
+static inline void sq_lock_settled(pthread_mutex_t *m) {
+    if (SQ_UNLIKELY(pthread_mutex_trylock(m) != 0)) {
+        sq_settle();
+        pthread_mutex_lock(m);
+    }
+}
 
 extern int sq_argc;
 extern char **sq_argv;

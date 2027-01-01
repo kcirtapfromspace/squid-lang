@@ -27,9 +27,30 @@ typedef struct {
     SqHandle h;
     pthread_mutex_t lock;
     int fd;
+    int8_t kind; // 0 until somebody asked, 1 for a file of a disk or a folder, 2 for anything else
     size_t start, end;
     char buf[8192];
 } SqFile;
+
+/// A file of a disk never makes us wait for long. A pipe with a name, a terminal or another device may, for whoever
+/// is at its other end; and that one may be waiting for what was printed. So that goes out first. It costs a look
+/// at the file, and only while something is held: once for an open file (with its lock), each time for a path.
+static void sq_file_settle(SqFile *f) {
+    if (SQ_LIKELY(!atomic_load_explicit(&sq_out.held, memory_order_relaxed))) return;
+    if (!f->kind) {
+        struct stat st;
+        f->kind = !fstat(f->fd, &st) && (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) ? 1 : 2;
+    }
+    if (f->kind == 2) sq_out_send();
+}
+/// The kind as in `SqFile`: 0 if nobody looked, as nothing was held or there is no such file yet.
+static int8_t sq_path_settle(const char *p) {
+    struct stat st;
+    if (SQ_LIKELY(!atomic_load_explicit(&sq_out.held, memory_order_relaxed)) || stat(p, &st)) return 0;
+    if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) return 1;
+    sq_out_send();
+    return 2;
+}
 
 static void sq_file_drop(SqHandle *h) {
     SqFile *f = (SqFile *)h;
@@ -43,6 +64,7 @@ static SqHandle *sqx_fs__file(SqStr path, int64_t mode, int32_t *e) {
     if (!p) { *e = EINVAL; return NULL; }
     int flags = mode ? O_WRONLY | O_CREAT | (mode == 1 ? O_TRUNC : O_APPEND) : O_RDONLY;
     int fd;
+    int8_t kind = sq_path_settle(p);
     FS_TRY(fd, open(p, flags | O_CLOEXEC, 0666));
     *e = fd < 0 ? errno : 0;
     free(p);
@@ -51,15 +73,17 @@ static SqHandle *sqx_fs__file(SqStr path, int64_t mode, int32_t *e) {
     *e = pthread_mutex_init(&f->lock, NULL);
     if (*e) { close(fd); free(f); return NULL; }
     f->fd = fd;
+    f->kind = kind;
     return &f->h;
 }
 
 static int32_t sqx_fs__read(SqHandle *h, int64_t limit, bool line, SqVec **out) {
     if (limit < 0) return EINVAL;
     SqFile *f = (SqFile *)h;
-    pthread_mutex_lock(&f->lock);
+    sq_lock_settled(&f->lock);
     int e = 0;
     if (!line && f->start == f->end) {
+        sq_file_settle(f);
         e = sq_read_bulk(f->fd, limit, out, &sq_t_u8);
         limit -= sq_vec_len(*out);
     }
@@ -68,6 +92,7 @@ static int32_t sqx_fs__read(SqHandle *h, int64_t limit, bool line, SqVec **out) 
             ssize_t n;
             size_t want = sizeof f->buf;
             if (!line && limit < (int64_t)want) want = limit;
+            sq_file_settle(f);
             FS_TRY(n, read(f->fd, f->buf, want));
             if (n < 0) e = errno;
 #ifdef __wasi__
@@ -107,7 +132,8 @@ static int sq_file_send(int fd, const char *p, size_t len) {
 
 static int32_t sqx_fs__write(SqHandle *h, SqVec *v) {
     SqFile *f = (SqFile *)h;
-    pthread_mutex_lock(&f->lock);
+    sq_lock_settled(&f->lock);
+    sq_file_settle(f);
     int e = v ? sq_file_send(f->fd, v->data, v->len) : 0;
     pthread_mutex_unlock(&f->lock);
     return e;
@@ -116,7 +142,7 @@ static int32_t sqx_fs__write(SqHandle *h, SqVec *v) {
 static int32_t sqx_fs__seek(SqHandle *h, int64_t to) {
     SqFile *f = (SqFile *)h;
     if (to < 0) return EINVAL;
-    pthread_mutex_lock(&f->lock);
+    sq_lock_settled(&f->lock);
     off_t r;
     FS_TRY(r, lseek(f->fd, to, SEEK_SET));
     int e = r < 0 ? errno : 0;
@@ -127,6 +153,7 @@ static int32_t sqx_fs__seek(SqHandle *h, int64_t to) {
 
 static int32_t sqx_fs__sync(SqHandle *h) {
     SqFile *f = (SqFile *)h;
+    sq_settle(); // Until the disk has it can be long.
     pthread_mutex_lock(&f->lock);
     int r;
     FS_TRY(r, fsync(f->fd));
@@ -140,6 +167,7 @@ static int32_t sqx_fs__store(SqStr path, SqVec *v, bool append) {
     char *p = sq_cstr(path);
     if (!p) return EINVAL;
     int fd;
+    sq_path_settle(p);
     FS_TRY(fd, open(p, O_CLOEXEC | O_CREAT | O_WRONLY | (append ? O_APPEND : O_TRUNC), 0666));
     int e = fd < 0 ? errno : 0;
     free(p);
@@ -170,7 +198,7 @@ static int32_t sqx_fs__atomic(SqStr path, SqVec *v) {
     else {
         if (v) e = sq_file_send(fd, v->data, v->len);
         if (!e && there) FS_TRY(r, fchmod(fd, old.st_mode & 0777)); // Not every disk can.
-        if (!e) { FS_TRY(r, fsync(fd)); if (r) e = errno; }
+        if (!e) { sq_settle(); FS_TRY(r, fsync(fd)); if (r) e = errno; }
         if (close(fd) && !e) e = errno;
         if (!e) { FS_TRY(r, rename(tmp, p)); if (r) e = errno; }
         if (e) FS_TRY(r, unlink(tmp));
@@ -284,6 +312,8 @@ static int32_t sqx_fs__tree(SqStr path, int64_t mode, SqVec **out) {
 
 static int sq_fs_copy(const char *p, const char *q) {
     int in, out, r, e = 0;
+    sq_path_settle(p);
+    sq_path_settle(q);
     FS_TRY(in, open(p, O_RDONLY | O_CLOEXEC));
     if (in < 0) return errno;
     struct stat a, b;
@@ -423,12 +453,15 @@ static SqHandle *sqx_fs__wait_lock(SqStr path, int64_t ms, int32_t *e) {
     free(p);
     if (*e) return NULL;
     int64_t end = ms ? fs_millis() + ms : 0;
+    bool settled = false;
     for (;;) {
         if (!flock(fd, LOCK_EX | LOCK_NB)) break;
         if (errno == EINTR) continue;
         if (!ms || errno != EWOULDBLOCK) { *e = errno; break; }
         int64_t left = end - fs_millis();
         if (left <= 0 || sq_stopping()) { *e = ETIMEDOUT; break; }
+        if (!settled) sq_settle();
+        settled = true;
         struct timespec delay = {0, (left < 5 ? left : 5) * 1000000};
         nanosleep(&delay, NULL);
     }

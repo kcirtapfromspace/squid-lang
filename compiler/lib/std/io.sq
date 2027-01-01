@@ -30,10 +30,12 @@ pub fn read_bytes() !io !alloc -> Vec(u8) {
 /// Remaining standard input with malformed UTF-8 replaced by U+FFFD.
 pub fn read_all() !io !alloc -> str { str.from_utf8_lossy(read_bytes()) }
 
-/// Writes to standard output. False on failure.
+/// Writes to standard output. False on failure. The bytes gather until `flush`, or until the program waits
+/// for something or ends.
 pub extern fn write_bytes(bytes: Vec(u8)) !io -> bool from "squid"
 
-/// Flushes standard output. False on failure.
+/// Sends what `print`, `write` and `write_bytes` have gathered. False on failure. Needed after `write_bytes`,
+/// and before a long calculation that follows more than a hundred lines; else the lines go out by themselves.
 pub extern fn flush() !io -> bool from "squid"
 
 /// Whether standard output goes to a terminal.

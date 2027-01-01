@@ -27,6 +27,7 @@ static int64_t sqx_time_now_ms(void) {
 static void sqx_time_sleep(double seconds) {
     if (!(seconds > 0)) return;
     if (seconds > 1e9) seconds = 1e9; // 30 years, for "forever"
+    sq_settle();
 #ifndef __wasi__
     if (sq_group) {
         double end = sq_seconds() + seconds;

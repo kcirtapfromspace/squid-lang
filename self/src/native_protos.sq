@@ -205,6 +205,8 @@ pub const PROTOS = """
     uint64_t sq_to_u64_f(double x, const SqSite *s);
     bool sq_stopping(void);
     int sq_slice(int ms);
+    void sq_out_send(void);
+    void sq_settle(void);
     int sq_argc;
     char **sq_argv;
     void sq_start(int argc, char **argv);
@@ -447,6 +449,13 @@ pub const PROTOS = """
     void sqx_HashMap_insert(SqMap **m, void *key, void *value, const SqType *k, const SqType *v);
     bool sqx_HashMap_contains(SqMap *m, const void *key, const SqType *k, const SqType *v);
     void sqx_HashMap_clear(SqMap **m, const SqType *k, const SqType *v);
+    uint32_t sq_out_pass_main;
+    _Thread_local uint32_t sq_out_pass_mine;
+    double sq_seconds(void);
+    void sq_out_flush(void);
+    void sq_out_turn(uint32_t *pass);
+    void sq_out_line(void);
+    void sq_out_put(SqStr s);
     void sqx_write(SqStr s);
     void sqx_line_str(SqLine *b, SqStr s);
     void sq_line_number(SqLine *b, uint64_t n, bool neg);
@@ -454,12 +463,12 @@ pub const PROTOS = """
     void sqx_line_u64(SqLine *b, uint64_t n);
     void sqx_line_f64(SqLine *b, double x);
     void sqx_line_bool(SqLine *b, bool x);
+    void sq_out_end(const char *p, size_t n);
     void sqx_line_end(SqLine *b);
     void sqx_print(const void *x, const SqType *t);
     void sqx_eprint(const void *x, const SqType *t);
     _Noreturn void sqx_panic(SqStr s, const SqSite *site);
     _Noreturn void sqx_panic_above(SqStr s);
-    double sq_seconds(void);
     _Thread_local double sq_waited;
     void sq_leaks_from_here(void);
     int sq_flush(int code);

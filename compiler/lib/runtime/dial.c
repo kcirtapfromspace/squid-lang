@@ -10,6 +10,7 @@
 /// Until `fd` is connected. The gate never stops: it is in no group of tasks.
 static int sq_dial_wait(int fd, int ms) {
     struct pollfd p = {fd, POLLOUT, 0};
+    sq_settle();
     const double until = sq_seconds() + ms / 1000.0;
     for (;;) {
         if (sq_stopping()) return ETIMEDOUT;
@@ -25,6 +26,7 @@ static int sq_dial_here(const char *name, int *port, int ms, bool server, int *o
     char service[8];
     snprintf(service, sizeof service, "%d", *port);
     struct addrinfo hints = {.ai_socktype = SOCK_STREAM, .ai_flags = AI_NUMERICSERV}, *list;
+    sq_settle(); // Looking a name up can take seconds.
     int e = getaddrinfo(name, service, &hints, &list);
     if (e) return e - 10000;
     e = EADDRNOTAVAIL;

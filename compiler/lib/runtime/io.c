@@ -6,6 +6,8 @@ static struct { uint8_t data[1 << 16]; size_t at, end; } sq_in;
 // Whether there is a byte at `sq_in.at`; waits for one.
 static bool sq_in_more(void) {
     while (sq_in.at == sq_in.end) {
+        // Whoever answers may be waiting for what was printed.
+        sq_settle();
         ssize_t n = read(0, sq_in.data, sizeof sq_in.data);
         if (n < 0 && errno == EINTR) continue;
         sq_in.at = 0;
@@ -15,9 +17,19 @@ static bool sq_in_more(void) {
     return true;
 }
 
+// Another thread may be waiting for input with this lock. Then we wait for the same.
+static void sq_in_lock(void) {
+#ifndef __wasi__
+    if (!ftrylockfile(stdin)) return;
+    sq_settle();
+#endif
+    flockfile(stdin);
+}
+
 // Until a line's end, or `max` bytes. False when there was nothing any more.
 static bool sqx_io__read(bool line, int64_t max, SqVec **out) {
-    flockfile(stdin);
+    sq_in_lock();
+    if (!line && sq_in.at == sq_in.end) sq_settle();
     if (!line && sq_in.at == sq_in.end && sq_read_bulk(0, max, out, &sq_t_u8)) {
         funlockfile(stdin);
         return false;
@@ -46,7 +58,7 @@ static bool sqx_io__read(bool line, int64_t max, SqVec **out) {
 }
 
 static bool sqx_io_is_ready(void) {
-    flockfile(stdin);
+    sq_in_lock();
     struct pollfd p = {.fd = 0, .events = POLLIN};
     bool ready = sq_in.at < sq_in.end || poll(&p, 1, 0) > 0;
     funlockfile(stdin);
@@ -68,12 +80,26 @@ static bool sq_io_write(FILE *stream, SqVec *v) {
     return ok;
 }
 
-static bool sqx_io_write_bytes(SqVec *v) { return sq_io_write(stdout, v); }
-static bool sqx_io_write_error(SqVec *v) { return sq_io_write(stderr, v); }
+/// Bytes are no lines: they wait for `io.flush`, or for the program to wait.
+static bool sqx_io_write_bytes(SqVec *v) {
+    bool ok = sq_io_write(stdout, v);
+    if (sq_vec_len(v) && !atomic_load_explicit(&sq_out.held, memory_order_relaxed))
+        atomic_store_explicit(&sq_out.held, 1, memory_order_relaxed);
+    return ok;
+}
+/// Whoever reads the errors may take none before the lines that were printed are there.
+static bool sqx_io_write_error(SqVec *v) {
+    sq_settle();
+    return sq_io_write(stderr, v);
+}
 
 static bool sqx_io_flush(void) {
-    while (fflush(stdout)) if (errno != EINTR) return false;
-    return true;
+    flockfile(stdout);
+    atomic_store_explicit(&sq_out.held, 0, memory_order_relaxed);
+    bool ok = true;
+    while (ok && fflush(stdout)) ok = errno == EINTR;
+    funlockfile(stdout);
+    return ok;
 }
 
 // A closed reader is expected here. Keep EPIPE out of stdout's sticky

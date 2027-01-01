@@ -301,6 +301,7 @@ static int sq_gate_ask(SqGateAsk *ask, const char *text, int most, SqGateAnswer 
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) return errno;
     for (int i = 0; i < 2; i++) fcntl(pair[i], F_SETFD, FD_CLOEXEC);
     const double until = sq_seconds() + most / 1000.0;
+    sq_settle(); // The gate takes its time, and before that there may be no room.
     // When very many ask at once there may be no room.
     while (!e && !sq_gate_give(sq_gate_net, "", 1, pair[1], MSG_DONTWAIT)) {
         e = errno != EAGAIN && errno != ENOBUFS ? EPIPE : sq_stopping() || (most >= 0 && sq_seconds() >= until) ? ETIMEDOUT : 0;

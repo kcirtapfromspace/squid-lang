@@ -74,6 +74,74 @@ fn main() !io !env !proc !alloc -> Result(unit) {
 When the whole stream fits in memory, `io.read_all` reads it as text and `io.read_bytes` as `Vec(u8)`. `print` writes
 to standard output with a newline, `write` without one, and `eprint` writes to standard error.
 
+## When output arrives
+
+A line that a program prints is sent at once. That holds for a terminal and just the same for a pipe or a file, so
+`tail -f`, a supervisor such as systemd or Kubernetes, and a program that reads yours through a pipe see each line
+when it is printed, not when a buffer fills or the program ends. `write` counts as a line here, so a question is there
+before its answer is read.
+
+Two programs can therefore talk through pipes, line for line. Here the program starts itself as a second one that
+doubles each number it reads, and gives every answer back as the next question:
+
+```squid
+import "std/env"
+import "std/io"
+import "std/proc"
+
+fn double() !io !alloc {
+    while let .some(line) = io.read_line() {
+        let n = line.to_i64() ?? 0
+        print(n + n)
+    }
+}
+
+fn main() !io !env !proc !alloc -> Result(unit) {
+    if env.args() == ["--double"] {
+        double()
+        return .ok
+    }
+    let cmd = proc.Command { program: env.program(), args: ["--double"], input: "1\n", timeout: .some(30.0) }
+    let out = cmd.dialogue(|line, mut next| {
+        next = line + "\n"
+        line.len() < 3
+    })?
+    write(out.text())
+    .ok
+}
+```
+
+```output
+2
+4
+8
+16
+32
+64
+128
+```
+
+If `print` kept its line until a buffer was full, both would wait for each other for ever.
+
+Sending each line by itself would make a program that prints millions of them many times slower, so there is a limit:
+a hundred lines go out one by one, and one more for each hundredth of a second that passes. Lines beyond that gather,
+as they do in C or Python, and are sent together
+
+- with the next line that is within the limit, so about a hundredth of a second later if the program goes on printing,
+- before the program waits: for `time.sleep`, standard input, the network, a lock, a channel, a thread, another
+  program, a pipe with a name or a device, and while a server serves,
+- when the program ends: at the end of `main`, by `proc.exit`, by a trap, and after a signal that it caught.
+
+Three cases are left to you, and `io.flush()` is the answer to each. A program that prints more than a hundred lines
+in one go and then calculates for a long time, without printing or waiting, keeps the last of them until it does. So
+does one that then waits where Squid does not see it: inside a function of C that it calls, or in SQLite while another
+program holds the database, which is five seconds at most. And `io.write_bytes` is for bytes, not lines: it gathers
+until `io.flush()`, or until the program waits or ends. A program that a signal kills without having caught it loses
+what it had gathered, which is little: it was printing faster than a hundred lines a second at that moment. The same
+holds for a stack that is full, the one trap that comes as a signal.
+
+Threads do not mix their lines: each `print` is whole, in a terminal, a pipe or a file.
+
 ## Files and paths
 
 `std/path` works on path strings alone and never touches the disk, so its functions need no `!fs`. `std/fs` reads and

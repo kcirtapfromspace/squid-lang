@@ -1824,11 +1824,87 @@ static void sqx_HashMap_clear(SqMap **m, const SqType *k, const SqType *v) {
 
 // ---- output
 
-static void sqx_write(SqStr s) {
+// Standard output keeps stdio's buffer: a million lines are a few hundred writes. But a line must not lie in it
+// while the program waits or works on, or a service under a supervisor shows its log when it ends. So a printed
+// line is sent at once: SQ_OUT_MOST of them in a row, and one more for each hundredth of a second that has
+// passed. Lines that come faster gather. They go out with the next one that may, or when a thread is about to
+// wait (`sq_settle`), or when the program ends in any way.
+//
+// `sq_out.held` becomes 0 only with stdout's lock and just before all is sent: in `sq_out_send`, `sq_out_turn` and
+// `io.flush`. So a line that found it set after it was written is not forgotten, whatever other threads do meanwhile.
+enum { SQ_OUT_MOST = 100, SQ_OUT_LOOK = 256 };
+SqOut sq_out = {.left = SQ_OUT_MOST};
+/// While lines gather: how many more pass before the clock is asked again. Each thread counts for itself, or every
+/// line of every thread would write to the same place. The main thread alone needs no thread's own variable.
+static uint32_t sq_out_pass_main;
+static _Thread_local uint32_t sq_out_pass_mine;
+static double sq_seconds(void);
+#define SQ_OUT_GET(x) atomic_load_explicit(&sq_out.x, memory_order_relaxed)
+#define SQ_OUT_SET(x, v) atomic_store_explicit(&sq_out.x, v, memory_order_relaxed)
+
+/// With stdout's lock. A signal that interrupts the write is no failure where the C library still has the bytes
+/// afterwards, so that the next try sends them: Apple's has. glibc and musl have let them go by then. There the mark
+/// of a failure stays, and the program ends with 1, as it always did when a `print` was interrupted.
+static void sq_out_flush(void) {
+#ifdef __APPLE__
+    bool failed = ferror(stdout);
+    while (fflush(stdout) && errno == EINTR && !failed) clearerr(stdout);
+#else
+    fflush(stdout);
+#endif
+}
+void sq_out_send(void) {
+    flockfile(stdout);
+    SQ_OUT_SET(held, 0);
+    sq_out_flush();
+    funlockfile(stdout);
+}
+/// A line has been written, and it is not known to be one that waits. `pass` is this thread's count.
+static SQ_APART void sq_out_turn(uint32_t *pass) {
+    flockfile(stdout);
+    uint32_t left = SQ_OUT_GET(left), look = SQ_OUT_GET(look);
+    // Time counts from the line that finds all of them there, as the first of a program does wherever its clock began.
+    if (!left || left == SQ_OUT_MOST) {
+        int64_t now = (int64_t)(sq_seconds() * 100), more = now - SQ_OUT_GET(since);
+        if (left || more >= 1) {
+            if (!left) left = more < SQ_OUT_MOST ? (uint32_t)more : SQ_OUT_MOST;
+            SQ_OUT_SET(since, now);
+        }
+    }
+    if (left) {
+        SQ_OUT_SET(left, left - 1);
+        SQ_OUT_SET(look, 0);
+        SQ_OUT_SET(held, 0);
+        sq_out_flush();
+    } else {
+        // Twice as many each time the clock says "not yet": a fast program hardly asks, a slow one is late by a line or two.
+        *pass = look;
+        if (look < SQ_OUT_LOOK) SQ_OUT_SET(look, look + look + 1);
+        if (!SQ_OUT_GET(held)) SQ_OUT_SET(held, 1);
+    }
+    funlockfile(stdout);
+}
+/// After each line.
+static inline void sq_out_line(void) {
+    uint32_t *pass = SQ_LIKELY(!sq_threads) ? &sq_out_pass_main : &sq_out_pass_mine;
+    if (SQ_OUT_GET(held) && *pass) --*pass;
+    else sq_out_turn(pass);
+}
+
+static void sq_out_put(SqStr s) {
 #ifdef __wasi__
     if (sq_sampling) return;
 #endif
     if (s.len) fwrite(s.ptr, 1, (size_t)s.len, stdout);
+}
+/// `write`: it is treated as a line, so that a question is there before its answer is waited for.
+static void sqx_write(SqStr s) {
+#ifdef __wasi__
+    if (sq_sampling) return;
+#endif
+    if (!s.len) return;
+    fwrite(s.ptr, 1, (size_t)s.len, stdout);
+    sq_out_line();
 }
 // One stdout lock for the whole line, including long pieces. Keep stdio's
 // normal line buffering and error flag. No user code runs under the lock.
@@ -1839,9 +1915,9 @@ static SQ_LINE_INLINE void sqx_line_str(SqLine *b, SqStr s) {
             flockfile(stdout);
             b->locked = true;
         }
-        sqx_write((SqStr){0, b->data, b->len});
+        sq_out_put((SqStr){0, b->data, b->len});
         b->len = 0;
-        return sqx_write(s);
+        return sq_out_put(s);
     }
     memcpy(b->data + b->len, s.ptr, s.len);
     b->len += s.len;
@@ -1863,9 +1939,17 @@ static SQ_LINE_INLINE void sqx_line_f64(SqLine *b, double x) {
     sqx_line_str(b, sq_float_text(s, x));
 }
 static SQ_LINE_INLINE void sqx_line_bool(SqLine *b, bool x) { sqx_line_str(b, x ? SQ_LIT("true") : SQ_LIT("false")); }
+/// The last piece of a line. Apart: every `print` with `${}` in it ends here, and needs no more than a call for it.
+static SQ_APART void sq_out_end(const char *p, size_t n) {
+#ifdef __wasi__
+    if (sq_sampling) return;
+#endif
+    fwrite(p, 1, n, stdout);
+    sq_out_line();
+}
 static SQ_LINE_INLINE void sqx_line_end(SqLine *b) {
     sqx_line_str(b, SQ_LIT("\n"));
-    sqx_write((SqStr){0, b->data, b->len});
+    sq_out_end(b->data, b->len);
     if (b->locked) funlockfile(stdout);
 }
 static void sqx_print(const void *x, const SqType *t) {
@@ -1874,15 +1958,17 @@ static void sqx_print(const void *x, const SqType *t) {
 #endif
     if (t->kind == SQ_STR) {
         flockfile(stdout);
-        sqx_write(*(const SqStr *)x);
+        sq_out_put(*(const SqStr *)x);
         putc_unlocked('\n', stdout);
-        return funlockfile(stdout);
+        funlockfile(stdout);
+        return sq_out_line();
     }
     SqStr b = {0, "", 0};
     sq_show(&b, x, t, false);
     sq_str_append(&b, SQ_LIT("\n"));
-    sqx_write(b);
+    sq_out_put(b);
     sq_str_drop(b);
+    sq_out_line();
 }
 /// One `write`, so that lines of several threads stay whole.
 static void sqx_eprint(const void *x, const SqType *t) {
@@ -1985,6 +2071,8 @@ static void sq_lock_wait(SqLock *l) {
             l->awake--;
             if (got) break;
         }
+        // About to sleep, for as long as the holder likes.
+        if (!woken) sq_settle();
         pthread_mutex_lock(&l->door);
         l->asleep++;
         // From here on, `sq_unlock` sees that someone sleeps. It may have looked just before.
@@ -2196,6 +2284,8 @@ static void sq_on_fault(int sig, siginfo_t *info SQ_UNUSED, void *ctx SQ_UNUSED)
     char trace[SQ_TRACE_BYTES];
     size_t n = sq_trace(trace, NULL, ctx);
     if (n && write(2, trace, n) < 0) {}
+    // What was printed and is still in stdio's buffer is lost, as it always was: stdio is not made to be called from
+    // here, and this thread may be in the middle of it.
     signal(sig, SIG_DFL);
     raise(sig);
 }

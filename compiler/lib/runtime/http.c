@@ -1183,6 +1183,7 @@ static void http_takeover_drain(HttpServer *s) {
     if (!ts) return;
     for (;;) {
         http_takeover_reap(s);
+        sq_settle(); // Nobody accepts any more, so what the handlers still print is sent here: every 50 ms.
         pthread_mutex_lock(&ts->lock);
         if (!ts->active && !ts->done && !ts->workers) {
             pthread_mutex_unlock(&ts->lock);
@@ -1876,6 +1877,8 @@ static void http_accept_all(HttpServer *s) {
             planned = now;
         }
         if (mux_look(s)) often = 10;
+        // What was printed before the server began, and what handlers print: their threads wait in many places.
+        sq_settle();
         if (poll(&p, 1, often ? 1 : 10) <= 0 || http_accept(s)) continue;
         if (errno == EBADF || errno == EINVAL || errno == ENOTSOCK) {
             s->error = errno;
@@ -1962,6 +1965,7 @@ static int64_t sqx_http__run(SqHandle *h, SqVec *fields, SqFn handler, const SqT
     // If a thread could not be started, its clients are still there.
     for (int i = n; i < s->threads; i++) http_close_all(s->workers + i);
     http_takeover_drain(s);
+    sq_settle();
     for (int i = 0; i < n; i++) pthread_join(ids[i], NULL);
     if (s->quic && s->quic->thread) pthread_join(s->quic->thread, NULL);
     http_takeovers_free(s);

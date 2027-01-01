@@ -26,6 +26,7 @@ static void sqx_task__unlock(SqHandle *h) { sq_unlock(&((SqMutex *)h)->lock); }
 static void sq_task_sleep(double seconds) {
     if (!(seconds > 0)) return;
     if (seconds > 3e7) seconds = 3e7;
+    sq_settle();
     time_t whole = (time_t)seconds;
     struct timespec ts = {whole, (long)((seconds - whole) * 1e9)};
     while (nanosleep(&ts, &ts) && errno == EINTR) {}
@@ -118,6 +119,22 @@ static void sq_task_cond(pthread_cond_t *c) {
     pthread_condattr_destroy(&a);
 #endif
 }
+static bool sq_task_wait(pthread_cond_t *c, pthread_mutex_t *lock, double until);
+/// Whether something was printed that has not been sent. Then a wait with `lock` held begins with `sq_task_nap`,
+/// and if that was not the end of it, with `sq_task_send`. Once for each wait, not for each time it wakes.
+static inline bool sq_task_held(void) { return SQ_UNLIKELY(atomic_load_explicit(&sq_out.held, memory_order_relaxed)); }
+/// Up to a millisecond of the wait. Most waits for a channel are over by then, and a thread that takes from one
+/// all the time would else send each of its lines by itself.
+static void sq_task_nap(pthread_cond_t *c, pthread_mutex_t *lock, double until) {
+    double nap = sq_seconds() + 1e-3;
+    sq_task_wait(c, lock, nap < until ? nap : until);
+}
+/// Sends it, without the lock: whoever reads may be slow. What is waited for must be looked at again.
+static void sq_task_send(pthread_mutex_t *lock) {
+    pthread_mutex_unlock(lock);
+    sq_out_send();
+    pthread_mutex_lock(lock);
+}
 /// False on stop or timeout. After a slice the caller checks its predicate again.
 static bool sq_task_wait(pthread_cond_t *c, pthread_mutex_t *lock, double until) {
     bool sliced = false;
@@ -179,6 +196,7 @@ static void *sq_task_main(void *p) {
     void *stack = sq_guard_stack();
     ((void (*)(SqEnv *))f.fn)(f.env);
     sq_fn_drop(f);
+    sq_settle(); // Everybody else may be waiting, and this thread prints no more.
     sq_unguard_stack(stack);
     sq_tasks--;
     if (t) t->over = true;
@@ -233,6 +251,7 @@ static SqHandle *sqx_task__spawn(SqFn f, const SqSite *site) {
 static void sqx_task__join(SqHandle *h, const SqSite *site) {
     SqTask *t = (SqTask *)h;
     if (t->id == sq_task_id) sq_trap(site, "a thread cannot wait for itself");
+    sq_settle();
     pthread_mutex_lock(&t->lock);
     if (!t->joined) pthread_join(t->thread, 0);
     t->joined = true;
@@ -316,6 +335,10 @@ static SqHandle *sqx_task__channel(int64_t room, SqVec *shape SQ_UNUSED, const S
 static bool sqx_task__send(SqHandle *h, const void *x, const SqType *t) {
     SqChannel *c = (SqChannel *)h;
     pthread_mutex_lock(&c->lock);
+    if (c->n == c->room && !c->closed && sq_task_held()) {
+        sq_task_nap(&c->taken, &c->lock, INFINITY);
+        if (c->n == c->room && !c->closed) sq_task_send(&c->lock);
+    }
     while (c->n == c->room && !c->closed) {
         if (!sq_group) pthread_cond_wait(&c->taken, &c->lock);
         else if (!sq_task_wait(&c->taken, &c->lock, INFINITY)) break;
@@ -334,6 +357,10 @@ static bool sqx_task__receive(SqHandle *h, double seconds, SqVec **out, const Sq
     sq_vec_own(out, 1, t);
     double until = sq_task_until(seconds);
     pthread_mutex_lock(&c->lock);
+    if (c->n == 0 && !c->closed && seconds != 0 && sq_task_held()) {
+        sq_task_nap(&c->sent, &c->lock, seconds < 0 ? INFINITY : until);
+        if (c->n == 0 && !c->closed) sq_task_send(&c->lock);
+    }
     while (c->n == 0 && !c->closed)
         if (seconds < 0 && !sq_group) pthread_cond_wait(&c->sent, &c->lock);
         else if (!sq_task_wait(&c->sent, &c->lock, seconds < 0 ? INFINITY : until)) break;
@@ -401,6 +428,10 @@ static bool sqx_task__wait(SqHandle *h, double seconds) {
         w->here = &e->first;
         if (w->next) w->next->here = &w->next;
         e->first = w;
+        if (sq_task_held()) {
+            sq_task_nap(&w->happened, &e->lock, until);
+            if (!e->set) sq_task_send(&e->lock);
+        }
         while (!e->set && sq_task_wait(&w->happened, &e->lock, until)) {}
         *w->here = w->next;
         if (w->next) w->next->here = w->here;
