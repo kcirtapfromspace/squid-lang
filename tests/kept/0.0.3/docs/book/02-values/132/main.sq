@@ -1,0 +1,7 @@
+fn main() !io !alloc {
+    let planned = ["gate", "taxi", "takeoff"]
+    let actual = planned
+    actual.push("holding")
+    print("planned: ${planned.join(", ")}")
+    print("actual:  ${actual.join(", ")}")
+}

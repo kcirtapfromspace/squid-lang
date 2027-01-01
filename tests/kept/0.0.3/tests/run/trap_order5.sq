@@ -1,0 +1,9 @@
+// The text that is added comes before the place that it goes to: `b` stops the program, not `a`.
+fn main() !io !alloc {
+    let a = ["", ""]
+    let b = [["x"; 2]; 2]
+    let i = 2
+    a[i - 1] += b[1][i - 1]
+    print(a)
+    a[i] += b[1][i]
+}

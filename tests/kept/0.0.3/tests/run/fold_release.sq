@@ -1,0 +1,44 @@
+// What a step of `fold` lets go of is gone at once, not only after the step, however large the values are.
+import "std/fs"
+
+struct Small { lock: Option(fs.Lock) }
+struct Large { lock: Option(fs.Lock), a: str = "", b: str = "", c: str = "", d: i64 = 0 }
+
+fn small(path: str) !io !alloc !fs {
+    let _ = [0, 1].fold(Small { lock: .none }, |acc, i| {
+        let h = acc
+        h.lock = .none
+        let again = fs.try_lock(path)
+        print("${i} ${again.is_ok()}")
+        h.lock = again.to_option()
+        h
+    })
+}
+
+fn large(path: str) !io !alloc !fs {
+    let _ = [0, 1].fold(Large { lock: .none }, |acc, i| {
+        let h = acc
+        h.lock = .none
+        let again = fs.try_lock(path)
+        print("${i} ${again.is_ok()}")
+        h.lock = again.to_option()
+        h
+    })
+}
+
+fn over_large(path: str) !io !alloc !fs !panic {
+    let _ = [Large { lock: .none }].fold([fs.try_lock(path).unwrap()], |acc, _| {
+        let locks = acc
+        locks.clear()
+        print(fs.try_lock(path).is_ok())
+        locks
+    })
+}
+
+fn main() !io !alloc !fs !panic {
+    let folder = fs.temp_dir().unwrap()
+    small(folder + "/lock")
+    large(folder + "/lock")
+    over_large(folder + "/lock")
+    let _ = fs.remove_all(folder)
+}

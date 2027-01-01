@@ -1,0 +1,29 @@
+import "std/task"
+
+enum J { leaf, obj(HashMap(str, J)) }
+
+fn main() !io !alloc !thread !panic {
+    let parse = |s: str| {
+        if s == "" { return .err("empty") }
+        .ok(s.len())
+    }
+    print([parse(""), parse("abc")])
+    let some = |s: str| if s == "" { .none } else { .some(s) }
+    print([some(""), some("x")])
+    print([4503599627370498.0, 1e15, 1e21, 1.5e300])
+
+    // Freeing does not use up the stack, however deep a value goes.
+    let deep = J.leaf
+    for _ in 0..300000 {
+        let m: HashMap(str, J) = HashMap.new()
+        m["x"] = deep
+        deep = .obj(m)
+    }
+    print(if let .obj(m) = deep { m.len() } else { 0 })
+    let n = 2
+    print(n)
+    for _ in 0..20 { let _ = task.spawn(|| { let _ = "${n}".repeat(1000).len() }) }
+    let _ = task.spawn(|| { while true { let _ = "${n}" } })
+    let stop = || panic("never called")
+    if n == 3 { stop() }
+}

@@ -1,0 +1,112 @@
+
+test "files, mixed reads and errors" {
+    let d = temp_dir()?
+    let p = d + "/x"
+    assert_eq(read_text(p).error().unwrap().show(), "cannot read ${p}: no such file")
+    write_text(p, "a\r\nb")?
+    append_text(p, "c")?
+    let f = open(p)?
+    assert_eq(f.read_line()?, .some("a"))
+    assert_eq(f.read(1)?, "b".bytes())
+    assert_eq(f.read_line()?, .some("c"))
+    assert_eq(f.read_line()?, .none)
+    assert(f.read(-1).is_err())
+    f.seek(0)?
+    assert_eq(f.read(1)?, "a".bytes())
+    write_atomic(p, [255])?
+    assert_eq(read_text(p).error().unwrap().kind, .not_text)
+    assert_eq(size(p)?, 1)
+    assert(!exists(p + str.from_code(0)))
+    remove_all(d)?
+}
+
+test "tree and links" {
+    let d = temp_dir()?
+    let p = d + "/x"
+    make_dir(p + "/a/b")?
+    make_dir(p)?
+    write_text(d + "/keep", "ok")?
+    symlink(d, p + "/z")?
+    assert_eq(read_link(p + "/z")?, d)
+    copy(d + "/keep", p + "/a/y")?
+    assert_eq(walk(p)?, ["a/y", "z"])
+    assert_eq(list(p)?, ["a", "z"])
+    assert(remove(p).is_err())
+    remove_all(p)?
+    assert_eq(read_text(d + "/keep")?, "ok")
+    remove_all(d)?
+}
+
+test "handles, metadata and aliasing" {
+    let d = temp_dir()?
+    let p = d + "/data"
+    let f = create(p)?
+    f.write_text("x".repeat(10000) + "\n\nend\r")?
+    f.sync()?
+    assert(is_dir(d) && is_file(p))
+    assert(modified(p)? > 0.0)
+    assert(copy(p, p).is_err())
+    let reader = open(p)?
+    assert_eq(reader.read_line()?.unwrap().len(), 10000)
+    assert_eq(reader.read_line()?, .some(""))
+    assert_eq(reader.read_line()?, .some("end\r"))
+    assert(reader.seek(-1).is_err())
+    make_executable(p)?
+    make_readonly(p)?
+    assert(append_text(p, "x").is_err())
+    rename(p, d + "/other")?
+    remove_all(d)?
+}
+
+test "removal follows links on the way, not at the end or inside" {
+    let d = temp_dir()?
+    make_dir(d + "/tree")?
+    write_text(d + "/tree/x", "keep")?
+    symlink(d + "/tree", d + "/alias")?
+    make_dir(d + "/tree/sub")?
+    symlink(d + "/tree", d + "/tree/sub/up")?
+    remove_all(d + "/alias/sub")?
+    assert(!exists(d + "/tree/sub"))
+    remove_all(d + "/alias/")?
+    assert(is_file(d + "/tree/x"))
+    for path in ["", d + "/tree/.", d + "/tree/..", d + "/none", d + "/none/x"] { assert(remove_all(path).is_err()) }
+    assert(is_file(d + "/tree/x"))
+    remove_all(d)?
+}
+
+test "copying a directory leaves nothing behind" {
+    let d = temp_dir()?
+    assert(copy(d, d + "/new").is_err())
+    assert(!exists(d + "/new"))
+    remove_all(d)?
+}
+
+test "appending and raw bytes" {
+    let dir = temp_dir()?
+    defer { let _ = remove_all(dir) }
+    let path = "${dir}/log"
+    append_text(path, "a")?
+    append_text(path, "b")?
+    let f = append(path)?
+    f.write([0, 255])?
+    f.write_text("é")?
+    assert_eq(read(path)?, [97, 98, 0, 255, 195, 169])
+    write(path, [])?
+    assert_eq(read(path)?, [])
+}
+
+test "bulk reads respect the cursor, limits and UTF-8 boundaries" {
+    let d = temp_dir()?
+    defer remove_all(d).unwrap()
+    let p = d + "/text"
+    let text = "abcdefg🦑".repeat(3000)
+    write_text(p, text)?
+    assert_eq(read_text(p)?, text)
+    let f = open(p)?
+    f.seek(7)?
+    assert_eq(f.read(10000)?, text.bytes()[7..10007])
+    assert_eq(f.read(50000)?, text.bytes()[10007..])
+    assert(f.read(50000)?.is_empty())
+    append(p)?.write([255])?
+    assert_eq(read_text(p).error().unwrap().kind, .not_text)
+}

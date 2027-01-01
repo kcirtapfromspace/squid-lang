@@ -1,0 +1,16 @@
+[2, 3, 5, 7] 4 1 8 two
+Grid { cells: [[0, 0, 0], [0, 0, 9]], marks: [true, false, false] } Grid { cells: [[0, 0, 0], [0, 0, 0]], marks: [false, false, false] } false
+2 3
+Slot { items: ["a1", "b"], used: 2 }
+[["oneone", "twotwo"], ["twotwo", "oneone"]] [["one", "two"], ["two", "one"]] only
+2 true false
+21 .none 9
+[2997, 3000, 1]
+[2997, 3000, 2]
+[2997, 3000, 3]
+[2, 2, 1, 1] 3000
+31 true
+1
+second x
+[Pair { at: [1, 2] }, Pair { at: [2, 0] }, Pair { at: [3, 1] }]
+[[[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 5]], [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 6]]]

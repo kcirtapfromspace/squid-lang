@@ -1,0 +1,6 @@
+// error
+fn main() !io !alloc {
+    let queue = []
+    queue.push("build")
+    print(queue)
+}

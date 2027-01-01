@@ -1,0 +1,8 @@
+fn uncapped(stops: i64) -> i64 { stops * 40 }
+
+pub fn fare(stops: i64) -> i64 { min(250, uncapped(stops)) }
+
+fn main() !io {
+    print(fare(3))
+    print(fare(9))
+}

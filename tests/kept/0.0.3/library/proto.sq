@@ -1,0 +1,71 @@
+import "std/bytes"
+
+test "wire boundaries" {
+    let w = Writer.new()
+    let low = -9223372036854775807 - 1
+    w.sint(1, low)?
+    w.int(2, -1)?
+    w.uint(3, 0xffffffffffffffff)?
+    w.packed_float(4, [1.5, -2.0, f64.from_bits(874 << 52)])?
+    let r = Reader.new(w.data)
+    assert_eq(r.next()?.unwrap().sint()?, low)
+    assert_eq(r.next()?.unwrap().int()?, -1)
+    assert_eq(r.next()?.unwrap().uint()?, 0xffffffffffffffff)
+    assert_eq(r.next()?.unwrap().packed_float()?, [1.5, -2.0, f64.from_bits(874 << 52)])
+    assert(r.next()?.is_none())
+}
+
+test "malformed and bounded nested fields" {
+    for s in ["00", "0880", "08ffffffffffffffffff02", "0affffffffffffffffff01", "0d00", "0b"] {
+        let r = Reader.new(bytes.from_hex(s)?)
+        assert(r.next().is_err())
+    }
+    let padded = Reader.new(bytes.from_hex("08818000")?)
+    assert_eq(padded.next()?.unwrap().uint()?, 1)
+    let r = Reader.new(bytes.from_hex("0a010d0801")?)
+    let child = r.next()?.unwrap().message()?
+    assert(child.next().is_err())
+    assert_eq(r.next()?.unwrap().uint()?, 1)
+}
+
+test "packed types and float rounding" {
+    let w = Writer.new()
+    assert(w.uint(0, 1).is_err())
+    assert(w.uint(536870912, 1).is_err())
+    w.packed_uint(1, [0, 127, 128])?
+    w.packed_int(2, [-1, 2])?
+    w.packed_sint(3, [-2, -1, 0, 1])?
+    w.packed_bool(4, [true, false])?
+    w.packed_fixed32(5, [0x11223344])?
+    w.packed_fixed64(6, [0x1122334455667788])?
+    w.packed_double(7, [1.0, -2.0])?
+    w.float(8, 1.0000000596046448)?
+    let r = Reader.new(w.data)
+    assert_eq(r.next()?.unwrap().packed_uint()?, [0, 127, 128])
+    assert_eq(r.next()?.unwrap().packed_int()?, [-1, 2])
+    assert_eq(r.next()?.unwrap().packed_sint()?, [-2, -1, 0, 1])
+    assert_eq(r.next()?.unwrap().packed_bool()?, [true, false])
+    assert_eq(r.next()?.unwrap().packed_fixed32()?, [0x11223344])
+    assert_eq(r.next()?.unwrap().packed_fixed64()?, [0x1122334455667788])
+    assert_eq(r.next()?.unwrap().packed_double()?, [1.0, -2.0])
+    assert_eq(r.next()?.unwrap().float()?, 1.0)
+    let bad = Reader.new(bytes.from_hex("0a0180")?)
+    assert(bad.next()?.unwrap().packed_uint().is_err())
+}
+
+test "one field of each kind" {
+    let w = Writer.new()
+    w.bool(1, true)?
+    w.fixed32(2, 4294967295)?
+    w.fixed64(3, 18446744073709551615)?
+    w.double(4, -0.5)?
+    assert_eq(bytes.hex(w.data), "0801" + "15ffffffff" + "19ffffffffffffffff" + "21000000000000e0bf")
+    let r = Reader.new(w.data)
+    let first = r.next()?.unwrap()
+    assert_eq(first.number, 1)
+    assert(first.bool()? && first.double().is_err())
+    assert_eq(r.next()?.unwrap().fixed32()?, 4294967295)
+    assert_eq(r.next()?.unwrap().fixed64()?, 18446744073709551615)
+    assert_eq(r.next()?.unwrap().double()?, -0.5)
+    assert(r.next()?.is_none())
+}

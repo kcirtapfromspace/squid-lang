@@ -1,0 +1,27 @@
+
+test "block, framing, padding and error cases" {
+    let rep = "snappy test string 0123456789 ".repeat(4000).bytes()
+    let blk = compress_block(rep)
+    assert(blk.len() < 6000)
+    assert_eq(decompress_block(blk, rep.len())?, rep)
+    let framed = compress(rep)
+    assert(framed.len() < 6500)
+    assert_eq(decompress(framed)?, rep)
+    // Padding + skippable + concatenated streams
+    let pad: Vec(u8) = [0xfe, 2, 0, 0, 0, 0, 0x80, 1, 0, 0, 42]
+    let f1 = compress("abc".bytes())
+    let f2 = compress("def".bytes())
+    f1.extend(pad)
+    f1.extend(f2)
+    assert_eq(decompress(f1)?, "abcdef".bytes())
+    assert(decompress([]).is_err())
+    assert(decompress([0x01, 4, 0, 0, 0, 0, 0, 0]).is_err())
+    assert(decompress_with(framed, Options { max_size: 100 }).is_err())
+    let bad_crc = framed
+    bad_crc[15] = bad_crc[15] ^ 1
+    assert(decompress(bad_crc).is_err())
+    // Reserved unskippable chunk 0x02
+    let unskip = compress([])
+    unskip.extend([0x02, 0, 0, 0])
+    assert(decompress(unskip).is_err())
+}

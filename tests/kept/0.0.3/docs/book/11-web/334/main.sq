@@ -1,0 +1,29 @@
+import "std/http"
+import "std/task"
+import "std/ws"
+
+fn echo(req: http.Incoming) !net !alloc -> http.Reply {
+    match req.segments() {
+        ["echo"] => ws.accept(req, |socket| {
+            while let .some(msg) = socket.receive()? {
+                if let .text(text) = msg { socket.send("echo: ${text}")? }
+            }
+            .ok
+        })
+        _ => http.empty(404)
+    }
+}
+
+fn main() !io !net !thread !alloc -> Result(unit) {
+    let server = http.listen(http.Server { host: "127.0.0.1", port: 0, threads: 2 })?
+    let url = "ws://127.0.0.1:${server.port()}/echo"
+    let job = task.spawn(|| { let _ = server.run(|req| echo(req)) })
+    let client = ws.connect(url)?
+    client.send("ready")?
+    if let .some(.text(reply)) = client.receive()? { print(reply) }
+    client.close(1000, "")?
+    let _ = client.receive()?
+    server.stop()
+    job.join()
+    .ok
+}

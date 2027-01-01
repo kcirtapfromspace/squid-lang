@@ -1,0 +1,15 @@
+
+test "split UTF-8, CR and comments" {
+    let r = Reader {}
+    for b in "﻿:hi\rid: x\r\nretry: 7\ndata: é\ndata:\r".bytes() {
+        assert(r.feed([b], |_| false)?)
+    }
+    assert(!r.feed([13], |e| e.data != "é\n")?)
+    assert_eq(r.last_id, "x")
+    assert_eq(r.delay_ms, 7)
+}
+
+test "bytes" (xs: Vec(u8)) {
+    let r = Reader {}
+    let _ = r.feed(xs, |_| true)
+}

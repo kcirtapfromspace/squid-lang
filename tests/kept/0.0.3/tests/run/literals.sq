@@ -1,0 +1,29 @@
+// A bare literal takes the type of what stands beside it, whichever comes first.
+fn pick(n: i64) -> Option(u32) { if n > 0 { .some(n.to_u32()) } else { .none } }
+
+fn main() !io !alloc {
+    let small: u8 = 200
+    let wide: u64 = 1
+    let a = if small > 100 { 0 } else { small }
+    let b = if small > 250 { small } else { 7 }
+    let c = if small > 250 { 1 } else if small > 240 { 2 } else { small }
+    let d = match small {
+        1 => 10
+        2 | 3 => { 20 }
+        n if n > 100 => n
+        _ => 0
+    }
+    let e = match small {
+        1 => .none
+        _ => pick(3)
+    }
+    print("${a.to_hex()} ${b.to_hex()} ${c.to_hex()} ${d.to_hex()} ${e}")
+    let bit: i64 = 40
+    print(wide | 1 << bit)
+    print(1 << bit | wide)
+    print((1 << small.to_i64() - 190) + 1)
+    let f = if small > 100 { [] } else { ["x"] }
+    print(f)
+    let g = if small > 100 { 1.5 } else { 2.0 }
+    print(g)
+}

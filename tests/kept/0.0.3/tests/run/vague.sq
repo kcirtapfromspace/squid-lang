@@ -1,0 +1,21 @@
+// A type that is clear only later reaches every part that waited for it.
+struct Two(T) { a: Option(T), b: T }
+enum E(T) { two(Option(T), T), none }
+
+fn pick<T>(xs: Vec(Option(T)), x: T) -> T {
+    let last = x
+    for y in xs { last = y ?? last }
+    last
+}
+
+fn main() !io !alloc {
+    print(Two { a: .none, b: 1 })
+    let xs = [Option.none, .some(1)]
+    print(xs)
+    print(E.two(.none, "x"))
+    print([Result.ok(1), .err("x")])
+    print(if xs.len() > 5 { Option.some(Option.none) } else { .some(.some(1)) })
+    print(pick([Option.none], 1))
+    print([Option.none] == xs)
+    print([[], [[]], [["a"]]])
+}

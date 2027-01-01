@@ -1,0 +1,5 @@
+pass 0: mail
+pass 1: resize
+slot 0: notify
+slot 1: resize
+slot 2: mail

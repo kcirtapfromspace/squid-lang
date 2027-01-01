@@ -1,0 +1,10 @@
+import "std/proc"
+
+fn main() !io !proc !alloc -> Result(unit) {
+    if !proc.catch_stop() { return .err(error("cannot install stop handler")) }
+    let _ = proc.run(["sh", "-c", "kill -TERM ${proc.pid()}"])?
+    if proc.wait_stop(1.0) && proc.stopping() {
+        print("stopped cleanly")
+    }
+    .ok
+}

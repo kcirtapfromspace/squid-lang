@@ -1,0 +1,29 @@
+import "std/sqlite"
+
+struct Ticket { id: i64, title: str, priority: i64 }
+
+fn migrate(db: sqlite.Db) !db !alloc -> Result(unit, sqlite.DbError) {
+    db.transaction(|| {
+        let version = db.query_one<i64>("pragma user_version", [])? ?? 0
+        if version < 1 {
+            db.script("create table tickets(id integer primary key, title text not null)")?
+            db.script("pragma user_version = 1")?
+        }
+        if version < 2 {
+            db.script("alter table tickets add column priority integer not null default 1")?
+            db.script("pragma user_version = 2")?
+        }
+        .ok
+    })
+}
+
+fn main() !io !db !alloc -> Result(unit) {
+    let db = sqlite.memory()?
+    migrate(db)?
+    migrate(db)?
+    let _ = db.exec("insert into tickets(title) values (?)", [.text("fix cache")])?
+    let v = db.query_one<i64>("pragma user_version", [])? ?? 0
+    let row = db.query_one<Ticket>("select id, title, priority from tickets", [])?
+    print("v${v} ${row}")
+    .ok
+}

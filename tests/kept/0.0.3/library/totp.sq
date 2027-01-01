@@ -1,0 +1,14 @@
+
+test "RFC 4226 appendix D and RFC 6238 appendix B" {
+    let k = Key { secret: "12345678901234567890".bytes(), account: "a+b", issuer: "A & B" }
+    for i, code in ["755224", "287082", "359152", "969429", "338314", "254676", "287922", "162583", "399871", "520489"] {
+        assert(k.verify_hotp(i.to_u64(), code)?)
+    }
+    k.digits = 8
+    assert_eq(k.at(59)?, "94287082")
+    k.algorithm = .sha256
+    k.secret = "12345678901234567890123456789012".bytes()
+    assert_eq(k.at(59)?, "46119246")
+    assert_eq(parse(k.uri()?)?, k)
+    assert(k.verify(60, "46119246", 1)?)
+}

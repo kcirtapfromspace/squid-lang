@@ -1,0 +1,7 @@
+fn main() !io !alloc {
+    let items = 7
+    let boxes = 2
+    let exact = items.to_f64() / boxes.to_f64()
+    let low_byte = 260.wrap_u8()
+    print("${items / boxes} full, ${exact.to_fixed(1)} exact, byte ${low_byte}")
+}

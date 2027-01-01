@@ -1,0 +1,5 @@
+import "std/json"
+
+test "messages" (s: str) {
+    if let .some(v) = dispatch(s, |_| .ok(.null)) { let _ = json.parse(v)? }
+}

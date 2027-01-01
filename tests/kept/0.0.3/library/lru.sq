@@ -1,0 +1,12 @@
+
+test "expiry before eviction and recency" {
+    let c = new<i64>(Options { entries: 2, weight: 4 })?
+    c.put("a", 1, 2, .none, 0)?
+    c.put("b", 2, 2, .some(1), 0)?
+    c.put("c", 3, 2, .some(4), 1)?
+    assert_eq(c.get("a", 1), .some(1))
+    c.put("d", 4, 2, .none, 1)?
+    assert(c.get("c", 1).is_none())
+    assert(c.put("a", 9, 5, .none, 1).is_err())
+    assert_eq(c.get("a", 1), .some(1))
+}

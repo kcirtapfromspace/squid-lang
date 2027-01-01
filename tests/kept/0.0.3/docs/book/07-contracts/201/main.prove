@@ -1,0 +1,6 @@
+$ squidc prove main.sq
+main.sq
+  left_over                        proved, 4 checks
+
+1 function, 1 without anything open; 4 of 4 checks proved
+without contracts: 1 function, 1 without anything open; 1 of 1 check proved

@@ -1,0 +1,2 @@
+
+test "the machine is one that is known" { assert(["arm64-macos", "arm64-linux", "x64-macos", "x64-linux", ""].contains(machine())) }

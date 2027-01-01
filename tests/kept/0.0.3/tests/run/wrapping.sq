@@ -1,0 +1,13 @@
+fn main() !io !alloc {
+    let low = -9223372036854775807 - 1
+    let high = 9223372036854775807
+    print("${low.wrapping_sub(1)} ${high.wrapping_add(1)} ${low.wrapping_mul(-1)}")
+    let zero: u64 = 0
+    print("${zero.wrapping_sub(1)} ${zero.wrapping_sub(1).wrapping_mul(3)} ${zero.wrapping_sub(1).wrapping_add(2)}")
+    let small: u32 = 7
+    print("${small.wrapping_sub(8)} ${small.wrapping_mul(1431655766)} ${small.wrapping_sub(8).wrapping_add(1)}")
+    let one: u64 = 1
+    for x in [zero, one, one << 5, one << 63, zero.wrapping_sub(1), 40] {
+        print("${x}: ${x.leading_zeros()} ${x.trailing_zeros()} ${x.count_ones()}")
+    }
+}

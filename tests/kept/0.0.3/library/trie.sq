@@ -1,0 +1,31 @@
+
+test "exact keys" {
+    let t = new<i64>()
+    t.insert("é", 1)
+    t.insert("a", 2)
+    t.insert("", 3)
+    assert_eq(t.with_prefix("").map(|e| e.key), ["", "a", "é"])
+    assert_eq(t.remove("a"), .some(2))
+    assert_eq(t.get("a"), .none)
+    assert_eq(t.len(), 2)
+}
+
+test "two defaults" {
+    let r = routes<i64>()
+    r.insert("::/0", 6)?
+    r.insert("0.0.0.0/0", 4)?
+    r.insert("2001:db8::/32", 1)?
+    assert_eq(r.lookup("2001:0DB8:0:0:0:0:0:1")?, .some(1))
+    assert_eq(r.lookup("::1")?, .some(6))
+    assert_eq(r.lookup("127.0.0.1")?, .some(4))
+}
+
+test "unicode" (s: str) {
+    let t = new<i64>()
+    t.insert(s, 1)
+    assert_eq(t.with_prefix(s).len(), 1)
+    assert_eq(t.longest(s + "!"), .some(Entry { key: s, value: 1 }))
+    let r = routes<i64>()
+    let _ = r.insert(s, 1)
+    let _ = r.lookup(s)
+}

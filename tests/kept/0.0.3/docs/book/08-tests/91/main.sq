@@ -1,0 +1,17 @@
+import "std/fs"
+
+fn record(path: str, event: str) !alloc !fs -> Result(unit) {
+    fs.append_text(path, "${event}\n")?
+    .ok
+}
+
+fn main() {}
+
+test "keep earlier entries" {
+    let dir = fs.temp_dir()?
+    defer { let _ = fs.remove_all(dir) }
+    let path = "${dir}/events"
+    record(path, "packed")?
+    record(path, "sent")?
+    assert_eq(fs.read_text(path)?, "packed\nsent\n")
+}

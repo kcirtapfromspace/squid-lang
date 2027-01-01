@@ -1,0 +1,72 @@
+
+test "machine integers" (n: i64) {
+    let x = from(n)
+    assert_eq(x.to_i64(), .some(n))
+    assert_eq(x.to_f64(), n.to_f64())
+    assert_eq(x.is_even(), n % 2 == 0)
+}
+
+test "conversion limits" {
+    assert_eq(parse("9223372036854775808")?.to_i64(), .none)
+    assert_eq(from(99).sqrt(), from(9))
+    if let .ok(_) = from_hex("f".repeat(32769)) { assert(false) }
+    if let .ok(_) = parse("1" + "0".repeat(40000))?.hex() { assert(false) }
+}
+
+test "signs" {
+    let a = parse("-31")?
+    let b = from_hex("F")?
+    assert_eq(a.divmod(b)?.r.show(), "-1")
+    assert_eq(a.shift(-1)?.show(), "-15")
+    assert_eq(a.pow_mod(b, b)?.show(), "14")
+    assert_eq(b.pow(2)?.show(), "225")
+    assert_eq(a.gcd(b).show(), "1")
+}
+
+test "read arbitrary text" (s: str) {
+    if let .ok(n) = parse(s) { assert_eq(from_hex(n.hex()?)?, n) }
+    if let .ok(n) = from_hex(s) { assert_eq(parse(n.show())?, n) }
+}
+
+test "carry and borrow through all ones" {
+    let ones = from_hex("f".repeat(1024))?
+    let one = from(1)
+    let next = one.shift(4096)?
+    assert_eq(ones.add(one), next)
+    assert_eq(next.sub(one), ones)
+    assert_eq(ones.sub(next), one.neg())
+    assert_eq(ones.add(ones.neg()), Int {})
+    assert_eq(ones.mul(ones), next.shift(4096)?.sub(next.add(next)).add(one))
+    let word = from_hex("ffffffff")?
+    assert_eq(ones.mul(word).divmod(word)?, Division { q: ones, r: Int {} })
+    assert_eq(ones.hex()?, "f".repeat(1024))
+}
+
+test "binary and decimal borders" {
+    let one = from(1)
+    for k in [32, 64, 96, 128, 256, 1024, 2048, 4096] {
+        for bits in k - 1..k + 2 {
+            let p = one.shift(bits)?
+            for x in [p.sub(one), p, p.add(one)] {
+                assert_eq(parse(x.show())?, x)
+                assert_eq(from_hex(x.hex()?)?, x)
+                assert_eq(x.neg().shift(bits)?.shift(-bits)?, x.neg())
+                assert_eq(x.mul(x).divmod(x)?.q, x)
+            }
+        }
+    }
+    for k in [9, 18, 288, 576, 1152, 100000] {
+        let s = "1" + "0".repeat(k)
+        assert_eq(parse(s)?.show(), s)
+        assert_eq(parse(s)?.sub(one).show(), "9".repeat(k))
+    }
+    let max = "f".repeat(32768)
+    assert_eq(from_hex(max)?.hex()?, max)
+    if let .ok(_) = from_hex(max)?.add(one).hex() { assert(false) }
+    assert_eq(parse("-000")?, Int {})
+    assert_eq(from_hex("-000")?, Int {})
+    assert_eq(from(0).pow(1000000)?, Int {})
+    assert_eq(from(1).pow(111111)?, one)
+    if let .ok(_) = from(1).pow(111112) { assert(false) }
+    if let .ok(_) = from(1000000000).pow(55556) { assert(false) }
+}

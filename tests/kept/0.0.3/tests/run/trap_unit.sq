@@ -1,0 +1,10 @@
+// An element that is nothing still has to be there.
+fn main() !io {
+    let a: [unit; 0] = []
+    let b = [42; 1]
+    let i = 0
+    print({
+        a[i]
+        b[i]
+    })
+}

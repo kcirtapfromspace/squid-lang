@@ -1,0 +1,50 @@
+
+test "ELF64, Mach-O 64 and ar archive parsing" {
+    // Minimal ELF64 LE x86_64 executable header
+    let elf = Vec.filled(64, 0.to_u8())
+    elf[0] = 0x7F
+    elf[1] = 0x45
+    elf[2] = 0x4C
+    elf[3] = 0x46
+    elf[4] = 2
+    elf[5] = 1
+    elf[6] = 1
+    elf[16] = 2
+    elf[18] = 62
+    let eb = parse_elf(elf)?
+    assert_eq(eb.header.bits, 64)
+    assert_eq(eb.header.arch, "x86_64")
+    assert_eq(eb.header.kind, "executable")
+    // Minimal Mach-O 64 LE arm64 executable with one LC_LOAD_DYLIB
+    let mo = Vec.filled(68, 0.to_u8())
+    mo[0] = 0xCF
+    mo[1] = 0xFA
+    mo[2] = 0xED
+    mo[3] = 0xFE
+    mo[4] = 12
+    mo[7] = 1
+    mo[12] = 2
+    mo[16] = 1
+    mo[20] = 36
+    mo[32] = 0x0C
+    mo[36] = 36
+    mo[40] = 24
+    let short_lib = "liba.dylib".bytes()
+    for i in 0..short_lib.len() { mo[56 + i] = short_lib[i] }
+    let mb = parse_macho(mo)?
+    assert_eq(mb.header.arch, "arm64")
+    assert_eq(mb.libraries, ["liba.dylib"])
+    // Unix ar archive with BSD #1/ long name and odd-size padding
+    let ar = "!<arch>\n#1/12           100         0     0     100644  17        `\nlongname.txthello\n".bytes()
+    let ms = parse_archive(ar)?
+    assert_eq(ms.len(), 1)
+    assert_eq(ms[0].name, "longname.txt")
+    assert_eq(ms[0].size, 5)
+    assert(parse([]).is_err() && parse([1, 2, 3, 4]).is_err())
+}
+
+test "GNU ar 64-bit symbol table" {
+    let ar = "!<arch>\n/SYM64/         0           0     0     0       8         `\n".bytes()
+    ar.extend(Vec.filled(8, 0.to_u8()))
+    assert_eq(parse_archive(ar)?[0].name, "/SYM64/")
+}

@@ -1,0 +1,21 @@
+
+test "clusters and cells" {
+    assert_eq(graphemes("á🇨🇦👩‍🚀"), ["á", "🇨🇦", "👩‍🚀"])
+    assert_eq(width("á🇨🇦👩‍🚀界"), 7)
+    assert_eq(category(65), "Lu")
+    assert_eq(fold("Straße"), "strasse")
+    assert_eq(nfc("Å"), "Å")
+    assert_eq(nfd("각"), "각")
+}
+
+test "canonical round trip" (s: str) {
+    assert_eq(nfc(nfd(s)), nfc(s))
+    assert_eq(graphemes(s).join(""), s)
+}
+
+test "capitals" {
+    assert_eq(upper("España, Straße, ﬁn, ŉ, ça va, ήλιος, мир, ǆ, 中文 1a"), "ESPAÑA, STRASSE, FIN, ʼN, ÇA VA, ΉΛΙΟΣ, МИР, Ǆ, 中文 1A")
+    assert_eq(lower("ESPAÑA, ẞ, ΉΛΙΟ, МИР, Ǆ, İ"), "españa, ß, ήλιο, мир, ǆ, i\u{307}")
+}
+
+test "any text in capitals" (s: str) { assert_eq(upper(upper(s)), upper(s)) }

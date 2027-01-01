@@ -1,0 +1,8 @@
+index 2
+value
+[0, 0, 7]
+index -1
+value
+tests/run/arrays_trap.sq:14:5: trap: index -1 is out of range; the length is 3
+  in main
+exit 134

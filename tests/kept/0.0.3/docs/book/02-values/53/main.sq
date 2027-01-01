@@ -1,0 +1,6 @@
+fn main() !io {
+    let most = 9223372036854775807
+    print(most.checked_add(1) ?? 0)
+    print(most.checked_sub(1) ?? 0)
+    print(7.checked_div(0).is_none())
+}

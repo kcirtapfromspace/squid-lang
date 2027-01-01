@@ -1,0 +1,16 @@
+ok  VP8L alpha hint off
+ok  VP8L one entropy tile using group 1001
+ok  WebP wider than a picture can be
+ok  P6 header only
+ok  GIF background index 1
+ok  GIF control on plain text, then opaque image
+ok  APP1 orientation 6 after SOF, read vs size
+ok  3x2 red red blue, 4:2:0, smooth
+ok  Adobe RGB, transform 0, IDs 1 2 3
+ok  SOF1 with DQT 0 changed before scan 2
+ok  USE_MY_METRICS, no HVAR or composite deltas advance/xMin
+ok  gvar left and right phantom deltas +30 and +60 advance/xMin
+ok  gvar and HVAR peak/end 5505/16384 advance/xMin
+ok  gvar points 0,0,14,14 with deltas 10,20,15,25 advance/xMin
+ok  avar v2 at min width adds 0.5 to normalized weight advance/xMin
+ok  HVAR delta -2 at normalized 0.75 advance/xMin

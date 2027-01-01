@@ -1,0 +1,11 @@
+import "std/term"
+
+fn main() !io !env !alloc -> Result(unit) {
+    let rows = [
+        ["service", "status", "latency"],
+        ["api", term.color("up", .green), "4 ms"],
+        ["worker", term.color("slow", .yellow), "120 ms"],
+    ]
+    write(term.table(rows)?)
+    .ok
+}

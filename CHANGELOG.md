@@ -9,6 +9,10 @@ To install the newest, or to update:
 curl -fsSL https://squid-lang.org/install.sh | sh
 ```
 
+## Next
+
+- Nothing yet.
+
 ## 0.0.3 (2027-01-01)
 
 - **Releases are counted from now on**: this one is 0.0.3, the third, and the next will be 0.0.4. 0.2.0 and 0.2.1 keep their names, and this one is newer than both. A number says which came later, and no longer looks as if it said how finished Squid is. The promise below holds as before.

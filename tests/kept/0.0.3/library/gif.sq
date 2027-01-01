@@ -1,0 +1,17 @@
+import "std/bytes"
+import "std/hash"
+
+test "the pixels of ImageMagick" {
+    let a = read(bytes.from_base64("R0lGODlhBQALAPIAAJ4HYNICNRkE6lsJ3VcLrp0En3QAfwAAACH5BAAAAAAALAAAAAAFAAsAQAMXGKoyNALIKQt4hBjB+VJUIRLFNkBQwyUAOw==")?)?
+    assert_eq([a.width, a.height, hash.crc32(a.pixels).to_i64()], [5, 11, 1310977274])
+    let b = read(bytes.from_base64("R0lGODlhCQAEAPAAAAAAAAD/ACH5BAEAAAAALAAAAAAJAAQAAAIIhI8QG8mdYgEAOw==")?)?
+    assert_eq([b.width, b.height, hash.crc32(b.pixels).to_i64()], [9, 4, 446101006])
+}
+
+test "damaged files" (at: Vec(i64), to: Vec(u8), cut: i64, x: Vec(u8)) {
+    let d = bytes.from_base64("R0lGODlhBQALAPIAAJ4HYNICNRkE6lsJ3VcLrp0En3QAfwAAACH5BAAAAAAALAAAAAAFAAsAQAMXGKoyNALIKQt4hBjB+VJUIRLFNkBQwyUAOw==")?
+    for i, a in at { d[(a % d.len()).abs()] = to.get(i) ?? 255 }
+    let _ = read(d)
+    let _ = read(d[..(cut % d.len()).abs()])
+    let _ = read(bytes.concat("GIF89a".bytes(), x))
+}

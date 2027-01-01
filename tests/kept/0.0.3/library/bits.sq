@@ -1,0 +1,24 @@
+
+test "word boundaries" {
+    let a = new()
+    a.insert(63)
+    a.insert(64)
+    a.insert(4294967295)
+    assert_eq(a.after(63), .some(64))
+    assert_eq(a.after(64), .some(4294967295))
+    assert_eq(a.after(4294967295), .none)
+    a.remove(64)
+    assert_eq(a.len(), 2)
+}
+
+test "partition" (xs: Vec(u32)) {
+    let a = new()
+    let b = new()
+    for i, x in xs {
+        a.insert(x)
+        if i % 2 == 0 { b.insert(x) }
+    }
+    assert_eq(a.xor(b).items(), a.minus(b).items())
+    assert_eq(a.intersection(b).items(), b.items())
+    assert_eq(a.union(b).items(), a.items())
+}

@@ -1,0 +1,8 @@
+import "std/fs"
+import "std/http"
+
+fn main() !fs !net !alloc -> Result(unit) {
+    let certificate = http.certificate(fs.read_text("fullchain.pem")?, fs.read_text("privkey.pem")?)?
+    let server = http.Server { port: 443, certificate: .some(certificate), http3: true }
+    .ok(http.serve(server, |req| http.text(200, "hello over HTTP/${req.version}\n"))?)
+}

@@ -1,0 +1,18 @@
+import "std/fs"
+import "std/http"
+import "std/task"
+import "std/time"
+
+fn pem(name: str) !fs !alloc -> str { fs.read_text("/etc/ssl/example.org/${name}.pem") ?? "" }
+
+fn main() !io !fs !net !thread !time !alloc -> Result(unit) {
+    let certificate = http.certificate(pem("fullchain"), pem("privkey"))?
+    let _ = task.spawn(|| {
+        while true {
+            time.sleep(3600.0)
+            if let .err(e) = certificate.replace(pem("fullchain"), pem("privkey")) { eprint(e) }
+        }
+    })
+    let server = http.Server { port: 443, certificate: .some(certificate) }
+    .ok(http.serve(server, |_req| http.text(200, "hello over TLS"))?)
+}

@@ -1,0 +1,18 @@
+
+test "sample summaries" {
+    let xs = [3.0, 1.0, 2.0]
+    assert_eq(min_max(xs)?, Extrema { min: 1.0, max: 3.0 })
+    assert_eq(median(xs)?, 2.0)
+    assert_eq(stddev(xs)?, 1.0)
+    if let .ok(_) = min_max([]) { assert(false) }
+}
+
+test "bins and clusters" {
+    assert_eq(histogram([-1.0, 0.0, 1.0], [0.0, 1.0])?, [1, 1, 1])
+    let c = kmeans([[0.0], [2.0], [8.0], [10.0]], 2, Options { seed: 7 })?
+    assert(c.contains([1.0]) && c.contains([9.0]))
+}
+
+test "percentiles" (xs: Vec(f64), p: f64) {
+    if let .ok(v) = quantile(xs, p) { assert(!v.is_nan()) }
+}

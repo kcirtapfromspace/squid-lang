@@ -1,0 +1,11 @@
+
+test "PCM endpoints and padding" {
+    let c = Clip { samples: [-1.0, 0.0, 1.0] }
+    let b = write(c, .pcm8)?
+    assert_eq(b[44..], [0, 128, 255, 0])
+    assert_eq(read(b)?.samples, [-1.0, 0.0, 0.9921875])
+    for i in 0..b.len() { assert(read(b[..i]).is_err()) }
+    assert_eq(read(write(c, .float32)?)?, c)
+}
+
+test "corrupt input" (b: Vec(u8)) { let _ = read(b) }

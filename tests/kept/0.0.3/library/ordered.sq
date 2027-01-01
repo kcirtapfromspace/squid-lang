@@ -1,0 +1,10 @@
+
+test "distinct" (xs: Vec(i64)) {
+    let s = set<i64>()
+    for x in xs { s.insert(x) }
+    for x in xs { assert(s.contains(x)) }
+    for x in xs { s.remove(x) }
+    assert(s.is_empty())
+    assert_eq(s.before(0), .none)
+    assert_eq(s.items(), [])
+}

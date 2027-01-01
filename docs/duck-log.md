@@ -20884,3 +20884,28 @@ Multiple selection is opt-in. The selection message carries the primary key and 
 An external accessibility client selected two rows. AppKit showed two selected rows immediately but the footer kept the old count until another key was pressed. Waiting for an NSEvent missed accessibility actions delivered by other run-loop sources. The gallery now waits for a source and reads the native changes even when there is no queued event. Six external checks pass, including keyboard navigation, search, resizing, bulk actions and Unicode input. The field editor test also holds marked Japanese text across a render and delivers it once when committed.
 
 The host now leaves native values alone on frame-only changes. The live probe launches the gallery and Ghostty through Launch Services for the same four-second resize schedule. In one run the driver sent 235 and 239 requests. In another it sent 132 and 240. The second run observed 128 and 127 geometry changes. A complete capture sample can arrive without a geometry change. The report includes both counts. Rex was sampled passively because its client declined a separate window. These measurements cannot establish a relative speed ranking.
+
+## Round 49: one second to reach the machine itself, 2027-01-01
+
+After PR #4 was merged, the same commit (0472f74) ran three times on GitHub: on the pull request, on the push to `main` and on the tag. The first and the third were green. The second had one red job, `test (macos-latest, all)`, by one test of the library:
+
+    FAIL a timeout in the middle of a line loses nothing (1004 ms)
+    compiler/lib/std/net.sq:175:13: error: connect: Operation timed out
+
+**The cause** is the limit in the test. It listens on a port of its own and connects to it with a limit of one second; 1004 ms is that limit running out. The runtime does the ordinary thing (`compiler/lib/runtime/dial.c`): the listener is ready before `listen` returns, the connect is non-blocking, and it waits for the socket until the limit and then reads `SO_ERROR`. The address was a number, so no second address was tried. What is left is a runner that stood still for a second. Nobody saw that happen, and it did not happen here: with the limit of one second the test passed 25 times of 25 on this Mac, at a load of 15 to 45 on 18 processors.
+
+**The repair**: the limit is ten seconds wherever a test connects to a listener that it started itself, and does not measure how long that takes. That is nine places in the library (`net.sq` four, `http.sq` three, `mail.sq` and `ws.sq` one each) and nine in the test scripts (`tests/audit.py` six, `tests/http_stress.py` two, `tests/confine.py` one). The limit of a connect is not the limit for reading and writing, which a socket has by itself and which these tests set where they need one, so nothing else waits longer. A test that fails still fails, after ten seconds instead of one.
+
+This repairs a test that was red once in three runs of one commit, by taking away the number that made it red. It does not show that the runner stalled.
+
+**Codex** read the nine changes in the library and found nothing against them: none measures the speed of a connection, none inherits the limit, and it saw no fault in `dial.c`. It called the stalled runner plausible and not proved. It found the nine places in the test scripts, which had the same one or two seconds; they are changed as well. It would leave the short limits of the Redis tests in `tests/libs.py`, which also hold for what is read and written afterwards, and they are left. It ran nothing.
+
+**Tried**: `std/net` 6 passed, `std/http` 35, `std/mail` 32, `std/ws` 43; `tests/audit.py` 5 of 5, `tests/confine.py` 0 failures on a Mac, `tests/http_stress.py` with 53,897 requests a second.
+
+### Published
+
+0.0.3 went out on 2027-01-01 at 14:30 UTC, as the latest release and under the title "Squid 0.0.3, early alpha". Before that, the files of the draft were compared with `SHA256SUMS` and with GitHub's attestations, and installed with `tools/install.sh` from those files: on this Mac, and in fresh containers of Ubuntu 24.04 on ARM, of Ubuntu 24.04 on x86-64 under emulation, and of Alpine 3.21, none of which had a C compiler. On each a program was run, tested and built, and a new project made and run. The binary for Intel Macs was not tried by hand, as this Mac has no Rosetta; the workflow had installed and used it on `macos-15-intel`. After the release, the installer that squid-lang.org gives out today, which still names the old address, installed 0.0.3.
+
+The notes of the release lead to `CHANGELOG.md` at the tag and not to `squid-lang.org/changelog/`: that page is not public yet, because the cluster cannot fetch the image of the new repository until its package is public.
+
+`tests/kept/0.0.3` holds what 0.0.3 compiled, and `tests/kept.py` now asks it of every change: 186 programs, 1,452 signatures of the library and 236 of its tests. The next version is 0.0.4-dev.

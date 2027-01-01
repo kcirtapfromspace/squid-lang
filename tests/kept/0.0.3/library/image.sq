@@ -1,0 +1,38 @@
+import "std/color"
+
+test "formats and transformations" {
+    let im = Image { width: 2, height: 1, pixels: [0, 0, 0, 255, 255, 255, 255, 255] }
+    for fmt in [Format.png, .ppm, .bmp] {
+        let data = im.write(fmt)?
+        assert_eq(read(data)?, im)
+        for i in 0..data.len() { assert(read(data[..i]).is_err()) }
+    }
+    assert_eq(read(im.write(.jpeg)?)?.width, 2)
+    assert_eq(im.rotate(1, false)?.rotate(-1, false)?, im)
+    assert_eq(im.rotate(0, true)?.crop(0, 0, 1, 1)?.pixels, [255, 255, 255, 255])
+    for f in [Filter.box, .bilinear, .lanczos] {
+        assert_eq(im.resize(1, 1, f)?.pixels, [188, 188, 188, 255])
+    }
+}
+
+test "coverage and clipping" {
+    let canvas = new(2, 2)?
+    let white = color.parse("white")?
+    let p = Point { x: 0.5, y: 0.5 }
+    let q = Point { x: 1.5, y: 1.5 }
+    canvas.draw(.rect(p, q), white)?
+    assert_eq(canvas.pixels[3], 64)
+    canvas.draw(.circle(p, 0.5), white)?
+    canvas.draw(.line(p, q, 1.0), white)?
+    assert_eq(canvas.pixels[15], 255)
+    let dest = new(1, 1)?
+    dest.blend(canvas, -1, -1)?
+    assert_eq(dest.pixels, [255, 255, 255, 255])
+}
+
+test "bad files and sizes" (data: Vec(u8), x: i64) {
+    let _ = read(data)
+    let im = new(1, 1)?
+    let _ = im.crop(x, x, 1, 1)
+    let _ = im.blend(new(1, 1)?, x, x)
+}

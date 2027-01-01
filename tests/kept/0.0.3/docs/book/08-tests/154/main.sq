@@ -1,0 +1,18 @@
+// trap: there is one parcel too many
+struct Order { name: str, grams: i64 }
+
+fn price(orders: Vec(Order), at: i64) -> i64 {
+    let order = orders[at]
+    if order.grams <= 500 { 90 } else { 150 }
+}
+
+fn total(orders: Vec(Order)) -> i64 {
+    let sum = 0
+    for i in 0..orders.len() + 1 { sum += price(orders, i) }
+    sum
+}
+
+fn main() !io !alloc {
+    print("weighing")
+    print(total([Order { name: "bulbs", grams: 420 }, Order { name: "seed", grams: 900 }]))
+}

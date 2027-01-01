@@ -1,0 +1,96 @@
+// Generics, traits, closures.
+trait Animal {
+    fn name(self) -> str
+    fn legs(self) -> i64
+}
+
+struct Dog { called: str }
+struct Bird {}
+
+impl Animal for Dog {
+    fn name(self) -> str { self.called }
+    fn legs(self) -> i64 { 4 }
+}
+
+impl Animal for Bird {
+    fn name(self) -> str { "bird" }
+    fn legs(self) -> i64 { 2 }
+}
+
+fn describe<T: Animal>(x: T) !alloc -> str { "${x.name()} has ${x.legs()} legs" }
+
+struct Stack(T) { items: Vec(T) }
+
+fn Stack.new<T>() -> Stack(T) { Stack { items: [] } }
+fn Stack.push<T>(mut self: Stack(T), x: T) !alloc { self.items.push(x) }
+fn Stack.pop<T>(mut self: Stack(T)) !alloc -> Option(T) { self.items.pop() }
+
+enum Tree(T) { leaf, node(Tree(T), T, Tree(T)) }
+
+fn Tree.insert<T: Ord>(self: Tree(T), x: T) !alloc -> Tree(T) {
+    match self {
+        .leaf => .node(.leaf, x, .leaf)
+        .node(l, y, r) if x < y => .node(l.insert(x), y, r)
+        .node(l, y, r) => .node(l, y, r.insert(x))
+    }
+}
+
+fn Tree.each<T>(self: Tree(T), f: fn(T) !any) {
+    if let .node(l, x, r) = self {
+        l.each(f)
+        f(x)
+        r.each(f)
+    }
+}
+
+fn adder(n: i64) !alloc -> fn(i64) -> i64 { |x| x + n }
+
+fn twice(f: fn(i64) !any -> i64, x: i64) -> i64 { f(f(x)) }
+
+fn double(x: i64) -> i64 { x * 2 }
+
+fn apply_all(fs: Vec(fn(i64) -> i64), x: i64) -> i64 {
+    let out = x
+    for f in fs { out = f(out) }
+    out
+}
+
+fn bump(mut n: i64, f: fn(mut i64) !any) { f(mut n) }
+
+fn main() !io !alloc {
+    print(describe(Dog { called: "rex" }))
+    print(describe(Bird {}))
+
+    let s: Stack(str) = Stack.new()
+    s.push("a")
+    s.push("b")
+    print("${s.pop()} ${s.pop()} ${s.pop()}")
+
+    let t: Tree(i64) = .leaf
+    for x in [5, 2, 8, 1, 9, 3] { t = t.insert(x) }
+    t.each(|x| print(x))
+
+    let add5 = adder(5)
+    print(twice(add5, 1))
+    print(twice(double, 3))
+    print(apply_all([add5, double, |x| x - 1], 10))
+
+    let words = ["pear", "fig", "banana", "kiwi"]
+    words.sort()
+    print(words)
+    words.sort_by_key(|w| w.len())
+    print(words)
+    words.sort_by(|a, b| a > b)
+    print(words)
+    print(words.map(|w| w.len()).filter(|n| n > 3))
+    print([1, 2, 3].fold(0, |a, b| a + b))
+    print(["x", "y"].join("-"))
+    let suffix = "!"
+    print(words.map(|w| w + suffix).join(" "))
+    let n = 1
+    bump(mut n, |mut x| x += 41)
+    print(n)
+    print("${[3, 1, 2].max()} ${[3, 1, 2].min()} ${max("a", "b")}")
+    let set = HashSet.from([1, 2, 2, 3])
+    print("${set.len()} ${set.contains(2)} ${set.contains(9)}")
+}

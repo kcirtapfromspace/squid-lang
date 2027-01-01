@@ -1,0 +1,56 @@
+/// Which links of a page are broken? Sixteen at a time: links.sq https://example.org/
+import "std/env"
+import "std/html"
+import "std/http"
+import "std/regex"
+import "std/task"
+import "std/url"
+
+struct Found { link: str, wrong: str }
+
+/// Where the links of a page lead to, each once. Mail addresses and the like are left out.
+fn links(page: str, at: url.Url) !alloc -> Result(Vec(str)) {
+    let out: Vec(str) = []
+    for m in regex.compile("<a\\s[^>]*href=\"([^\"]+)\"")?.find_all(page) {
+        let .ok(to) = at.join(html.unescape(m.groups[1] ?? "")) else { continue }
+        to.fragment = ""
+        let link = to.show()
+        if !out.contains(link) { out.push(link) }
+    }
+    .ok(out)
+}
+
+/// What is wrong with a link, "" if nothing.
+fn look(link: str) !alloc !net -> str {
+    match http.get(link) {
+        .ok(r) => if r.status < 400 { "" } else { "${r.status}" }
+        .err(e) => e.show()
+    }
+}
+
+fn main() !io !alloc !net !thread !env -> Result(unit) {
+    let start = env.args().first().ok_or(error("links.sq URL"))?
+    let page = http.get(start)?.ok_status()?
+    let all = links(page.text(), url.parse(start)?)?
+    let work: task.Channel(str) = task.Channel.new(all.len())
+    for link in all { let _ = work.send(link) }
+    work.close()
+    let ids = Vec.filled(min(16, all.len()), 0)
+    let workers = ids.map(|_| task.spawn(|| {
+        let bad: Vec(Found) = []
+        while let .some(link) = work.receive() {
+            let wrong = look(link)
+            if wrong != "" { bad.push(Found { link, wrong }) }
+        }
+        bad
+    }))
+    let bad: Vec(Found) = []
+    for w in workers { bad.extend(w.join()) }
+    for b in bad { print("${b.link}: ${b.wrong}") }
+    .ok(print("${all.len()} links, ${bad.len()} broken"))
+}
+
+test "links are made whole, and each is looked at once" {
+    let page = "<a href=\"../b\">b</a> <a class=x href=\"/c?x=1&amp;y=2\"> <a href=\"../b#part\"> <a href=\"mailto:a@b\">"
+    assert_eq(links(page, url.parse("https://a.example/one/two/")?)?, ["https://a.example/one/b", "https://a.example/c?x=1&y=2"])
+}

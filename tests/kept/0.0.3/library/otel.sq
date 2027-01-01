@@ -1,0 +1,10 @@
+
+test "trace context example" {
+    let s = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    let c = parse(s)?
+    assert_eq(c.header()?, s)
+    let next = child(.some(c))
+    assert_eq(next.parent, c.span)
+    assert_eq(next.trace, c.trace)
+    if let .ok(_) = parse("00-00000000000000000000000000000000-00f067aa0ba902b7-01") { assert(false) }
+}

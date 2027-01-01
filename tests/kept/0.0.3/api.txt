@@ -1,0 +1,1452 @@
+std/audio.AudioError struct AudioError { | message: str }
+std/audio.AudioError.show fn AudioError.show(self) -> str
+std/audio.Complex struct Complex { | re: f64 | im: f64 = 0.0 }
+std/audio.Envelope struct Envelope { | attack: i64 = 0 | decay: i64 = 0 | sustain: f64 = 1.0 | release: i64 = 0 }
+std/audio.Filter enum Filter { | low_pass | high_pass }
+std/audio.Options struct Options { | rate: i64 = 44100 | hz: f64 = 440.0 | seed: u64 = 0 }
+std/audio.Wave enum Wave { | sine | saw | square | noise }
+std/audio.envelope fn envelope(c: Clip, e: Envelope) !alloc -> Result(Clip, AudioError)
+std/audio.fft fn fft(input: Vec(Complex), inverse: bool) !alloc -> Result(Vec(Complex), AudioError)
+std/audio.filter fn filter(c: Clip, kind: Filter, hz: f64) !alloc -> Result(Clip, AudioError)
+std/audio.mix fn mix(a: Clip, b: Clip, gain: f64) !alloc -> Result(Clip, AudioError)
+std/audio.resample fn resample(c: Clip, rate: i64) !alloc -> Result(Clip, AudioError)
+std/audio.source fn source(wave: Wave, frames: i64, o: Options) !alloc -> Result(Clip, AudioError)
+std/base.BaseError struct BaseError { | message: str }
+std/base.BaseError.show fn BaseError.show(self) -> str
+std/base.base32 fn base32(data: Vec(u8)) !alloc -> str
+std/base.base58 fn base58(data: Vec(u8)) !alloc -> Result(str, BaseError)
+std/base.base85 fn base85(data: Vec(u8)) !alloc -> str
+std/base.crockford fn crockford(x: u64) !alloc -> str
+std/base.from_base32 fn from_base32(text: str) !alloc -> Result(Vec(u8), BaseError)
+std/base.from_base58 fn from_base58(text: str) !alloc -> Result(Vec(u8), BaseError)
+std/base.from_base85 fn from_base85(text: str) !alloc -> Result(Vec(u8), BaseError)
+std/base.from_crockford fn from_crockford(text: str) -> Result(u64, BaseError)
+std/base.from_leb fn from_leb(data: Vec(u8)) !alloc -> Result(u64, BaseError)
+std/base.from_sleb fn from_sleb(data: Vec(u8)) !alloc -> Result(i64, BaseError)
+std/base.leb fn leb(x: u64) !alloc -> Vec(u8)
+std/base.sleb fn sleb(x: i64) !alloc -> Vec(u8)
+std/base.unzigzag fn unzigzag(x: u64) -> i64
+std/base.zigzag fn zigzag(x: i64) -> u64
+std/bigint.Division struct Division { | q: Int | r: Int }
+std/bigint.Int struct Int { }
+std/bigint.Int.abs fn Int.abs(self) -> Int
+std/bigint.Int.add fn Int.add(self, b: Int) !alloc -> Int
+std/bigint.Int.cmp fn Int.cmp(self, b: Int) -> i64
+std/bigint.Int.divmod fn Int.divmod(self, b: Int) !alloc -> Result(Division, IntError)
+std/bigint.Int.gcd fn Int.gcd(self, b: Int) !alloc -> Int
+std/bigint.Int.hex fn Int.hex(self) !alloc -> Result(str, IntError)
+std/bigint.Int.is_even fn Int.is_even(self) -> bool
+std/bigint.Int.mul fn Int.mul(self, b: Int) !alloc -> Int
+std/bigint.Int.neg fn Int.neg(self) -> Int
+std/bigint.Int.pow fn Int.pow(self, e: i64) !alloc -> Result(Int, IntError)
+std/bigint.Int.pow_mod fn Int.pow_mod(self, e: Int, m: Int) !alloc -> Result(Int, IntError)
+std/bigint.Int.shift fn Int.shift(self, bits: i64) !alloc -> Result(Int, IntError)
+std/bigint.Int.show fn Int.show(self) !alloc -> str
+std/bigint.Int.sign fn Int.sign(self) -> i64
+std/bigint.Int.sqrt fn Int.sqrt(self) !alloc -> Int
+std/bigint.Int.sub fn Int.sub(self, b: Int) !alloc -> Int
+std/bigint.Int.to_f64 fn Int.to_f64(self) !alloc -> f64
+std/bigint.Int.to_i64 fn Int.to_i64(self) !alloc -> Option(i64)
+std/bigint.IntError struct IntError { | message: str }
+std/bigint.IntError.show fn IntError.show(self) -> str
+std/bigint.from fn from(n: i64) !alloc -> Int
+std/bigint.from_hex fn from_hex(text: str) !alloc -> Result(Int, IntError)
+std/bigint.parse fn parse(text: str) !alloc -> Result(Int, IntError)
+std/binfmt.ArchiveMember struct ArchiveMember { | name: str | size: i64 | offset: i64 | mtime: i64 | mode: i64 }
+std/binfmt.Binary struct Binary { | header: Header | segments: Vec(Segment) = [] | sections: Vec(Section) = [] | symbols: Vec(Symbol) = [] | libraries: Vec(str) = [] }
+std/binfmt.BinfmtError struct BinfmtError { | message: str }
+std/binfmt.BinfmtError.show fn BinfmtError.show(self) !alloc -> str
+std/binfmt.FatSlice struct FatSlice { | arch: str | cpu_type: u32 | cpu_subtype: u32 | offset: i64 | size: i64 | binary: Binary }
+std/binfmt.Format enum Format { | elf | macho | universal | ar }
+std/binfmt.Header struct Header { | format: Format | bits: i64 | little_endian: bool | kind: str | arch: str | entry: u64 }
+std/binfmt.Options struct Options { | max_entries: i64 = 500000 | max_name: i64 = 4096 }
+std/binfmt.Parsed enum Parsed { | binary(Binary) | universal(Vec(FatSlice)) | archive(Vec(ArchiveMember)) }
+std/binfmt.Section struct Section { | name: str | segment: str | addr: u64 | size: u64 | file_offset: u64 | flags: u32 }
+std/binfmt.Segment struct Segment { | name: str | vm_addr: u64 | vm_size: u64 | file_offset: u64 | file_size: u64 | flags: u32 }
+std/binfmt.Symbol struct Symbol { | name: str | addr: u64 | size: u64 | section: i64 | kind: str | external: bool | defined: bool }
+std/binfmt.parse fn parse(data: Vec(u8)) !alloc -> Result(Parsed, BinfmtError)
+std/binfmt.parse_archive fn parse_archive(data: Vec(u8)) !alloc -> Result(Vec(ArchiveMember), BinfmtError)
+std/binfmt.parse_elf fn parse_elf(data: Vec(u8)) !alloc -> Result(Binary, BinfmtError)
+std/binfmt.parse_macho fn parse_macho(data: Vec(u8)) !alloc -> Result(Binary, BinfmtError)
+std/binfmt.parse_with fn parse_with(data: Vec(u8), options: Options) !alloc -> Result(Parsed, BinfmtError)
+std/bits.Set struct Set { }
+std/bits.Set.after fn Set.after(self, x: u32) -> Option(u32)
+std/bits.Set.contains fn Set.contains(self, x: u32) -> bool
+std/bits.Set.insert fn Set.insert(mut self, x: u32) !alloc
+std/bits.Set.intersection fn Set.intersection(self, b: Set) !alloc -> Set
+std/bits.Set.items fn Set.items(self) !alloc -> Vec(u32)
+std/bits.Set.len fn Set.len(self) !alloc -> i64
+std/bits.Set.minus fn Set.minus(self, b: Set) !alloc -> Set
+std/bits.Set.remove fn Set.remove(mut self, x: u32) !alloc
+std/bits.Set.union fn Set.union(self, b: Set) !alloc -> Set
+std/bits.Set.xor fn Set.xor(self, b: Set) !alloc -> Set
+std/bits.new fn new() -> Set
+std/blake.BlakeError struct BlakeError { | message: str }
+std/blake.BlakeError.show fn BlakeError.show(self) !alloc -> str
+std/blake.blake2b fn blake2b(data: Vec(u8)) !alloc -> Vec(u8)
+std/blake.blake2b_with fn blake2b_with(data: Vec(u8), key: Vec(u8), out_len: i64) !alloc -> Result(Vec(u8), BlakeError)
+std/blake.blake2s fn blake2s(data: Vec(u8)) !alloc -> Vec(u8)
+std/blake.blake2s_with fn blake2s_with(data: Vec(u8), key: Vec(u8), out_len: i64) !alloc -> Result(Vec(u8), BlakeError)
+std/blake.blake3 fn blake3(data: Vec(u8)) !alloc -> Vec(u8)
+std/blake.blake3_derive_key fn blake3_derive_key(context: str, material: Vec(u8), out_len: i64) !alloc -> Result(Vec(u8), BlakeError)
+std/blake.blake3_keyed fn blake3_keyed(key: Vec(u8), data: Vec(u8)) !alloc -> Result(Vec(u8), BlakeError)
+std/blake.blake3_keyed_xof fn blake3_keyed_xof(key: Vec(u8), data: Vec(u8), out_len: i64) !alloc -> Result(Vec(u8), BlakeError)
+std/blake.blake3_xof fn blake3_xof(data: Vec(u8), out_len: i64) !alloc -> Result(Vec(u8), BlakeError)
+std/blake.xxh64 fn xxh64(data: Vec(u8), seed: u64) -> u64
+std/brotli.BrotliError struct BrotliError { | message: str }
+std/brotli.BrotliError.show fn BrotliError.show(self) !alloc -> str
+std/brotli.Options struct Options { | max_size: i64 = 134217728 | max_window: i64 = 16777216 }
+std/brotli.compress fn compress(data: Vec(u8)) !alloc -> Vec(u8)
+std/brotli.decompress fn decompress(data: Vec(u8)) !alloc -> Result(Vec(u8), BrotliError)
+std/brotli.decompress_with fn decompress_with(data: Vec(u8), options: Options) !alloc -> Result(Vec(u8), BrotliError)
+std/bytes.base64 fn base64(data: Vec(u8)) !alloc -> str
+std/bytes.base64_url fn base64_url(data: Vec(u8)) !alloc -> str
+std/bytes.concat fn concat(a: Vec(u8), b: Vec(u8)) !alloc -> Vec(u8)
+std/bytes.copy_back fn copy_back(mut out: Vec(u8), distance: i64, n: i64) !alloc
+std/bytes.find fn find(data: Vec(u8), part: Vec(u8)) -> Option(i64)
+std/bytes.from_base64 fn from_base64(text: str) !alloc -> Result(Vec(u8), Error)
+std/bytes.from_hex fn from_hex(text: str) !alloc -> Result(Vec(u8), Error)
+std/bytes.hex fn hex(data: Vec(u8)) !alloc -> str
+std/bytes.put_u16_be fn put_u16_be(mut data: Vec(u8), x: u16) !alloc
+std/bytes.put_u16_le fn put_u16_le(mut data: Vec(u8), x: u16) !alloc
+std/bytes.put_u32_be fn put_u32_be(mut data: Vec(u8), x: u32) !alloc
+std/bytes.put_u32_le fn put_u32_le(mut data: Vec(u8), x: u32) !alloc
+std/bytes.put_u64_be fn put_u64_be(mut data: Vec(u8), x: u64) !alloc
+std/bytes.put_u64_le fn put_u64_le(mut data: Vec(u8), x: u64) !alloc
+std/bytes.read_u16_be fn read_u16_be(data: Vec(u8), at: i64) -> Option(u16)
+std/bytes.read_u16_le fn read_u16_le(data: Vec(u8), at: i64) -> Option(u16)
+std/bytes.read_u32_be fn read_u32_be(data: Vec(u8), at: i64) -> Option(u32)
+std/bytes.read_u32_le fn read_u32_le(data: Vec(u8), at: i64) -> Option(u32)
+std/bytes.read_u64_be fn read_u64_be(data: Vec(u8), at: i64) -> Option(u64)
+std/bytes.read_u64_le fn read_u64_le(data: Vec(u8), at: i64) -> Option(u64)
+std/bytes.same fn same(a: Vec(u8), i: i64, b: Vec(u8), j: i64, max: i64) -> i64
+std/bytes.starts_with fn starts_with(data: Vec(u8), prefix: Vec(u8)) -> bool
+std/bytes.u32_le fn u32_le(data: Vec(u8), at: i64) -> u32
+std/bytes.u64_le fn u64_le(data: Vec(u8), at: i64) -> u64
+std/cbor.CborError struct CborError { | message: str }
+std/cbor.CborError.show fn CborError.show(self) !alloc -> str
+std/cbor.Pair struct Pair { | key: Value | value: Value }
+std/cbor.Value enum Value { | int(i64) | uint(u64) | negative(u64) | float(f64) | bool(bool) | null | str(str) | binary(Vec(u8)) | simple(u8) | tag(u64, Value) | list(Vec(Value)) | map(Vec(Pair)) }
+std/cbor.decode fn decode<T>(data: Vec(u8)) !alloc -> Result(T, CborError)
+std/cbor.decode_value fn decode_value(data: Vec(u8)) !alloc -> Result(Value, CborError)
+std/cbor.encode fn encode<T: Show>(x: T) !alloc -> Result(Vec(u8), CborError)
+std/cbor.encode_value fn encode_value(v: Value) !alloc -> Result(Vec(u8), CborError)
+std/cbor.from_json fn from_json(value: Value) !alloc -> Result(Value, CborError)
+std/cbor.to_json fn to_json(value: Value) !alloc -> Result(Value, CborError)
+std/cli.Arg struct Arg { | name: str | short: str = "" | value: str = "" | help: str = "" }
+std/cli.Args struct Args { | options: HashMap(str, str) = HashMap.new() | positionals: Vec(str) = [] | help: bool = false }
+std/cli.Parser struct Parser { | usage: str | options: Vec(Arg) = [] }
+std/cli.Parser.help fn Parser.help(self) !alloc -> str
+std/cli.Parser.parse fn Parser.parse(self, argv: Vec(str)) !alloc -> Result(Args, Error)
+std/color.Color struct Color { | r: f64 | g: f64 | b: f64 | a: f64 = 1.0 }
+std/color.Color.css fn Color.css(self) !alloc -> str
+std/color.Color.to fn Color.to(self, space: Space) -> Coordinates
+std/color.ColorError struct ColorError { | message: str }
+std/color.ColorError.show fn ColorError.show(self) -> str
+std/color.Coordinates struct Coordinates { | x: f64 | y: f64 | z: f64 | a: f64 = 1.0 }
+std/color.Space enum Space { | srgb | linear | hsl | oklab | oklch }
+std/color.Stop struct Stop { | at: f64 | color: Color }
+std/color.contrast fn contrast(a: Color, b: Color) -> f64
+std/color.from fn from(space: Space, v: Coordinates) -> Color
+std/color.gradient fn gradient(stops: Vec(Stop), t: f64, space: Space) -> Result(Color, ColorError)
+std/color.mix fn mix(a: Color, b: Color, t: f64, space: Space) -> Color
+std/color.parse fn parse(text: str) !alloc -> Result(Color, ColorError)
+std/config.Field struct Field { | name: str | kind: Kind = .text | fallback: Option(str) = .none }
+std/config.Kind enum Kind { | text | integer | boolean }
+std/config.Options struct Options { | toml_path: str = "" | dotenv_path: str = "" }
+std/config.Problems struct Problems { | messages: Vec(str) }
+std/config.Problems.show fn Problems.show(self) !alloc -> str
+std/config.Settings struct Settings { }
+std/config.Settings.boolean fn Settings.boolean(self, name: str) -> Option(bool)
+std/config.Settings.integer fn Settings.integer(self, name: str) -> Option(i64)
+std/config.Settings.show fn Settings.show(_self: Settings) -> str
+std/config.Settings.text fn Settings.text(self, name: str) -> Option(str)
+std/config.load fn load(fields: Vec(Field), o: Options) !alloc !env !fs -> Result(Settings, Problems)
+std/config.resolve fn resolve(fields: Vec(Field), table: str, dotenv: str, environment: HashMap(str, str)) !alloc -> Result(Settings, Problems)
+std/core.Error struct Error { | message: str }
+std/core.Error.show fn Error.show(self) -> str
+std/core.Halves struct Halves { | before: str | after: str }
+std/core.HashMap.clear fn HashMap.clear<K: Hash, V>(mut self)
+std/core.HashMap.contains fn HashMap.contains<K: Hash, V>(self, key: K) -> bool
+std/core.HashMap.get fn HashMap.get<K: Hash, V>(self, key: K) -> Option(V)
+std/core.HashMap.insert fn HashMap.insert<K: Hash, V>(mut self, key: K, value: V) !alloc
+std/core.HashMap.is_empty fn HashMap.is_empty<K: Hash, V>(self) -> bool
+std/core.HashMap.keys fn HashMap.keys<K: Hash, V>(self) !alloc -> Vec(K)
+std/core.HashMap.len fn HashMap.len<K: Hash, V>(self) -> i64
+std/core.HashMap.new fn HashMap.new<K: Hash, V>() -> HashMap(K, V)
+std/core.HashMap.remove fn HashMap.remove<K: Hash, V>(mut self, key: K) !alloc -> Option(V)
+std/core.HashMap.values fn HashMap.values<K: Hash, V>(self) !alloc -> Vec(V)
+std/core.HashSet struct HashSet(T: Hash) { }
+std/core.HashSet.contains fn HashSet.contains<T: Hash>(self, x: T) -> bool
+std/core.HashSet.from fn HashSet.from<T: Hash>(items: Vec(T)) !alloc -> HashSet(T)
+std/core.HashSet.insert fn HashSet.insert<T: Hash>(mut self, x: T) !alloc
+std/core.HashSet.is_empty fn HashSet.is_empty<T: Hash>(self) -> bool
+std/core.HashSet.items fn HashSet.items<T: Hash>(self) !alloc -> Vec(T)
+std/core.HashSet.len fn HashSet.len<T: Hash>(self) -> i64
+std/core.HashSet.new fn HashSet.new<T: Hash>() -> HashSet(T)
+std/core.HashSet.remove fn HashSet.remove<T: Hash>(mut self, x: T) !alloc
+std/core.Option enum Option(T) { | some(T) | none }
+std/core.Option.and_then fn Option.and_then<T, U>(self, f: fn(T) !any -> Option(U)) -> Option(U)
+std/core.Option.expect fn Option.expect<T>(self, message: str) !panic -> T
+std/core.Option.is_none fn Option.is_none<T>(self) -> bool
+std/core.Option.is_some fn Option.is_some<T>(self) -> bool
+std/core.Option.map fn Option.map<T, U>(self, f: fn(T) !any -> U) -> Option(U)
+std/core.Option.ok_or fn Option.ok_or<T, E>(self, e: E) -> Result(T, E)
+std/core.Option.unwrap fn Option.unwrap<T>(self) !panic -> T
+std/core.Result enum Result(T, E) { | ok(T) | err(E) }
+std/core.Result.context fn Result.context<T, E: Show>(self, doing: str) !alloc -> Result(T, Error)
+std/core.Result.error fn Result.error<T, E>(self) -> Option(E)
+std/core.Result.expect fn Result.expect<T, E: Show>(self, message: str) !alloc !panic -> T
+std/core.Result.is_err fn Result.is_err<T, E>(self) -> bool
+std/core.Result.is_ok fn Result.is_ok<T, E>(self) -> bool
+std/core.Result.map fn Result.map<T, U, E>(self, f: fn(T) !any -> U) -> Result(U, E)
+std/core.Result.map_err fn Result.map_err<T, E, F>(self, f: fn(E) !any -> F) -> Result(T, F)
+std/core.Result.to_option fn Result.to_option<T, E>(self) -> Option(T)
+std/core.Result.unwrap fn Result.unwrap<T, E: Show>(self) !alloc !panic -> T
+std/core.Vec.all fn Vec.all<T>(self, f: fn(T) !any -> bool) -> bool
+std/core.Vec.any fn Vec.any<T>(self, f: fn(T) !any -> bool) -> bool
+std/core.Vec.clear fn Vec.clear<T>(mut self)
+std/core.Vec.contains fn Vec.contains<T: Eq>(self, x: T) -> bool
+std/core.Vec.count fn Vec.count<T>(self, f: fn(T) !any -> bool) -> i64
+std/core.Vec.extend fn Vec.extend<T>(mut self, more: Vec(T)) !alloc
+std/core.Vec.filled fn Vec.filled<T>(n: i64, x: T) !alloc -> Vec(T)
+std/core.Vec.filter fn Vec.filter<T>(self, keep: fn(T) !any -> bool) !alloc -> Vec(T)
+std/core.Vec.find fn Vec.find<T>(self, f: fn(T) !any -> bool) -> Option(T)
+std/core.Vec.first fn Vec.first<T>(self) -> Option(T)
+std/core.Vec.fold fn Vec.fold<T, A>(self, start: A, f: fn(A, T) !any -> A) -> A
+std/core.Vec.get fn Vec.get<T>(self, i: i64) -> Option(T)
+std/core.Vec.index_of fn Vec.index_of<T: Eq>(self, x: T) -> Option(i64)
+std/core.Vec.insert fn Vec.insert<T>(mut self, i: i64, x: T) !alloc
+std/core.Vec.is_empty fn Vec.is_empty<T>(self) -> bool
+std/core.Vec.join fn Vec.join<T: Show>(self, separator: str) !alloc -> str
+std/core.Vec.last fn Vec.last<T>(self) -> Option(T)
+std/core.Vec.len fn Vec.len<T>(self) -> i64
+std/core.Vec.map fn Vec.map<T, U>(self, f: fn(T) !any -> U) !alloc -> Vec(U)
+std/core.Vec.max fn Vec.max<T: Ord>(self) -> Option(T)
+std/core.Vec.min fn Vec.min<T: Ord>(self) -> Option(T)
+std/core.Vec.pop fn Vec.pop<T>(mut self) !alloc -> Option(T)
+std/core.Vec.position fn Vec.position<T>(self, f: fn(T) !any -> bool) -> Option(i64)
+std/core.Vec.push fn Vec.push<T>(mut self, x: T) !alloc
+std/core.Vec.remove fn Vec.remove<T>(mut self, i: i64) !alloc -> T
+std/core.Vec.reserve fn Vec.reserve<T>(mut self, n: i64) !alloc
+std/core.Vec.reverse fn Vec.reverse<T>(mut self) !alloc
+std/core.Vec.slice fn Vec.slice<T>(self, from: i64, to: i64) !alloc -> Vec(T)
+std/core.Vec.sort fn Vec.sort<T: Ord>(mut self) !alloc
+std/core.Vec.sort_by fn Vec.sort_by<T>(mut self, before: fn(T, T) !any -> bool) !alloc
+std/core.Vec.sort_by_key fn Vec.sort_by_key<T, K: Ord>(mut self, key: fn(T) !any -> K) !alloc
+std/core.Vec.swap fn Vec.swap<T>(mut self, i: i64, j: i64) !alloc
+std/core.Vec.truncate fn Vec.truncate<T>(mut self, n: i64) !alloc
+std/core.assert fn assert(ok: bool) !panic
+std/core.assert_eq fn assert_eq<T: Eq + Show>(found: T, wanted: T) !alloc !panic
+std/core.clamp fn clamp<T: Ord>(x: T, low: T, high: T) -> T
+std/core.eprint fn eprint<T: Show>(x: T) !io
+std/core.error fn error(message: str) -> Error
+std/core.f64.abs fn f64.abs(self) -> f64
+std/core.f64.acos fn f64.acos(self) -> f64
+std/core.f64.acosh fn f64.acosh(self) -> f64
+std/core.f64.asin fn f64.asin(self) -> f64
+std/core.f64.asinh fn f64.asinh(self) -> f64
+std/core.f64.atan fn f64.atan(self) -> f64
+std/core.f64.atan2 fn f64.atan2(self, x: f64) -> f64
+std/core.f64.atanh fn f64.atanh(self) -> f64
+std/core.f64.cbrt fn f64.cbrt(self) -> f64
+std/core.f64.ceil fn f64.ceil(self) -> f64
+std/core.f64.cos fn f64.cos(self) -> f64
+std/core.f64.cosh fn f64.cosh(self) -> f64
+std/core.f64.exp fn f64.exp(self) -> f64
+std/core.f64.exp_m1 fn f64.exp_m1(self) -> f64
+std/core.f64.floor fn f64.floor(self) -> f64
+std/core.f64.from_bits fn f64.from_bits(bits: u64) -> f64
+std/core.f64.from_f32_bits fn f64.from_f32_bits(bits: u32) -> f64
+std/core.f64.is_finite fn f64.is_finite(self) -> bool
+std/core.f64.is_nan fn f64.is_nan(self) -> bool
+std/core.f64.ln fn f64.ln(self) -> f64
+std/core.f64.ln_1p fn f64.ln_1p(self) -> f64
+std/core.f64.log10 fn f64.log10(self) -> f64
+std/core.f64.log2 fn f64.log2(self) -> f64
+std/core.f64.pow fn f64.pow(self, x: f64) -> f64
+std/core.f64.rem fn f64.rem(self, x: f64) -> f64
+std/core.f64.round fn f64.round(self) -> f64
+std/core.f64.sin fn f64.sin(self) -> f64
+std/core.f64.sinh fn f64.sinh(self) -> f64
+std/core.f64.sqrt fn f64.sqrt(self) -> f64
+std/core.f64.tan fn f64.tan(self) -> f64
+std/core.f64.tanh fn f64.tanh(self) -> f64
+std/core.f64.to_bits fn f64.to_bits(self) -> u64
+std/core.f64.to_f32_bits fn f64.to_f32_bits(self) -> u32
+std/core.f64.to_fixed fn f64.to_fixed(self, digits: i64) !alloc -> str
+std/core.f64.trunc fn f64.trunc(self) -> f64
+std/core.i64.abs fn i64.abs(self) -> i64
+std/core.i64.checked_add fn i64.checked_add(self, x: i64) -> Option(i64)
+std/core.i64.checked_div fn i64.checked_div(self, x: i64) -> Option(i64)
+std/core.i64.checked_mul fn i64.checked_mul(self, x: i64) -> Option(i64)
+std/core.i64.checked_sub fn i64.checked_sub(self, x: i64) -> Option(i64)
+std/core.i64.div_floor fn i64.div_floor(self, n: i64) -> i64
+std/core.i64.mod fn i64.mod(self, n: i64) -> i64
+std/core.i64.pow fn i64.pow(self, n: i64) -> i64
+std/core.i64.wrapping_add fn i64.wrapping_add(self, x: i64) -> i64
+std/core.i64.wrapping_mul fn i64.wrapping_mul(self, x: i64) -> i64
+std/core.i64.wrapping_sub fn i64.wrapping_sub(self, x: i64) -> i64
+std/core.max fn max<T: Ord>(a: T, b: T) -> T
+std/core.min fn min<T: Ord>(a: T, b: T) -> T
+std/core.panic fn panic(message: str) !panic -> never
+std/core.print fn print<T: Show>(x: T) !io
+std/core.show fn show<T: Show>(x: T) !alloc -> str
+std/core.str.byte fn str.byte(self, i: i64) -> u8
+std/core.str.bytes fn str.bytes(self) !alloc -> Vec(u8)
+std/core.str.chars fn str.chars(self) !alloc -> Vec(str)
+std/core.str.code_at fn str.code_at(self, i: i64) -> u32
+std/core.str.contains fn str.contains(self, part: str) -> bool
+std/core.str.count_chars fn str.count_chars(self) -> i64
+std/core.str.ends_with fn str.ends_with(self, suffix: str) -> bool
+std/core.str.find fn str.find(self, part: str) -> Option(i64)
+std/core.str.find_from fn str.find_from(self, part: str, from: i64) -> Option(i64)
+std/core.str.find_last fn str.find_last(self, part: str) -> Option(i64)
+std/core.str.from_code fn str.from_code(code: u32) !alloc -> str
+std/core.str.from_utf8 fn str.from_utf8(bytes: Vec(u8)) !alloc -> Option(str)
+std/core.str.from_utf8_lossy fn str.from_utf8_lossy(bytes: Vec(u8)) !alloc -> str
+std/core.str.hex_to_u64 fn str.hex_to_u64(self) -> Option(u64)
+std/core.str.is_boundary fn str.is_boundary(self, i: i64) -> bool
+std/core.str.is_empty fn str.is_empty(self) -> bool
+std/core.str.len fn str.len(self) -> i64
+std/core.str.lines fn str.lines(self) !alloc -> Vec(str)
+std/core.str.lower fn str.lower(self) !alloc -> str
+std/core.str.pad_end fn str.pad_end(self, width: i64, with: str) !alloc -> str
+std/core.str.pad_start fn str.pad_start(self, width: i64, with: str) !alloc -> str
+std/core.str.repeat fn str.repeat(self, times: i64) !alloc -> str
+std/core.str.replace fn str.replace(self, part: str, with: str) !alloc -> str
+std/core.str.slice fn str.slice(self, from: i64, to: i64) -> str
+std/core.str.split fn str.split(self, separator: str) !alloc -> Vec(str)
+std/core.str.split_once fn str.split_once(self, separator: str) -> Option(Halves)
+std/core.str.starts_with fn str.starts_with(self, prefix: str) -> bool
+std/core.str.strip_prefix fn str.strip_prefix(self, prefix: str) -> Option(str)
+std/core.str.strip_suffix fn str.strip_suffix(self, suffix: str) -> Option(str)
+std/core.str.to_f64 fn str.to_f64(self) -> Option(f64)
+std/core.str.to_i64 fn str.to_i64(self) -> Option(i64)
+std/core.str.to_u64 fn str.to_u64(self) -> Option(u64)
+std/core.str.trim fn str.trim(self) -> str
+std/core.str.trim_end fn str.trim_end(self) -> str
+std/core.str.trim_start fn str.trim_start(self) -> str
+std/core.str.upper fn str.upper(self) !alloc -> str
+std/core.str.words fn str.words(self) !alloc -> Vec(str)
+std/core.u32.to_hex fn u32.to_hex(self) !alloc -> str
+std/core.u32.wrapping_add fn u32.wrapping_add(self, x: u32) -> u32
+std/core.u32.wrapping_mul fn u32.wrapping_mul(self, x: u32) -> u32
+std/core.u32.wrapping_sub fn u32.wrapping_sub(self, x: u32) -> u32
+std/core.u64.count_ones fn u64.count_ones(self) -> i64
+std/core.u64.leading_zeros fn u64.leading_zeros(self) -> i64
+std/core.u64.to_hex fn u64.to_hex(self) !alloc -> str
+std/core.u64.trailing_zeros fn u64.trailing_zeros(self) -> i64
+std/core.u64.wrapping_add fn u64.wrapping_add(self, x: u64) -> u64
+std/core.u64.wrapping_mul fn u64.wrapping_mul(self, x: u64) -> u64
+std/core.u64.wrapping_sub fn u64.wrapping_sub(self, x: u64) -> u64
+std/core.u8.to_hex fn u8.to_hex(self) !alloc -> str
+std/core.write fn write(text: str) !io
+std/cron.CronError struct CronError { | message: str }
+std/cron.CronError.show fn CronError.show(self) !alloc -> str
+std/cron.Schedule struct Schedule { }
+std/cron.Schedule.next fn Schedule.next(self, after: i64, zone: Zone) -> Result(i64, CronError)
+std/cron.parse fn parse(expression: str) !alloc -> Result(Schedule, CronError)
+std/crypto.Argon2Options struct Argon2Options { | time_cost: i64 = 3 | memory_kib: i64 = 65536 | parallelism: i64 = 1 | out_len: i64 = 32 | secret: Vec(u8) = [] | ad: Vec(u8) = [] }
+std/crypto.CryptoError struct CryptoError { | message: str }
+std/crypto.CryptoError.show fn CryptoError.show(self) !alloc -> str
+std/crypto.argon2id fn argon2id(password: Vec(u8), salt: Vec(u8), o: Argon2Options) !alloc -> Result(Vec(u8), CryptoError)
+std/crypto.chacha20_poly1305_decrypt fn chacha20_poly1305_decrypt(key: Vec(u8), iv: Vec(u8), aad: Vec(u8), ciphertext: Vec(u8)) !alloc -> Result(Vec(u8), CryptoError)
+std/crypto.chacha20_poly1305_encrypt fn chacha20_poly1305_encrypt(key: Vec(u8), iv: Vec(u8), aad: Vec(u8), plaintext: Vec(u8)) !alloc -> Result(Vec(u8), CryptoError)
+std/crypto.constant_time_eq fn constant_time_eq(a: Vec(u8), b: Vec(u8)) -> bool
+std/crypto.ed25519_public fn ed25519_public(seed: Vec(u8)) !alloc -> Result(Vec(u8), CryptoError)
+std/crypto.ed25519_sign fn ed25519_sign(seed: Vec(u8), message: Vec(u8)) !alloc -> Result(Vec(u8), CryptoError)
+std/crypto.ed25519_verify fn ed25519_verify(public_key: Vec(u8), message: Vec(u8), signature: Vec(u8)) !alloc -> Result(bool, CryptoError)
+std/crypto.hkdf_sha256 fn hkdf_sha256(salt: Vec(u8), ikm: Vec(u8), info: Vec(u8), out_len: i64) !alloc -> Result(Vec(u8), CryptoError)
+std/crypto.nonce fn nonce(len: i64) !alloc !rand -> Result(Vec(u8), CryptoError)
+std/crypto.pbkdf2_sha256 fn pbkdf2_sha256(password: Vec(u8), salt: Vec(u8), iterations: i64, out_len: i64) !alloc -> Result(Vec(u8), CryptoError)
+std/crypto.x25519 fn x25519(secret: Vec(u8), peer_public: Vec(u8)) !alloc -> Result(Vec(u8), CryptoError)
+std/crypto.x25519_public fn x25519_public(secret: Vec(u8)) !alloc -> Result(Vec(u8), CryptoError)
+std/crypto.xchacha20_poly1305_decrypt fn xchacha20_poly1305_decrypt(key: Vec(u8), iv: Vec(u8), aad: Vec(u8), ciphertext: Vec(u8)) !alloc -> Result(Vec(u8), CryptoError)
+std/crypto.xchacha20_poly1305_encrypt fn xchacha20_poly1305_encrypt(key: Vec(u8), iv: Vec(u8), aad: Vec(u8), plaintext: Vec(u8)) !alloc -> Result(Vec(u8), CryptoError)
+std/csv.CsvError struct CsvError { | at: i64 | line: i64 | message: str }
+std/csv.CsvError.show fn CsvError.show(self) !alloc -> str
+std/csv.Record struct Record { | line: i64 | fields: Vec(str) }
+std/csv.parse fn parse(text: str) !alloc -> Result(Vec(Vec(str)), CsvError)
+std/csv.parse_with fn parse_with(text: str, separator: str) !alloc -> Result(Vec(Vec(str)), CsvError)
+std/csv.records fn records(text: str) !alloc -> Result(Vec(Record), CsvError)
+std/csv.rows fn rows(text: str) !alloc -> Result(Vec(HashMap(str, str)), CsvError)
+std/csv.write fn write(data: Vec(Vec(str))) !alloc -> str
+std/decimal.Decimal struct Decimal { }
+std/decimal.Decimal.add fn Decimal.add(self, b: Decimal) -> Result(Decimal, DecimalError)
+std/decimal.Decimal.compare fn Decimal.compare(self, b: Decimal) -> i64
+std/decimal.Decimal.div fn Decimal.div(self, b: Decimal, scale: i64, mode: Rounding) -> Result(Decimal, DecimalError)
+std/decimal.Decimal.mul fn Decimal.mul(self, b: Decimal) -> Result(Decimal, DecimalError)
+std/decimal.Decimal.show fn Decimal.show(self) !alloc -> str
+std/decimal.Decimal.sub fn Decimal.sub(self, b: Decimal) -> Result(Decimal, DecimalError)
+std/decimal.DecimalError struct DecimalError { | message: str }
+std/decimal.DecimalError.show fn DecimalError.show(self) -> str
+std/decimal.Rounding enum Rounding { | truncate | half_up | half_even }
+std/decimal.parse fn parse(s: str) -> Result(Decimal, DecimalError)
+std/diagram.DiagramError struct DiagramError { | line: i64 | message: str }
+std/diagram.DiagramError.show fn DiagramError.show(self) !alloc -> str
+std/diagram.render fn render(text: str) !alloc -> Result(str, DiagramError)
+std/diff.DiffError struct DiffError { | message: str }
+std/diff.DiffError.show fn DiffError.show(self) -> str
+std/diff.Edit enum Edit { | keep(str) | remove(str) | insert(str) }
+std/diff.apply fn apply(source: str, patch: str) !alloc -> Result(str, DiffError)
+std/diff.chars fn chars(a: str, b: str) !alloc -> Result(Vec(Edit), DiffError)
+std/diff.lines fn lines(a: str, b: str) !alloc -> Result(Vec(Edit), DiffError)
+std/diff.unified fn unified(a: str, b: str) !alloc -> Result(str, DiffError)
+std/env.all fn all() !alloc !env -> HashMap(str, str)
+std/env.args fn args() !alloc !env -> Vec(str)
+std/env.cwd fn cwd() !alloc !env -> Option(str)
+std/env.get fn get(name: str) !alloc !env -> Option(str)
+std/env.home fn home() !alloc !env -> Option(str)
+std/env.program fn program() !alloc !env -> str
+std/explore.Report struct Report(S) { | states: i64 | longest: i64 | finished: bool | broken: Option(Vec(Step(S))) | stuck: Option(Vec(Step(S))) | stranded: Option(Vec(Step(S))) }
+std/explore.Report.text fn Report.text<S: Show>(self) !alloc -> str
+std/explore.Step struct Step(S) { | name: str | to: S }
+std/explore.explore fn explore<S: Hash>(start: S, steps: fn(S) !alloc -> Vec(Step(S)), rule: fn(S) -> bool, limit: i64) !alloc -> Report(S)
+std/explore.explore_to fn explore_to<S: Hash>(start: S, steps: fn(S) !alloc -> Vec(Step(S)), rule: fn(S) -> bool, limit: i64, end: fn(S) -> bool) !alloc -> Report(S)
+std/font.Axis struct Axis { | tag: str | low: f64 | usual: f64 | high: f64 }
+std/font.Face struct Face { | units: i64 | ascent: i64 | descent: i64 }
+std/font.Face.advance fn Face.advance(self, g: i64) -> Result(i64, FontError)
+std/font.Face.at fn Face.at(self, tag: str, value: f64) !alloc -> Face
+std/font.Face.axes fn Face.axes(self) !alloc -> Vec(Axis)
+std/font.Face.draw fn Face.draw(self, mut canvas: Image, text: str, size: f64, origin: Point, ink: Color) !alloc -> Result(unit, FontError)
+std/font.Face.gap fn Face.gap(self) -> i64
+std/font.Face.glyph fn Face.glyph(self, code: u32) -> Result(i64, FontError)
+std/font.Face.kern fn Face.kern(self, a: i64, b: i64) -> i64
+std/font.Face.measure fn Face.measure(self, text: str, size: f64) -> Result(f64, FontError)
+std/font.Face.name fn Face.name(self, id: i64) !alloc -> Option(str)
+std/font.Face.outline fn Face.outline(self, text: str, size: f64, origin: Point) !alloc -> Result(Vec(Command), FontError)
+std/font.FontError struct FontError { | message: str }
+std/font.FontError.show fn FontError.show(self) -> str
+std/font.read fn read(data: Vec(u8)) !alloc -> Result(Face, FontError)
+std/font.read_at fn read_at(data: Vec(u8), index: i64) !alloc -> Result(Face, FontError)
+std/font.subset fn subset(data: Vec(u8), glyphs: Vec(i64)) !alloc -> Result(Vec(u8), FontError)
+std/fs.File struct File { }
+std/fs.File.read fn File.read(self, max: i64) !alloc !fs -> Result(Vec(u8), FsError)
+std/fs.File.read_line fn File.read_line(self) !alloc !fs -> Result(Option(str), FsError)
+std/fs.File.seek fn File.seek(self, to: i64) !alloc !fs -> Result(unit, FsError)
+std/fs.File.sync fn File.sync(self) !alloc !fs -> Result(unit, FsError)
+std/fs.File.write fn File.write(self, bytes: Vec(u8)) !alloc !fs -> Result(unit, FsError)
+std/fs.File.write_text fn File.write_text(self, text: str) !alloc !fs -> Result(unit, FsError)
+std/fs.FsError struct FsError { | path: str | kind: FsErrorKind | doing: str }
+std/fs.FsError.show fn FsError.show(self) !alloc -> str
+std/fs.FsErrorKind enum FsErrorKind { | not_found | denied | exists | not_empty | is_directory | not_directory | not_text | other(str) }
+std/fs.Lock struct Lock { }
+std/fs.append fn append(path: str) !alloc !fs -> Result(File, FsError)
+std/fs.append_text fn append_text(path: str, text: str) !alloc !fs -> Result(unit, FsError)
+std/fs.copy fn copy(path: str, dest: str) !alloc !fs -> Result(unit, FsError)
+std/fs.create fn create(path: str) !alloc !fs -> Result(File, FsError)
+std/fs.exists fn exists(path: str) !alloc !fs -> bool
+std/fs.is_dir fn is_dir(path: str) !alloc !fs -> bool
+std/fs.is_executable fn is_executable(path: str) !alloc !fs -> bool
+std/fs.is_file fn is_file(path: str) !alloc !fs -> bool
+std/fs.list fn list(path: str) !alloc !fs -> Result(Vec(str), FsError)
+std/fs.lock fn lock(path: str, ms: i64) !alloc !fs !time -> Result(Lock, FsError)
+std/fs.make_dir fn make_dir(path: str) !alloc !fs -> Result(unit, FsError)
+std/fs.make_executable fn make_executable(path: str) !alloc !fs -> Result(unit, FsError)
+std/fs.make_readonly fn make_readonly(path: str) !alloc !fs -> Result(unit, FsError)
+std/fs.modified fn modified(path: str) !alloc !fs -> Result(f64, FsError)
+std/fs.open fn open(path: str) !alloc !fs -> Result(File, FsError)
+std/fs.read fn read(path: str) !alloc !fs -> Result(Vec(u8), FsError)
+std/fs.read_link fn read_link(path: str) !alloc !fs -> Result(str, FsError)
+std/fs.read_text fn read_text(path: str) !alloc !fs -> Result(str, FsError)
+std/fs.remove fn remove(path: str) !alloc !fs -> Result(unit, FsError)
+std/fs.remove_all fn remove_all(path: str) !alloc !fs -> Result(unit, FsError)
+std/fs.rename fn rename(path: str, dest: str) !alloc !fs -> Result(unit, FsError)
+std/fs.size fn size(path: str) !alloc !fs -> Result(i64, FsError)
+std/fs.symlink fn symlink(path: str, dest: str) !alloc !fs -> Result(unit, FsError)
+std/fs.temp_dir fn temp_dir() !alloc !fs -> Result(str, FsError)
+std/fs.try_lock fn try_lock(path: str) !alloc !fs -> Result(Lock, FsError)
+std/fs.walk fn walk(path: str) !alloc !fs -> Result(Vec(str), FsError)
+std/fs.write fn write(path: str, bytes: Vec(u8)) !alloc !fs -> Result(unit, FsError)
+std/fs.write_atomic fn write_atomic(path: str, bytes: Vec(u8)) !alloc !fs -> Result(unit, FsError)
+std/fs.write_text fn write_text(path: str, text: str) !alloc !fs -> Result(unit, FsError)
+std/fuzzy.DistanceError struct DistanceError { | message: str }
+std/fuzzy.DistanceError.show fn DistanceError.show(self) -> str
+std/fuzzy.Match struct Match { | score: i64 | positions: Vec(i64) }
+std/fuzzy.damerau fn damerau(a: str, b: str) !alloc -> Result(i64, DistanceError)
+std/fuzzy.jaro_winkler fn jaro_winkler(a: str, b: str) !alloc -> f64
+std/fuzzy.levenshtein fn levenshtein(a: str, b: str) !alloc -> i64
+std/fuzzy.pick fn pick(query: str, candidate: str) !alloc -> Option(Match)
+std/gguf.File struct File { | version: u32 = 3 | alignment: i64 = 32 | data_offset: i64 = 0 | metadata: Vec(Kv) = [] | tensors: Vec(Tensor) = [] }
+std/gguf.File.get fn File.get(self, key: str) -> Option(Value)
+std/gguf.File.tensor fn File.tensor(self, name: str) -> Option(Tensor)
+std/gguf.GgufError struct GgufError { | message: str }
+std/gguf.GgufError.show fn GgufError.show(self) !alloc -> str
+std/gguf.Kv struct Kv { | key: str | value: Value }
+std/gguf.Options struct Options { | max_kv: i64 = 65536 | max_tensors: i64 = 65536 | max_array: i64 = 1048576 | max_string: i64 = 16777216 | max_depth: i64 = 16 }
+std/gguf.Tensor struct Tensor { | name: str | dims: Vec(u64) | ggml_type: u32 | offset: u64 }
+std/gguf.Value enum Value { | u8(u8) | i8(i64) | u16(u16) | i16(i64) | u32(u32) | i32(i64) | f32(f64) | bool(bool) | str(str) | array(u32, Vec(Value)) | u64(u64) | i64(i64) | f64(f64) }
+std/gguf.Value.type_id fn Value.type_id(self) -> u32
+std/gguf.read fn read(data: Vec(u8)) !alloc -> Result(File, GgufError)
+std/gguf.read_with fn read_with(data: Vec(u8), options: Options) !alloc -> Result(File, GgufError)
+std/gguf.type_name fn type_name(ggml_type: u32) -> str
+std/gguf.write fn write(file: File, tensor_data: Vec(Vec(u8))) !alloc -> Result(Vec(u8), GgufError)
+std/gguf.write_header fn write_header(file: File) !alloc -> Result(Vec(u8), GgufError)
+std/gif.GifError struct GifError { | message: str }
+std/gif.GifError.show fn GifError.show(self) -> str
+std/gif.Image struct Image { | width: i64 | height: i64 | pixels: Vec(u8) }
+std/gif.read fn read(data: Vec(u8)) !alloc -> Result(Image, GifError)
+std/gif.read_within fn read_within(data: Vec(u8), most: i64) !alloc -> Result(Image, GifError)
+std/git.Commit struct Commit { | oid: str | tree: str | parents: Vec(str) | author: str | committer: str | message: str }
+std/git.GitError struct GitError { | message: str }
+std/git.GitError.show fn GitError.show(self) !alloc -> str
+std/git.IndexEntry struct IndexEntry { | path: str | oid: str | mode: u32 | size: u32 }
+std/git.Object struct Object { | kind: ObjectKind | data: Vec(u8) }
+std/git.ObjectKind enum ObjectKind { | commit | tree | blob | tag }
+std/git.Options struct Options { | max_object: i64 = 67108864 | max_delta_depth: i64 = 64 }
+std/git.Ref struct Ref { | name: str | oid: str }
+std/git.Repo struct Repo { | git_dir: str | work_dir: str | options: Options = Options {} }
+std/git.Repo.blob fn Repo.blob(self, oid: str) !alloc !fs -> Result(Vec(u8), GitError)
+std/git.Repo.commit fn Repo.commit(self, oid: str) !alloc !fs -> Result(Commit, GitError)
+std/git.Repo.head fn Repo.head(self) !alloc !fs -> Result(str, GitError)
+std/git.Repo.index fn Repo.index(self) !alloc !fs -> Result(Vec(IndexEntry), GitError)
+std/git.Repo.index_status fn Repo.index_status(self) !alloc !fs -> Result(Vec(StatusEntry), GitError)
+std/git.Repo.log fn Repo.log(self, start_oid: str, limit: i64) !alloc !fs -> Result(Vec(Commit), GitError)
+std/git.Repo.object fn Repo.object(self, oid: str) !alloc !fs -> Result(Object, GitError)
+std/git.Repo.refs fn Repo.refs(self) !alloc !fs -> Result(Vec(Ref), GitError)
+std/git.Repo.resolve fn Repo.resolve(self, name: str) !alloc !fs -> Result(str, GitError)
+std/git.Repo.tree fn Repo.tree(self, oid: str) !alloc !fs -> Result(Vec(TreeEntry), GitError)
+std/git.StatusEntry struct StatusEntry { | path: str | status: str }
+std/git.TreeEntry struct TreeEntry { | mode: str | name: str | oid: str }
+std/git.open fn open(dir: str) !alloc !fs -> Result(Repo, GitError)
+std/git.open_with fn open_with(dir: str, options: Options) !alloc !fs -> Result(Repo, GitError)
+std/glob.GlobError struct GlobError { | message: str }
+std/glob.GlobError.show fn GlobError.show(self) !alloc -> str
+std/glob.Pattern struct Pattern { }
+std/glob.Pattern.matches fn Pattern.matches(self, path: str) !alloc -> bool
+std/glob.compile fn compile(pattern: str) !alloc -> Result(Pattern, GlobError)
+std/glob.walk fn walk(root: str, pattern: str) !alloc !fs -> Result(Vec(str), GlobError)
+std/graph.Edge struct Edge { | u: i64 | v: i64 | weight: i64 }
+std/graph.Graph struct Graph { }
+std/graph.Graph.add fn Graph.add(mut self, u: i64, v: i64, w: i64) !alloc -> Result(unit, GraphError)
+std/graph.Graph.astar fn Graph.astar(self, start: i64, goal: i64, h: Vec(i64)) !alloc -> Result(Option(Route), GraphError)
+std/graph.Graph.bellman_ford fn Graph.bellman_ford(self, start: i64) !alloc -> Result(Paths, GraphError)
+std/graph.Graph.bfs fn Graph.bfs(self, start: i64) !alloc -> Result(Vec(i64), GraphError)
+std/graph.Graph.components fn Graph.components(self) !alloc -> Vec(Vec(i64))
+std/graph.Graph.dfs fn Graph.dfs(self, start: i64) !alloc -> Result(Vec(i64), GraphError)
+std/graph.Graph.dijkstra fn Graph.dijkstra(self, start: i64) !alloc -> Result(Paths, GraphError)
+std/graph.Graph.max_flow fn Graph.max_flow(self, s: i64, t: i64) !alloc -> Result(i64, GraphError)
+std/graph.Graph.mst fn Graph.mst(self) !alloc -> Result(Vec(Edge), GraphError)
+std/graph.Graph.topological fn Graph.topological(self) !alloc -> Result(Vec(i64), GraphError)
+std/graph.GraphError struct GraphError { | message: str | cycle: Vec(i64) = [] }
+std/graph.GraphError.show fn GraphError.show(self) !alloc -> str
+std/graph.Paths struct Paths { | distance: Vec(Option(i64)) | parent: Vec(Option(i64)) }
+std/graph.Paths.to fn Paths.to(self, v: i64) !alloc -> Option(Vec(i64))
+std/graph.Route struct Route { | distance: i64 | path: Vec(i64) }
+std/graph.new fn new(n: i64, directed: bool) !alloc -> Result(Graph, GraphError)
+std/gzip.compress fn compress(data: Vec(u8)) !alloc -> Vec(u8)
+std/gzip.decompress fn decompress(data: Vec(u8), limit: i64) !alloc -> Result(Vec(u8), Error)
+std/hash.Input trait Input { | fn hash_bytes(self) !alloc -> Vec(u8) }
+std/hash.constant_time_eq fn constant_time_eq(a: Vec(u8), b: Vec(u8)) -> bool
+std/hash.crc32 fn crc32(data: Vec(u8)) -> u32
+std/hash.hmac_sha256 fn hmac_sha256(key: Vec(u8), data: Vec(u8)) !alloc -> Vec(u8)
+std/hash.sha1 fn sha1(data: Vec(u8)) !alloc -> Vec(u8)
+std/hash.sha256 fn sha256(data: Vec(u8)) !alloc -> Vec(u8)
+std/hash.sha256_hex fn sha256_hex<T: Input>(data: T) !alloc -> str
+std/heap.Heap struct Heap(T) { }
+std/heap.Heap.from fn Heap.from<T: Ord>(items: Vec(T)) !alloc -> Heap(T)
+std/heap.Heap.is_empty fn Heap.is_empty<T>(self) -> bool
+std/heap.Heap.len fn Heap.len<T>(self) -> i64
+std/heap.Heap.peek fn Heap.peek<T>(self) -> Option(T)
+std/heap.Heap.pop fn Heap.pop<T>(mut self) !alloc -> Option(T)
+std/heap.Heap.push fn Heap.push<T>(mut self, x: T) !alloc
+std/heap.by fn by<T>(before: fn(T, T) -> bool) -> Heap(T)
+std/heap.new fn new<T: Ord>() -> Heap(T)
+std/heap.smallest fn smallest<T: Ord>(xs: Vec(T), n: i64) !alloc -> Vec(T)
+std/heap.smallest_by fn smallest_by<T>(xs: Vec(T), n: i64, before: fn(T, T) -> bool) !alloc -> Vec(T)
+std/html.escape fn escape(text: str) !alloc -> str
+std/html.unescape fn unescape(text: str) !alloc -> str
+std/http.Certificate struct Certificate { }
+std/http.Certificate.replace fn Certificate.replace(self, chain: str, key: str) !alloc !net -> Result(unit, NetError)
+std/http.Header struct Header { | name: str | value: str }
+std/http.HttpError struct HttpError { | message: str | status: i64 = 0 }
+std/http.HttpError.show fn HttpError.show(self) -> str
+std/http.Incoming struct Incoming { | method: str | raw_path: str | path: str | query: Vec(Header) | headers: Vec(Header) | body: Vec(u8) | version: str = "1.1" }
+std/http.Incoming.header fn Incoming.header(self, name: str) !alloc -> Option(str)
+std/http.Incoming.param fn Incoming.param(self, name: str) -> Option(str)
+std/http.Incoming.segments fn Incoming.segments(self) !alloc -> Vec(str)
+std/http.Reply struct Reply { | status: i64 | headers: Vec(Header) = [] | body: Vec(u8) = [] }
+std/http.Reply.with_header fn Reply.with_header(self, name: str, value: str) !alloc -> Reply
+std/http.Request struct Request { | url: str | method: str = "GET" | headers: Vec(Header) = [] | body: Vec(u8) = [] | timeout: f64 = 30.0 | follow: bool = true | max_bytes: i64 = 67108864 | http3: bool = false }
+std/http.Response struct Response { | status: i64 | headers: Vec(Header) | body: Vec(u8) | version: str = "1.1" }
+std/http.Response.header fn Response.header(self, name: str) !alloc -> Option(str)
+std/http.Response.ok_status fn Response.ok_status(self) !alloc -> Result(Response, HttpError)
+std/http.Response.text fn Response.text(self) !alloc -> str
+std/http.Server struct Server { | host: str = "0.0.0.0" | port: i64 = 8080 | threads: i64 = 16 | max_body: i64 = 1048576 | idle: f64 = 60.0 | certificate: Option(Certificate) = .none | http2: bool = true | http3: bool = false }
+std/http.Service struct Service { }
+std/http.Service.port fn Service.port(self) -> i64
+std/http.Service.run fn Service.run(self, handler: fn(Incoming) !any -> Reply) !alloc !net -> Result(unit, NetError)
+std/http.Service.stop fn Service.stop(self) !net
+std/http.Stream struct Stream { }
+std/http.Stream.wait fn Stream.wait(self, seconds: f64) !net -> bool
+std/http.Stream.write fn Stream.write(self, bytes: Vec(u8)) !alloc !net -> Result(unit, NetError)
+std/http.Stream.write_text fn Stream.write_text(self, text: str) !alloc !net -> Result(unit, NetError)
+std/http.certificate fn certificate(chain: str, key: str) !alloc !net -> Result(Certificate, NetError)
+std/http.empty fn empty(status: i64) -> Reply
+std/http.get fn get(url: str) !alloc !net -> Result(Response, HttpError)
+std/http.html fn html(status: i64, s: str) !alloc -> Reply
+std/http.json_text fn json_text(status: i64, s: str) !alloc -> Reply
+std/http.listen fn listen(options: Server) !alloc !net -> Result(Service, NetError)
+std/http.redirect fn redirect(status: i64, to: str) !alloc -> Reply
+std/http.send fn send(req: Request) !alloc !net -> Result(Response, HttpError)
+std/http.serve fn serve(options: Server, handler: fn(Incoming) !any -> Reply) !alloc !net -> Result(unit, NetError)
+std/http.stream fn stream(status: i64, headers: Vec(Header), write: fn(Stream) !any) !alloc -> Reply
+std/http.text fn text(status: i64, s: str) !alloc -> Reply
+std/http.upgrade fn upgrade(headers: Vec(Header), takeover: handle) -> Reply
+std/image.Filter enum Filter { | box | bilinear | lanczos }
+std/image.Format enum Format { | png | jpeg | bmp | ppm }
+std/image.Image struct Image { | width: i64 | height: i64 | pixels: Vec(u8) }
+std/image.Image.blend fn Image.blend(mut self, src: Image, x: i64, y: i64) !alloc -> Result(unit, ImageError)
+std/image.Image.crop fn Image.crop(self, x: i64, y: i64, w: i64, h: i64) !alloc -> Result(Image, ImageError)
+std/image.Image.draw fn Image.draw(mut self, shape: Shape, ink: Color) !alloc -> Result(unit, ImageError)
+std/image.Image.resize fn Image.resize(self, w: i64, h: i64, filter: Filter) !alloc -> Result(Image, ImageError)
+std/image.Image.rotate fn Image.rotate(self, turns: i64, mirror: bool) !alloc -> Result(Image, ImageError)
+std/image.Image.write fn Image.write(self, format: Format) !alloc -> Result(Vec(u8), ImageError)
+std/image.ImageError struct ImageError { | message: str }
+std/image.ImageError.show fn ImageError.show(self) -> str
+std/image.Point struct Point { | x: f64 | y: f64 }
+std/image.Shape enum Shape { | line(Point, Point, f64) | rect(Point, Point) | circle(Point, f64) }
+std/image.Size struct Size { | width: i64 | height: i64 }
+std/image.new fn new(width: i64, height: i64) !alloc -> Result(Image, ImageError)
+std/image.read fn read(data: Vec(u8)) !alloc -> Result(Image, ImageError)
+std/image.read_with fn read_with(data: Vec(u8), options: ReadOptions) !alloc -> Result(Image, ImageError)
+std/image.size fn size(data: Vec(u8)) !alloc -> Option(Size)
+std/image.size_with fn size_with(data: Vec(u8), options: ReadOptions) !alloc -> Option(Size)
+std/io.flush fn flush() !io -> bool
+std/io.is_ready fn is_ready() !io -> bool
+std/io.is_terminal fn is_terminal() !io -> bool
+std/io.read fn read(count: i64) !alloc !io -> Vec(u8)
+std/io.read_all fn read_all() !alloc !io -> str
+std/io.read_bytes fn read_bytes() !alloc !io -> Vec(u8)
+std/io.read_line fn read_line() !alloc !io -> Option(str)
+std/io.write_bytes fn write_bytes(bytes: Vec(u8)) !io -> bool
+std/io.write_error fn write_error(bytes: Vec(u8)) !io -> bool
+std/io.write_pipe fn write_pipe(bytes: Vec(u8)) !io -> bool
+std/jpeg.Frame struct Frame { | width: i64 | height: i64 | rgb: Vec(u8) }
+std/jpeg.JpegError struct JpegError { | message: str }
+std/jpeg.JpegError.show fn JpegError.show(self) -> str
+std/jpeg.ReadOptions struct ReadOptions { | max_pixels: i64 = 64000000 | smooth: bool = false | orient: bool = false }
+std/jpeg.WriteOptions struct WriteOptions { | quality: i64 = 90 | subsample: bool = false | restart: i64 = 0 }
+std/jpeg.read fn read(data: Vec(u8)) !alloc -> Result(Frame, JpegError)
+std/jpeg.read_with fn read_with(data: Vec(u8), options: ReadOptions) !alloc -> Result(Frame, JpegError)
+std/jpeg.size fn size(data: Vec(u8), orient: bool) !alloc -> Option([i64; 2])
+std/jpeg.write fn write(frame: Frame) !alloc -> Result(Vec(u8), JpegError)
+std/jpeg.write_with fn write_with(frame: Frame, options: WriteOptions) !alloc -> Result(Vec(u8), JpegError)
+std/json.JsonError struct JsonError { | message: str | at: i64 | path: str }
+std/json.JsonError.show fn JsonError.show(self) !alloc -> str
+std/json.Value enum Value { | null | bool(bool) | int(i64) | float(f64) | str(str) | list(Vec(Value)) | object(HashMap(str, Value)) }
+std/json.Value.as_bool fn Value.as_bool(self) -> Option(bool)
+std/json.Value.as_f64 fn Value.as_f64(self) -> Option(f64)
+std/json.Value.as_i64 fn Value.as_i64(self) -> Option(i64)
+std/json.Value.as_str fn Value.as_str(self) -> Option(str)
+std/json.Value.at fn Value.at(self, i: i64) -> Option(Value)
+std/json.Value.get fn Value.get(self, key: str) -> Option(Value)
+std/json.Value.to_text fn Value.to_text(self) !alloc -> str
+std/json.decode fn decode<T>(text: str) !alloc -> Result(T, JsonError)
+std/json.encode fn encode<T: Show>(x: T) !alloc -> str
+std/json.encode_pretty fn encode_pretty<T: Show>(x: T) !alloc -> str
+std/json.parse fn parse(text: str) !alloc -> Result(Value, JsonError)
+std/jsonrpc.Call struct Call { | method: str | id: Option(Value) = .none | params: Value = .null }
+std/jsonrpc.Call.value fn Call.value(self) !alloc -> Result(Value, Fault)
+std/jsonrpc.Fault struct Fault { | code: i64 | message: str | data: Option(Value) = .none }
+std/jsonrpc.Fault.show fn Fault.show(self) !alloc -> str
+std/jsonrpc.dispatch fn dispatch(text: str, handle_call: fn(Call) !any -> Result(Value, Fault)) !alloc -> Option(str)
+std/jsonrpc.invalid fn invalid() -> Fault
+std/jsonrpc.missing fn missing() -> Fault
+std/jsonrpc.parse fn parse(v: Value) -> Result(Call, Fault)
+std/jsonrpc.reply fn reply(req: Incoming, handle_call: fn(Call) !any -> Result(Value, Fault)) !alloc -> Reply
+std/jsonrpc.response fn response(id: Value, outcome: Result(Value, Fault)) !alloc -> Value
+std/jsonrpc.result fn result(v: Value, id: Value) -> Result(Value, Fault)
+std/jsonrpc.serve fn serve(handle_call: fn(Call) !any -> Result(Value, Fault)) !alloc !io -> Result(unit, Fault)
+std/jwt.JwtError struct JwtError { | message: str }
+std/jwt.JwtError.show fn JwtError.show(self) -> str
+std/jwt.Options struct Options { | now: i64 | audience: Option(str) = .none }
+std/jwt.sign fn sign(claims: Value, key: Vec(u8)) !alloc -> Result(str, JwtError)
+std/jwt.verify fn verify(token: str, key: Vec(u8), options: Options) !alloc -> Result(Value, JwtError)
+std/kv.Change struct Change { | key: str | value: Option(Vec(u8)) = .none }
+std/kv.Store struct Store { }
+std/kv.Store.batch fn Store.batch(self, changes: Vec(Change)) !alloc !fs !thread -> Result(unit, StoreError)
+std/kv.Store.close fn Store.close(self) !thread -> Result(unit, StoreError)
+std/kv.Store.compact fn Store.compact(self) !alloc !fs !thread -> Result(unit, StoreError)
+std/kv.Store.get fn Store.get(self, key: str) !alloc !thread -> Result(Option(Vec(u8)), StoreError)
+std/kv.StoreError struct StoreError { | message: str }
+std/kv.StoreError.show fn StoreError.show(self) -> str
+std/kv.open fn open(folder: str) !alloc !fs -> Result(Store, StoreError)
+std/limits.LimitError struct LimitError { | message: str }
+std/limits.LimitError.show fn LimitError.show(self) -> str
+std/limits.files fn files(read: Vec(str), write: Vec(str)) !alloc !fs -> Result(unit, LimitError)
+std/limits.network fn network(listen: Vec(i64), connect: Vec(str)) !alloc !net -> Result(unit, LimitError)
+std/linear.LinearError struct LinearError { | message: str }
+std/linear.LinearError.show fn LinearError.show(self) -> str
+std/linear.Matrix struct Matrix { }
+std/linear.Matrix.add fn Matrix.add(self, b: Matrix) !alloc -> Result(Matrix, LinearError)
+std/linear.Matrix.cholesky fn Matrix.cholesky(self) !alloc -> Result(Matrix, LinearError)
+std/linear.Matrix.det fn Matrix.det(self) !alloc -> Result(f64, LinearError)
+std/linear.Matrix.get fn Matrix.get(self, i: i64, j: i64) -> Option(f64)
+std/linear.Matrix.inverse fn Matrix.inverse(self) !alloc -> Result(Matrix, LinearError)
+std/linear.Matrix.least_squares fn Matrix.least_squares(self, rhs: Matrix) !alloc -> Result(Matrix, LinearError)
+std/linear.Matrix.mul fn Matrix.mul(self, b: Matrix) !alloc -> Result(Matrix, LinearError)
+std/linear.Matrix.rows fn Matrix.rows(self) -> Vec(Vec(f64))
+std/linear.Matrix.scale fn Matrix.scale(self, k: f64) !alloc -> Result(Matrix, LinearError)
+std/linear.Matrix.solve fn Matrix.solve(self, rhs: Matrix) !alloc -> Result(Matrix, LinearError)
+std/linear.Matrix.sub fn Matrix.sub(self, b: Matrix) !alloc -> Result(Matrix, LinearError)
+std/linear.Matrix.transform fn Matrix.transform(self, p: V3) !alloc -> Result(V3, LinearError)
+std/linear.Matrix.transpose fn Matrix.transpose(self) !alloc -> Matrix
+std/linear.Quat struct Quat { | w: f64 | v: V3 }
+std/linear.Quat.about fn Quat.about(axis: V3, angle: f64) -> Result(Quat, LinearError)
+std/linear.Quat.mul fn Quat.mul(self, b: Quat) -> Quat
+std/linear.Quat.rotate fn Quat.rotate(self, x: V3) -> Result(V3, LinearError)
+std/linear.V2 struct V2 { | x: f64 | y: f64 }
+std/linear.V2.add fn V2.add(self, b: V2) -> V2
+std/linear.V2.dot fn V2.dot(self, b: V2) -> f64
+std/linear.V2.norm fn V2.norm(self) -> f64
+std/linear.V2.normalize fn V2.normalize(self) -> Option(V2)
+std/linear.V2.scale fn V2.scale(self, k: f64) -> V2
+std/linear.V2.sub fn V2.sub(self, b: V2) -> V2
+std/linear.V3 struct V3 { | x: f64 | y: f64 | z: f64 }
+std/linear.V3.add fn V3.add(self, b: V3) -> V3
+std/linear.V3.cross fn V3.cross(self, b: V3) -> V3
+std/linear.V3.dot fn V3.dot(self, b: V3) -> f64
+std/linear.V3.norm fn V3.norm(self) -> f64
+std/linear.V3.normalize fn V3.normalize(self) -> Option(V3)
+std/linear.V3.scale fn V3.scale(self, k: f64) -> V3
+std/linear.V3.sub fn V3.sub(self, b: V3) -> V3
+std/linear.identity fn identity(n: i64) !alloc -> Result(Matrix, LinearError)
+std/linear.matrix fn matrix(rows: Vec(Vec(f64))) -> Result(Matrix, LinearError)
+std/log.debug fn debug(text: str) !alloc !io !time
+std/log.error fn error(text: str) !alloc !io !time
+std/log.info fn info(text: str) !alloc !io !time
+std/log.warn fn warn(text: str) !alloc !io !time
+std/lru.Cache struct Cache(T) { }
+std/lru.Cache.get fn Cache.get<T>(mut self, key: str, now: i64) !alloc -> Option(T)
+std/lru.Cache.len fn Cache.len<T>(mut self, now: i64) !alloc -> i64
+std/lru.Cache.put fn Cache.put<T>(mut self, key: str, value: T, weight: i64, expires: Option(i64), now: i64) !alloc -> Result(unit, CacheError)
+std/lru.CacheError struct CacheError { | message: str }
+std/lru.CacheError.show fn CacheError.show(self) -> str
+std/lru.Options struct Options { | entries: i64 = 1024 | weight: i64 = 9223372036854775807 }
+std/lru.new fn new<T>(options: Options) -> Result(Cache(T), CacheError)
+std/lz4.Lz4Error struct Lz4Error { | message: str }
+std/lz4.Lz4Error.show fn Lz4Error.show(self) !alloc -> str
+std/lz4.Options struct Options { | max_size: i64 = 134217728 | block_size: i64 = 4194304 | content_checksum: bool = true | block_checksum: bool = false | content_size: bool = false }
+std/lz4.compress fn compress(data: Vec(u8)) !alloc -> Vec(u8)
+std/lz4.compress_block fn compress_block(data: Vec(u8)) !alloc -> Vec(u8)
+std/lz4.compress_with fn compress_with(data: Vec(u8), options: Options) !alloc -> Result(Vec(u8), Lz4Error)
+std/lz4.decompress fn decompress(data: Vec(u8)) !alloc -> Result(Vec(u8), Lz4Error)
+std/lz4.decompress_block fn decompress_block(data: Vec(u8), max_size: i64) !alloc -> Result(Vec(u8), Lz4Error)
+std/lz4.decompress_with fn decompress_with(data: Vec(u8), options: Options) !alloc -> Result(Vec(u8), Lz4Error)
+std/mail.Attachment struct Attachment { | name: str | data: Vec(u8) }
+std/mail.Auth enum Auth { | plain | login }
+std/mail.Channel struct Channel { | read: fn() !alloc !net -> Result(Option(str), MailError) | write: fn(str) !alloc !net -> Result(unit, MailError) }
+std/mail.Credentials struct Credentials { | user: str | password: str | method: Auth = .plain }
+std/mail.MailError struct MailError { | message: str }
+std/mail.MailError.show fn MailError.show(self) -> str
+std/mail.Message struct Message { | from: str | to: Vec(str) | subject: str = "" | text: str = "" | html: Option(str) = .none | attachments: Vec(Attachment) = [] }
+std/mail.Options struct Options { | host: str | port: i64 = 25 | timeout: f64 = 30.0 | credentials: Option(Credentials) = .none | tls: Option(Tls) = .none }
+std/mail.compose fn compose(m: Message) !alloc !time -> Result(str, MailError)
+std/mail.send fn send(options: Options, m: Message) !alloc !net !time -> Result(unit, MailError)
+std/mail.submit fn submit(secure: Channel, m: Message, auth: Credentials) !alloc !net !time -> Result(unit, MailError)
+std/markdown.MarkdownError struct MarkdownError { | message: str }
+std/markdown.MarkdownError.show fn MarkdownError.show(self) -> str
+std/markdown.Options struct Options { | raw_html: bool = false }
+std/markdown.render fn render(text: str) !alloc -> Result(str, MarkdownError)
+std/markdown.render_with fn render_with(text: str, options: Options) !alloc -> Result(str, MarkdownError)
+std/math.E const E: f64 = 2.718281828459045
+std/math.PI const PI: f64 = 3.141592653589793
+std/math.TAU const TAU: f64 = 6.283185307179586
+std/math.degrees fn degrees(radians: f64) -> f64
+std/math.gcd fn gcd(a: i64, b: i64) -> i64
+std/math.hypot fn hypot(x: f64, y: f64) -> f64
+std/math.radians fn radians(degrees: f64) -> f64
+std/mcp.McpError struct McpError { | message: str | code: i64 = 0 }
+std/mcp.McpError.show fn McpError.show(self) !alloc -> str
+std/mcp.Server struct Server { | name: str = "squid" | version: str = "1" | tools: Vec(Value) = [] | resources: Vec(Value) = [] | prompts: Vec(Value) = [] }
+std/mcp.Server.with_sessions fn Server.with_sessions(self) !alloc -> Server
+std/mcp.VERSION const VERSION: str = "2026-07-28"
+std/mcp.dispatch fn dispatch(s: Server, c: Call, run: fn(Call) !any -> Result(str, Error)) !alloc -> Result(Value, Fault)
+std/mcp.post fn post(endpoint: str, c: Call) !alloc !net !thread -> Result(Value, McpError)
+std/mcp.post_version fn post_version(endpoint: str, c: Call, protocol: str) !alloc !net !thread -> Result(Value, McpError)
+std/mcp.reply fn reply(s: Server, req: Incoming, run: fn(Call) !any -> Result(str, Error)) !alloc !rand !thread -> Reply
+std/mcp.request fn request(method: str, params: Value, id: i64) !alloc -> Result(Call, McpError)
+std/mcp.serve fn serve(s: Server, run: fn(Call) !any -> Result(str, Error)) !alloc !io -> Result(unit, McpError)
+std/mcp.stdio fn stdio(program: str, args: Vec(str), c: Call) !alloc !proc -> Result(Value, McpError)
+std/mcp.stdio_version fn stdio_version(program: str, args: Vec(str), c: Call, protocol: str) !alloc !proc -> Result(Value, McpError)
+std/merkle.ConsistencyProof struct ConsistencyProof { | first: i64 | second: i64 | hashes: Vec(Vec(u8)) }
+std/merkle.InclusionProof struct InclusionProof { | leaf_index: i64 | tree_size: i64 | hashes: Vec(Vec(u8)) }
+std/merkle.MerkleError struct MerkleError { | message: str }
+std/merkle.MerkleError.show fn MerkleError.show(self) !alloc -> str
+std/merkle.Tree struct Tree { }
+std/merkle.Tree.consistency_proof fn Tree.consistency_proof(self, first: i64, second: i64) !alloc -> Result(ConsistencyProof, MerkleError)
+std/merkle.Tree.from_leaves fn Tree.from_leaves(leaves: Vec(Vec(u8))) !alloc -> Tree
+std/merkle.Tree.inclusion_proof fn Tree.inclusion_proof(self, index: i64) !alloc -> Result(InclusionProof, MerkleError)
+std/merkle.Tree.inclusion_proof_at fn Tree.inclusion_proof_at(self, index: i64, tree_size: i64) !alloc -> Result(InclusionProof, MerkleError)
+std/merkle.Tree.is_empty fn Tree.is_empty(self) -> bool
+std/merkle.Tree.len fn Tree.len(self) -> i64
+std/merkle.Tree.new fn Tree.new() -> Tree
+std/merkle.Tree.push fn Tree.push(mut self, leaf: Vec(u8)) !alloc
+std/merkle.Tree.push_hash fn Tree.push_hash(mut self, digest: Vec(u8)) !alloc -> Result(unit, MerkleError)
+std/merkle.Tree.root fn Tree.root(self) !alloc -> Vec(u8)
+std/merkle.Tree.root_at fn Tree.root_at(self, size: i64) !alloc -> Result(Vec(u8), MerkleError)
+std/merkle.leaf_hash fn leaf_hash(data: Vec(u8)) !alloc -> Vec(u8)
+std/merkle.node_hash fn node_hash(left: Vec(u8), right: Vec(u8)) !alloc -> Result(Vec(u8), MerkleError)
+std/merkle.root_of fn root_of(leaves: Vec(Vec(u8))) !alloc -> Vec(u8)
+std/merkle.verify_consistency fn verify_consistency(proof: ConsistencyProof, first_root: Vec(u8), second_root: Vec(u8)) !alloc -> Result(bool, MerkleError)
+std/merkle.verify_inclusion fn verify_inclusion(proof: InclusionProof, leaf: Vec(u8), root: Vec(u8)) !alloc -> Result(bool, MerkleError)
+std/merkle.verify_inclusion_hash fn verify_inclusion_hash(proof: InclusionProof, leaf_digest: Vec(u8), root: Vec(u8)) !alloc -> Result(bool, MerkleError)
+std/metrics.Metric struct Metric { }
+std/metrics.Metric.add fn Metric.add(self, x: f64) !alloc !thread -> Result(unit, MetricError)
+std/metrics.Metric.observe fn Metric.observe(self, x: f64) !alloc !thread -> Result(unit, MetricError)
+std/metrics.Metric.set fn Metric.set(self, x: f64) !alloc !thread -> Result(unit, MetricError)
+std/metrics.Metric.text fn Metric.text(self) !alloc !thread -> str
+std/metrics.MetricError struct MetricError { | message: str }
+std/metrics.MetricError.show fn MetricError.show(self) -> str
+std/metrics.counter fn counter(name: str) !alloc -> Result(Metric, MetricError)
+std/metrics.gauge fn gauge(name: str) !alloc -> Result(Metric, MetricError)
+std/metrics.histogram fn histogram(name: str, bounds: Vec(f64)) !alloc -> Result(Metric, MetricError)
+std/mime.Limits struct Limits { | bytes: i64 = 8388608 | parts: i64 = 128 | headers: i64 = 8192 }
+std/mime.MimeError struct MimeError { | message: str }
+std/mime.MimeError.show fn MimeError.show(self) -> str
+std/mime.Part struct Part { | name: str | data: Vec(u8) | file: Option(str) = .none | media_type: str = "" }
+std/mime.attachment fn attachment(name: str) !alloc -> Result(str, MimeError)
+std/mime.by_name fn by_name(path: str) !alloc -> str
+std/mime.filename fn filename(s: str) !alloc -> Result(str, MimeError)
+std/mime.negotiate fn negotiate(accept: str, offers: Vec(str)) !alloc -> Result(Option(str), MimeError)
+std/mime.read fn read(data: Vec(u8), boundary: str, l: Limits) !alloc -> Result(Vec(Part), MimeError)
+std/mime.sniff fn sniff(data: Vec(u8)) !alloc -> str
+std/mime.write fn write(parts: Vec(Part), boundary: str, l: Limits) !alloc -> Result(Vec(u8), MimeError)
+std/msgpack.PackError struct PackError { | message: str }
+std/msgpack.PackError.show fn PackError.show(self) !alloc -> str
+std/msgpack.Pair struct Pair { | key: Value | value: Value }
+std/msgpack.Value enum Value { | int(i64) | uint(u64) | float(f64) | bool(bool) | null | str(str) | binary(Vec(u8)) | ext(i8, Vec(u8)) | time(i64, u32) | list(Vec(Value)) | map(Vec(Pair)) }
+std/msgpack.decode fn decode<T>(data: Vec(u8)) !alloc -> Result(T, PackError)
+std/msgpack.decode_value fn decode_value(data: Vec(u8)) !alloc -> Result(Value, PackError)
+std/msgpack.encode fn encode<T: Show>(x: T) !alloc -> Result(Vec(u8), PackError)
+std/msgpack.encode_value fn encode_value(v: Value) !alloc -> Result(Vec(u8), PackError)
+std/msgpack.from_json fn from_json(value: Value) !alloc -> Result(Value, PackError)
+std/msgpack.to_json fn to_json(value: Value) !alloc -> Result(Value, PackError)
+std/net.Conn struct Conn { }
+std/net.Conn.close fn Conn.close(self) !alloc !net -> Result(unit, NetError)
+std/net.Conn.peer fn Conn.peer(self) -> str
+std/net.Conn.read fn Conn.read(self, max: i64) !alloc !net -> Result(Vec(u8), NetError)
+std/net.Conn.read_line fn Conn.read_line(self) !alloc !net -> Result(Option(str), NetError)
+std/net.Conn.set_timeout fn Conn.set_timeout(self, seconds: f64) !alloc !net -> Result(unit, NetError)
+std/net.Conn.write fn Conn.write(self, bytes: Vec(u8)) !alloc !net -> Result(unit, NetError)
+std/net.Conn.write_text fn Conn.write_text(self, text: str) !alloc !net -> Result(unit, NetError)
+std/net.Listener struct Listener { }
+std/net.Listener.accept fn Listener.accept(self) !alloc !net -> Result(Conn, NetError)
+std/net.Listener.port fn Listener.port(self) -> i64
+std/net.NetError struct NetError { | doing: str | message: str | kind: i64 }
+std/net.NetError.show fn NetError.show(self) !alloc -> str
+std/net.Tls struct Tls { | ca: str = "" | server_name: str = "" }
+std/net.connect fn connect(host: str, port: i64, timeout: f64) !alloc !net -> Result(Conn, NetError)
+std/net.connect_tls fn connect_tls(host: str, port: i64, timeout: f64, tls: Tls) !alloc !net -> Result(Conn, NetError)
+std/net.listen fn listen(host: str, port: i64) !alloc !net -> Result(Listener, NetError)
+std/noise.Curve enum Curve { | linear | in_quad | out_quad | in_out_cubic | smooth | smoother | sine }
+std/noise.Kind enum Kind { | perlin | simplex | worley }
+std/noise.NoiseError struct NoiseError { | message: str }
+std/noise.NoiseError.show fn NoiseError.show(self) -> str
+std/noise.Options struct Options { | seed: u64 = 0 | octaves: i64 = 1 | lacunarity: f64 = 2.0 | gain: f64 = 0.5 }
+std/noise.ease fn ease(curve: Curve, t: f64) -> f64
+std/noise.sample2 fn sample2(kind: Kind, x: f64, y: f64, o: Options) -> Result(f64, NoiseError)
+std/noise.sample3 fn sample3(kind: Kind, x: f64, y: f64, z: f64, o: Options) -> Result(f64, NoiseError)
+std/noise.spring fn spring(seconds: f64, hz: f64, damping: f64) -> Result(f64, NoiseError)
+std/ordered.Entry struct Entry(K, V) { | key: K | value: V }
+std/ordered.Map struct Map(K, V) { }
+std/ordered.Map.after fn Map.after<K: Ord, V>(self, x: K) -> Option(K)
+std/ordered.Map.before fn Map.before<K: Ord, V>(self, x: K) -> Option(K)
+std/ordered.Map.contains fn Map.contains<K: Ord, V>(self, key: K) -> bool
+std/ordered.Map.entries fn Map.entries<K, V>(self) !alloc -> Vec(Entry(K, V))
+std/ordered.Map.first fn Map.first<K: Ord, V>(self) -> Option(K)
+std/ordered.Map.get fn Map.get<K: Ord, V>(self, key: K) -> Option(V)
+std/ordered.Map.insert fn Map.insert<K: Ord, V>(mut self, key: K, value: V) !alloc
+std/ordered.Map.is_empty fn Map.is_empty<K, V>(self) -> bool
+std/ordered.Map.keys fn Map.keys<K: Ord, V>(self) !alloc -> Vec(K)
+std/ordered.Map.last fn Map.last<K: Ord, V>(self) -> Option(K)
+std/ordered.Map.len fn Map.len<K, V>(self) -> i64
+std/ordered.Map.range fn Map.range<K: Ord, V>(self, lo: K, hi: K) !alloc -> Vec(K)
+std/ordered.Map.remove fn Map.remove<K: Ord, V>(mut self, key: K) !alloc -> Option(V)
+std/ordered.Map.values fn Map.values<K, V>(self) !alloc -> Vec(V)
+std/ordered.Set struct Set(K) { }
+std/ordered.Set.after fn Set.after<K: Ord>(self, x: K) -> Option(K)
+std/ordered.Set.before fn Set.before<K: Ord>(self, x: K) -> Option(K)
+std/ordered.Set.contains fn Set.contains<K: Ord>(self, x: K) -> bool
+std/ordered.Set.first fn Set.first<K: Ord>(self) -> Option(K)
+std/ordered.Set.insert fn Set.insert<K: Ord>(mut self, x: K) !alloc
+std/ordered.Set.is_empty fn Set.is_empty<K>(self) -> bool
+std/ordered.Set.items fn Set.items<K: Ord>(self) !alloc -> Vec(K)
+std/ordered.Set.last fn Set.last<K: Ord>(self) -> Option(K)
+std/ordered.Set.len fn Set.len<K>(self) -> i64
+std/ordered.Set.range fn Set.range<K: Ord>(self, lo: K, hi: K) !alloc -> Vec(K)
+std/ordered.Set.remove fn Set.remove<K: Ord>(mut self, x: K) !alloc
+std/ordered.map fn map<K: Ord, V>() -> Map(K, V)
+std/ordered.set fn set<K: Ord>() -> Set(K)
+std/otel.Context struct Context { | trace: str | span: str | flags: str = "01" | parent: str = "" }
+std/otel.Context.header fn Context.header(self) !alloc -> Result(str, ExportError)
+std/otel.ExportError struct ExportError { | message: str }
+std/otel.ExportError.show fn ExportError.show(self) -> str
+std/otel.Exporter struct Exporter { }
+std/otel.Exporter.close fn Exporter.close(self) !thread -> Result(unit, ExportError)
+std/otel.Exporter.emit fn Exporter.emit(self, r: Record) !alloc !thread -> Result(unit, ExportError)
+std/otel.Options struct Options { | endpoint: str = "http://127.0.0.1:4318" | service: str = "squid" | capacity: i64 = 1024 | batch: i64 = 128 | delay: f64 = 0.25 }
+std/otel.Record enum Record { | span(Context, str, i64, i64) | gauge(str, f64, i64) | log(str, i64, i64, Option(Context)) }
+std/otel.child fn child(parent: Option(Context)) !alloc !rand -> Context
+std/otel.parse fn parse(s: str) !alloc -> Result(Context, ExportError)
+std/otel.start fn start(o: Options) !alloc !net !thread !time -> Result(Exporter, ExportError)
+std/parquet.Codec enum Codec { | uncompressed | snappy | zstd }
+std/parquet.Column struct Column { | name: str | values: Values }
+std/parquet.ParquetError struct ParquetError { | message: str }
+std/parquet.ParquetError.show fn ParquetError.show(self) !alloc -> str
+std/parquet.ReadOptions struct ReadOptions { | max_rows: i64 = 10000000 | max_columns: i64 = 4096 | max_page_bytes: i64 = 67108864 | max_depth: i64 = 32 | max_bytes: i64 = 2147483648 }
+std/parquet.Table struct Table { | columns: Vec(Column) }
+std/parquet.Values enum Values { | int64(Vec(Option(i64))) | double(Vec(Option(f64))) | text(Vec(Option(str))) | bool(Vec(Option(bool))) }
+std/parquet.WriteOptions struct WriteOptions { | codec: Codec = .uncompressed | dictionary: bool = false | row_group_size: i64 = 65536 }
+std/parquet.read fn read(data: Vec(u8)) !alloc -> Result(Table, ParquetError)
+std/parquet.read_with fn read_with(data: Vec(u8), opt: ReadOptions) !alloc -> Result(Table, ParquetError)
+std/parquet.write fn write(table: Table) !alloc -> Result(Vec(u8), ParquetError)
+std/parquet.write_with fn write_with(table: Table, opt: WriteOptions) !alloc -> Result(Vec(u8), ParquetError)
+std/path.extension fn extension(path: str) -> Option(str)
+std/path.is_absolute fn is_absolute(path: str) -> bool
+std/path.join fn join(a: str, b: str) !alloc -> str
+std/path.name fn name(path: str) -> str
+std/path.normalize fn normalize(path: str) !alloc -> str
+std/path.parent fn parent(path: str) -> Option(str)
+std/path.relative fn relative(from: str, to: str) !alloc -> Option(str)
+std/path.stem fn stem(path: str) -> str
+std/pdf.Document struct Document { | pages: Vec(Page) | info: Info = Info {} | ttf: Vec(u8) = [] }
+std/pdf.Info struct Info { | title: str = "" | author: str = "" | subject: str = "" | keywords: str = "" }
+std/pdf.Item enum Item { | text(Text) | line(Point, Point, f64, Color) | picture(Point, f64, f64, Image) | link(Point, f64, f64, str) }
+std/pdf.Page struct Page { | width: f64 = 612.0 | height: f64 = 792.0 | items: Vec(Item) = [] }
+std/pdf.PdfError struct PdfError { | message: str }
+std/pdf.PdfError.show fn PdfError.show(self) -> str
+std/pdf.Point struct Point { | x: f64 | y: f64 }
+std/pdf.Summary struct Summary { | pages: i64 = 0 | info: Info = Info {} | text: str = "" }
+std/pdf.Text struct Text { | at: Point | value: str | face: str = "Helvetica" | size: f64 = 12.0 | ink: Color = color.Color { r: 0.0, g: 0.0, b: 0.0 } }
+std/pdf.read fn read(data: Vec(u8)) !alloc -> Result(Summary, PdfError)
+std/pdf.wrap fn wrap(text: str, face: str, size_pt: f64, width: f64) !alloc -> Result(Vec(str), PdfError)
+std/pdf.write fn write(doc: Document) !alloc -> Result(Vec(u8), PdfError)
+std/png.Image struct Image { | width: i64 | height: i64 | channels: i64 = 1 | pixels: Vec(u8) }
+std/png.PngError struct PngError { | message: str }
+std/png.PngError.show fn PngError.show(self) -> str
+std/png.deflate fn deflate(raw: Vec(u8)) !alloc -> Vec(u8)
+std/png.inflate fn inflate(data: Vec(u8), limit: i64) !alloc -> Result(Vec(u8), PngError)
+std/png.read fn read(data: Vec(u8)) !alloc -> Result(Image, PngError)
+std/png.unfilter fn unfilter(raw: Vec(u8), stride: i64, c: i64) !alloc -> Result(Vec(u8), PngError)
+std/png.write fn write(image: Image) !alloc -> Result(Vec(u8), PngError)
+std/pool.Options struct Options { | size: i64 = 8 | idle: f64 = 60.0 }
+std/pool.Pool struct Pool(T) { }
+std/pool.Pool.reap fn Pool.reap<T>(self) !alloc !thread !time -> i64
+std/pool.Pool.with fn Pool.with<T, R>(self, seconds: f64, open: fn() !any -> Result(T, Error), healthy: fn(T) !any -> bool, use: fn(T) !any -> Result(R, Error)) !alloc !thread !time -> Result(R, PoolError)
+std/pool.PoolError struct PoolError { | message: str | cause: Option(Error) = .none }
+std/pool.PoolError.show fn PoolError.show(self) !alloc -> str
+std/pool.new fn new<T>(o: Options) !alloc !thread -> Result(Pool(T), PoolError)
+std/postgres.Db struct Db { }
+std/postgres.Db.exec fn Db.exec(self, sql: str, params: Vec(Param)) !alloc !db !net -> Result(i64, DbError)
+std/postgres.Db.listen fn Db.listen(self, channel: str) !alloc !db !net -> Result(Listener, DbError)
+std/postgres.Db.notify fn Db.notify(self, channel: str, text: str) !alloc !db !net -> Result(unit, DbError)
+std/postgres.Db.query fn Db.query<T>(self, sql: str, params: Vec(Param)) !alloc !db !net -> Result(Vec(T), DbError)
+std/postgres.Db.query_one fn Db.query_one<T>(self, sql: str, params: Vec(Param)) !alloc !db !net -> Result(Option(T), DbError)
+std/postgres.Db.script fn Db.script(self, sql: str) !alloc !db !net -> Result(unit, DbError)
+std/postgres.Db.transaction fn Db.transaction<T>(self, f: fn() !any -> Result(T, DbError)) !alloc !db !net -> Result(T, DbError)
+std/postgres.DbError struct DbError { | message: str | code: str | sql: str }
+std/postgres.DbError.is_unique fn DbError.is_unique(self) -> bool
+std/postgres.DbError.show fn DbError.show(self) !alloc -> str
+std/postgres.Listener struct Listener { }
+std/postgres.Listener.next fn Listener.next(self, seconds: f64) !alloc !db !net -> Result(Option(str), DbError)
+std/postgres.Options struct Options { | url: str | connections: i64 = 8 | wait: f64 = 30.0 | timeout: f64 = 0.0 | prepared: bool = true }
+std/postgres.Param enum Param { | null | bool(bool) | int(i64) | float(f64) | text(str) | bytes(Vec(u8)) }
+std/postgres.open fn open(url: str) !alloc !db !net -> Result(Db, DbError)
+std/postgres.open_with fn open_with(options: Options) !alloc !db !net -> Result(Db, DbError)
+std/proc.Command struct Command { | program: str | args: Vec(str) = [] | cwd: Option(str) = .none | env: HashMap(str, str) = HashMap.new() | input: str = "" | timeout: Option(f64) = .none }
+std/proc.Command.attach fn Command.attach(self) !alloc !io !proc -> Result(Status, ProcError)
+std/proc.Command.attach_with fn Command.attach_with(self, f: fn(Vec(u8)) !any -> Vec(u8)) !alloc !io !proc -> Result(Status, ProcError)
+std/proc.Command.dialogue fn Command.dialogue(self, callback: fn(str, mut str) !any -> bool) !alloc !proc -> Result(Output, ProcError)
+std/proc.Command.run fn Command.run(self) !alloc !proc -> Result(Output, ProcError)
+std/proc.Output struct Output { | code: i64 | out: Vec(u8) | err: Vec(u8) }
+std/proc.Output.text fn Output.text(self) !alloc -> str
+std/proc.ProcError struct ProcError { | program: str | message: str | timed_out: bool = false }
+std/proc.ProcError.show fn ProcError.show(self) !alloc -> str
+std/proc.Status struct Status { | code: i64 | signal: i64 }
+std/proc.catch_stop fn catch_stop() !proc -> bool
+std/proc.exit fn exit(code: i64) !proc -> never
+std/proc.pid fn pid() !proc -> i64
+std/proc.replace fn replace(argv: Vec(str)) !alloc !proc -> ProcError
+std/proc.run fn run(argv: Vec(str)) !alloc !proc -> Result(Output, ProcError)
+std/proc.stop_requested fn stop_requested() !proc -> bool
+std/proc.stopping fn stopping() !proc -> bool
+std/proc.wait_stop fn wait_stop(seconds: f64) !proc -> bool
+std/proto.Field struct Field { | number: i64 }
+std/proto.Field.bool fn Field.bool(self) -> Result(bool, Error)
+std/proto.Field.bytes fn Field.bytes(self) !alloc -> Result(Vec(u8), Error)
+std/proto.Field.double fn Field.double(self) -> Result(f64, Error)
+std/proto.Field.fixed32 fn Field.fixed32(self) -> Result(u32, Error)
+std/proto.Field.fixed64 fn Field.fixed64(self) -> Result(u64, Error)
+std/proto.Field.float fn Field.float(self) -> Result(f64, Error)
+std/proto.Field.int fn Field.int(self) -> Result(i64, Error)
+std/proto.Field.message fn Field.message(self) -> Result(Reader, Error)
+std/proto.Field.packed_bool fn Field.packed_bool(self) !alloc -> Result(Vec(bool), Error)
+std/proto.Field.packed_double fn Field.packed_double(self) !alloc -> Result(Vec(f64), Error)
+std/proto.Field.packed_fixed32 fn Field.packed_fixed32(self) !alloc -> Result(Vec(u32), Error)
+std/proto.Field.packed_fixed64 fn Field.packed_fixed64(self) !alloc -> Result(Vec(u64), Error)
+std/proto.Field.packed_float fn Field.packed_float(self) !alloc -> Result(Vec(f64), Error)
+std/proto.Field.packed_int fn Field.packed_int(self) !alloc -> Result(Vec(i64), Error)
+std/proto.Field.packed_sint fn Field.packed_sint(self) !alloc -> Result(Vec(i64), Error)
+std/proto.Field.packed_uint fn Field.packed_uint(self) !alloc -> Result(Vec(u64), Error)
+std/proto.Field.sint fn Field.sint(self) -> Result(i64, Error)
+std/proto.Field.text fn Field.text(self) !alloc -> Result(str, Error)
+std/proto.Field.uint fn Field.uint(self) -> Result(u64, Error)
+std/proto.Reader struct Reader { }
+std/proto.Reader.new fn Reader.new(data: Vec(u8)) -> Reader
+std/proto.Reader.next fn Reader.next(mut self) -> Result(Option(Field), Error)
+std/proto.Writer struct Writer { | data: Vec(u8) = [] }
+std/proto.Writer.bool fn Writer.bool(mut self, number: i64, x: bool) !alloc -> Result(unit, Error)
+std/proto.Writer.bytes fn Writer.bytes(mut self, number: i64, data: Vec(u8)) !alloc -> Result(unit, Error)
+std/proto.Writer.double fn Writer.double(mut self, number: i64, x: f64) !alloc -> Result(unit, Error)
+std/proto.Writer.fixed32 fn Writer.fixed32(mut self, number: i64, x: u32) !alloc -> Result(unit, Error)
+std/proto.Writer.fixed64 fn Writer.fixed64(mut self, number: i64, x: u64) !alloc -> Result(unit, Error)
+std/proto.Writer.float fn Writer.float(mut self, number: i64, x: f64) !alloc -> Result(unit, Error)
+std/proto.Writer.int fn Writer.int(mut self, number: i64, x: i64) !alloc -> Result(unit, Error)
+std/proto.Writer.message fn Writer.message(mut self, number: i64, child: Writer) !alloc -> Result(unit, Error)
+std/proto.Writer.new fn Writer.new() -> Writer
+std/proto.Writer.packed_bool fn Writer.packed_bool(mut self, number: i64, values: Vec(bool)) !alloc -> Result(unit, Error)
+std/proto.Writer.packed_double fn Writer.packed_double(mut self, number: i64, values: Vec(f64)) !alloc -> Result(unit, Error)
+std/proto.Writer.packed_fixed32 fn Writer.packed_fixed32(mut self, number: i64, values: Vec(u32)) !alloc -> Result(unit, Error)
+std/proto.Writer.packed_fixed64 fn Writer.packed_fixed64(mut self, number: i64, values: Vec(u64)) !alloc -> Result(unit, Error)
+std/proto.Writer.packed_float fn Writer.packed_float(mut self, number: i64, values: Vec(f64)) !alloc -> Result(unit, Error)
+std/proto.Writer.packed_int fn Writer.packed_int(mut self, number: i64, values: Vec(i64)) !alloc -> Result(unit, Error)
+std/proto.Writer.packed_sint fn Writer.packed_sint(mut self, number: i64, values: Vec(i64)) !alloc -> Result(unit, Error)
+std/proto.Writer.packed_uint fn Writer.packed_uint(mut self, number: i64, values: Vec(u64)) !alloc -> Result(unit, Error)
+std/proto.Writer.sint fn Writer.sint(mut self, number: i64, x: i64) !alloc -> Result(unit, Error)
+std/proto.Writer.text fn Writer.text(mut self, number: i64, text: str) !alloc -> Result(unit, Error)
+std/proto.Writer.uint fn Writer.uint(mut self, number: i64, x: u64) !alloc -> Result(unit, Error)
+std/rand.Rng struct Rng { }
+std/rand.Rng.float fn Rng.float(mut self) -> f64
+std/rand.Rng.int fn Rng.int(mut self, low: i64, high: i64) -> i64
+std/rand.Rng.new fn Rng.new(seed: u64) -> Rng
+std/rand.Rng.next fn Rng.next(mut self) -> u64
+std/rand.bytes fn bytes(n: i64) !alloc !rand -> Vec(u8)
+std/rand.float fn float() !rand -> f64
+std/rand.int fn int(low: i64, high: i64) !rand -> i64
+std/rand.pick fn pick<T>(xs: Vec(T)) !rand -> Option(T)
+std/rand.shuffle fn shuffle<T>(mut xs: Vec(T)) !alloc !rand
+std/ratelimit.Decision struct Decision { | allowed: bool | remaining: i64 | wait: i64 }
+std/ratelimit.Decision.headers fn Decision.headers(self) !alloc -> HashMap(str, str)
+std/ratelimit.LimitError struct LimitError { | message: str }
+std/ratelimit.LimitError.show fn LimitError.show(self) -> str
+std/ratelimit.Limiter struct Limiter { }
+std/ratelimit.Limiter.at fn Limiter.at(self, key: str, ms: i64) !alloc !thread -> Result(Decision, LimitError)
+std/ratelimit.Limiter.take fn Limiter.take(self, key: str) !alloc !thread !time -> Result(Decision, LimitError)
+std/ratelimit.Mode enum Mode { | sliding | bucket }
+std/ratelimit.Options struct Options { | mode: Mode = .bucket | limit: i64 = 60 | seconds: i64 = 60 | keys: i64 = 1024 }
+std/ratelimit.new fn new(o: Options) !alloc -> Result(Limiter, LimitError)
+std/rational.Fraction struct Fraction { }
+std/rational.Fraction.add fn Fraction.add(self, b: Fraction) !alloc -> Fraction
+std/rational.Fraction.cmp fn Fraction.cmp(self, b: Fraction) !alloc -> i64
+std/rational.Fraction.den fn Fraction.den(self) -> Int
+std/rational.Fraction.div fn Fraction.div(self, b: Fraction) !alloc -> Result(Fraction, FractionError)
+std/rational.Fraction.mul fn Fraction.mul(self, b: Fraction) !alloc -> Fraction
+std/rational.Fraction.neg fn Fraction.neg(self) -> Fraction
+std/rational.Fraction.num fn Fraction.num(self) -> Int
+std/rational.Fraction.show fn Fraction.show(self) !alloc -> str
+std/rational.Fraction.sub fn Fraction.sub(self, b: Fraction) !alloc -> Fraction
+std/rational.Fraction.to_f64 fn Fraction.to_f64(self) !alloc -> f64
+std/rational.FractionError struct FractionError { | message: str }
+std/rational.FractionError.show fn FractionError.show(self) -> str
+std/rational.from fn from(n: i64) !alloc -> Fraction
+std/rational.new fn new(a: Int, b: Int) !alloc -> Result(Fraction, FractionError)
+std/rational.parse fn parse(text: str) !alloc -> Result(Fraction, FractionError)
+std/redis.Client struct Client { }
+std/redis.Client.command fn Client.command(mut self, args: Vec(str)) !alloc !net -> Result(Reply, RedisError)
+std/redis.Client.del fn Client.del(mut self, key: str) !alloc !net -> Result(Reply, RedisError)
+std/redis.Client.get fn Client.get(mut self, key: str) !alloc !net -> Result(Reply, RedisError)
+std/redis.Client.hget fn Client.hget(mut self, key: str, field: str) !alloc !net -> Result(Reply, RedisError)
+std/redis.Client.hset fn Client.hset(mut self, key: str, field: str, value: str) !alloc !net -> Result(Reply, RedisError)
+std/redis.Client.incr fn Client.incr(mut self, key: str) !alloc !net -> Result(Reply, RedisError)
+std/redis.Client.lpush fn Client.lpush(mut self, key: str, value: str) !alloc !net -> Result(Reply, RedisError)
+std/redis.Client.pipeline fn Client.pipeline(mut self, commands: Vec(Vec(str))) !alloc !net -> Result(Vec(Reply), RedisError)
+std/redis.Client.publish fn Client.publish(mut self, channel: str, message: str) !alloc !net -> Result(Reply, RedisError)
+std/redis.Client.receive fn Client.receive(mut self) !alloc !net -> Result(Reply, RedisError)
+std/redis.Client.rpop fn Client.rpop(mut self, key: str) !alloc !net -> Result(Reply, RedisError)
+std/redis.Client.sadd fn Client.sadd(mut self, key: str, member: str) !alloc !net -> Result(Reply, RedisError)
+std/redis.Client.set fn Client.set(mut self, key: str, value: str, seconds: i64) !alloc !net -> Result(Reply, RedisError)
+std/redis.Client.smembers fn Client.smembers(mut self, key: str) !alloc !net -> Result(Reply, RedisError)
+std/redis.Client.subscribe fn Client.subscribe(mut self, channel: str) !alloc !net -> Result(Reply, RedisError)
+std/redis.Client.transaction fn Client.transaction(mut self, commands: Vec(Vec(str))) !alloc !net -> Result(Reply, RedisError)
+std/redis.Options struct Options { | host: str = "127.0.0.1" | port: i64 = 6379 | password: str = "" | username: str = "" | database: i64 = 0 | timeout: f64 = 5.0 | resp3: bool = false | tls: Option(Tls) = .none }
+std/redis.RedisError struct RedisError { | message: str | server: bool = false }
+std/redis.RedisError.show fn RedisError.show(self) -> str
+std/redis.Reply enum Reply { | null | simple(str) | bulk(Vec(u8)) | int(i64) | bool(bool) | double(f64) | big(str) | verbatim(Vec(u8)) | failure(str) | array(Vec(Reply)) | map(Vec(Reply)) | set(Vec(Reply)) | push(Vec(Reply)) }
+std/redis.connect fn connect(options: Options) !alloc !net -> Result(Client, RedisError)
+std/regex.Match struct Match { | start: i64 | end: i64 | text: str | groups: Vec(Option(str)) }
+std/regex.Match.group fn Match.group(self, name: str) -> Option(str)
+std/regex.Regex struct Regex { }
+std/regex.Regex.find fn Regex.find(self, s: str) !alloc -> Option(Match)
+std/regex.Regex.find_all fn Regex.find_all(self, s: str) !alloc -> Vec(Match)
+std/regex.Regex.find_from fn Regex.find_from(self, s: str, from: i64) !alloc -> Option(Match)
+std/regex.Regex.matches fn Regex.matches(self, s: str) !alloc -> bool
+std/regex.Regex.replace fn Regex.replace(self, s: str, with: str) !alloc -> str
+std/regex.Regex.replace_with fn Regex.replace_with(self, s: str, f: fn(Match) !any -> str) !alloc -> str
+std/regex.Regex.split fn Regex.split(self, s: str) !alloc -> Vec(str)
+std/regex.compile fn compile(pattern: str) !alloc -> Result(Regex, Error)
+std/regex.escape fn escape(text: str) !alloc -> str
+std/retry.Failure struct Failure(E) { | attempts: i64 | cause: Option(E) }
+std/retry.Failure.show fn Failure.show<E>(self) -> str
+std/retry.Options struct Options { | tries: i64 = 4 | initial: i64 = 100 | cap: i64 = 5000 | budget: i64 = 30000 }
+std/retry.run fn run<T, E>(o: Options, call: fn(i64) !any -> Result(T, E), again: fn(E) !any -> bool) !rand !time -> Result(T, Failure(E))
+std/retry.transient fn transient(status: i64) -> bool
+std/retry.with_clock fn with_clock<T, E>(o: Options, call: fn(i64) !any -> Result(T, E), again: fn(E) !any -> bool, now: fn() !any -> f64, sleep: fn(f64) !any, draw: fn(i64) !any -> i64) -> Result(T, Failure(E))
+std/schedule.Job struct Job { }
+std/schedule.Job.cancel fn Job.cancel(self) !thread
+std/schedule.Job.stop fn Job.stop(self) !thread -> Result(unit, ScheduleError)
+std/schedule.Options struct Options { | parallelism: i64 = 1 }
+std/schedule.Rule struct Rule { }
+std/schedule.Rule.next fn Rule.next(self, after: i64) -> Result(i64, ScheduleError)
+std/schedule.ScheduleError struct ScheduleError { | message: str }
+std/schedule.ScheduleError.show fn ScheduleError.show(self) -> str
+std/schedule.calendar fn calendar(expression: str, zone: Zone) !alloc -> Result(Rule, ScheduleError)
+std/schedule.every fn every(ms: i64) -> Result(Rule, ScheduleError)
+std/schedule.start fn start(rule: Rule, o: Options, f: fn() !any) !alloc !thread !time -> Result(Job, ScheduleError)
+std/schema.Issue struct Issue { | path: str | reason: str }
+std/schema.SchemaError struct SchemaError { | path: str | message: str }
+std/schema.SchemaError.show fn SchemaError.show(self) !alloc -> str
+std/schema.validate fn validate(schema: Value, value: Value) !alloc -> Result(Vec(Issue), SchemaError)
+std/semver.Version struct Version { | major: str | minor: str | patch: str | pre: Vec(str) | build: str }
+std/semver.Version.compare fn Version.compare(self, b: Version) -> i64
+std/semver.Version.matches fn Version.matches(self, requirement: str) !alloc -> Result(bool, VersionError)
+std/semver.Version.show fn Version.show(self) !alloc -> str
+std/semver.VersionError struct VersionError { | message: str }
+std/semver.VersionError.show fn VersionError.show(self) -> str
+std/semver.parse fn parse(text: str) !alloc -> Result(Version, VersionError)
+std/sketch.Bloom struct Bloom { }
+std/sketch.Bloom.add fn Bloom.add(mut self, x: i64) !alloc
+std/sketch.Bloom.contains fn Bloom.contains(self, x: i64) -> bool
+std/sketch.Bloom.join fn Bloom.join(mut self, b: Bloom) !alloc -> Result(unit, SketchError)
+std/sketch.Bloom.load fn Bloom.load(data: Vec(u8)) !alloc -> Result(Bloom, SketchError)
+std/sketch.Bloom.new fn Bloom.new(items: i64, rate: f64) !alloc -> Result(Bloom, SketchError)
+std/sketch.Bloom.save fn Bloom.save(self) !alloc -> Vec(u8)
+std/sketch.Bloom.seeded fn Bloom.seeded(items: i64, rate: f64, seed: u64) !alloc -> Result(Bloom, SketchError)
+std/sketch.Counts struct Counts { }
+std/sketch.Counts.add fn Counts.add(mut self, x: i64) !alloc -> Result(unit, SketchError)
+std/sketch.Counts.frequency fn Counts.frequency(self, x: i64) -> i64
+std/sketch.Counts.join fn Counts.join(mut self, b: Counts) !alloc -> Result(unit, SketchError)
+std/sketch.Counts.load fn Counts.load(data: Vec(u8)) !alloc -> Result(Counts, SketchError)
+std/sketch.Counts.new fn Counts.new(seed: u64) !alloc -> Counts
+std/sketch.Counts.save fn Counts.save(self) !alloc -> Vec(u8)
+std/sketch.Distinct struct Distinct { }
+std/sketch.Distinct.add fn Distinct.add(mut self, x: i64) !alloc
+std/sketch.Distinct.estimate fn Distinct.estimate(self) -> f64
+std/sketch.Distinct.join fn Distinct.join(mut self, b: Distinct) !alloc -> Result(unit, SketchError)
+std/sketch.Distinct.load fn Distinct.load(data: Vec(u8)) !alloc -> Result(Distinct, SketchError)
+std/sketch.Distinct.new fn Distinct.new(seed: u64) !alloc -> Distinct
+std/sketch.Distinct.save fn Distinct.save(self) !alloc -> Vec(u8)
+std/sketch.Sample struct Sample { }
+std/sketch.Sample.add fn Sample.add(mut self, x: i64) !alloc -> Result(unit, SketchError)
+std/sketch.Sample.items fn Sample.items(self) !alloc -> Vec(i64)
+std/sketch.Sample.join fn Sample.join(mut self, b: Sample) !alloc -> Result(unit, SketchError)
+std/sketch.Sample.load fn Sample.load(data: Vec(u8)) !alloc -> Result(Sample, SketchError)
+std/sketch.Sample.new fn Sample.new(seed: u64) -> Sample
+std/sketch.Sample.quantile fn Sample.quantile(self, p: f64) !alloc -> Option(i64)
+std/sketch.Sample.save fn Sample.save(self) !alloc -> Vec(u8)
+std/sketch.SketchError struct SketchError { | message: str }
+std/sketch.SketchError.show fn SketchError.show(self) -> str
+std/sketch.key fn key(text: str) -> i64
+std/snappy.Options struct Options { | max_size: i64 = 134217728 }
+std/snappy.SnappyError struct SnappyError { | message: str }
+std/snappy.SnappyError.show fn SnappyError.show(self) !alloc -> str
+std/snappy.compress fn compress(data: Vec(u8)) !alloc -> Vec(u8)
+std/snappy.compress_block fn compress_block(data: Vec(u8)) !alloc -> Vec(u8)
+std/snappy.decompress fn decompress(data: Vec(u8)) !alloc -> Result(Vec(u8), SnappyError)
+std/snappy.decompress_block fn decompress_block(data: Vec(u8), max_size: i64) !alloc -> Result(Vec(u8), SnappyError)
+std/snappy.decompress_with fn decompress_with(data: Vec(u8), options: Options) !alloc -> Result(Vec(u8), SnappyError)
+std/sql.Db enum Db { | sqlite(Db) | postgres(Db) }
+std/sql.Db.exec fn Db.exec(self, statement: str, params: Vec(Param)) !alloc !db !net -> Result(i64, SqlError)
+std/sql.Db.marks fn Db.marks(self, first: i64, count: i64) !alloc -> Result(str, SqlError)
+std/sql.Db.migrate fn Db.migrate(self, migrations: Vec(Migration)) !alloc !db !net -> Result(i64, SqlError)
+std/sql.Db.query fn Db.query<T>(self, statement: str, params: Vec(Param)) !alloc !db !net -> Result(Vec(T), SqlError)
+std/sql.Db.transaction fn Db.transaction<T>(self, f: fn(Db) !any -> Result(T, SqlError)) !alloc !db !net -> Result(T, SqlError)
+std/sql.Migration struct Migration { | number: i64 | script: str }
+std/sql.Param enum Param { | null | int(i64) | float(f64) | text(str) | blob(Vec(u8)) }
+std/sql.SqlError struct SqlError { | message: str }
+std/sql.SqlError.show fn SqlError.show(self) -> str
+std/sql.files fn files(folder: str) !alloc !fs -> Result(Vec(Migration), SqlError)
+std/sql.quote fn quote(name: str) !alloc -> Result(str, SqlError)
+std/sqlite.Db struct Db { }
+std/sqlite.Db.exec fn Db.exec(self, sql: str, params: Vec(Param)) !alloc !db -> Result(i64, DbError)
+std/sqlite.Db.last_id fn Db.last_id(self) !db -> i64
+std/sqlite.Db.query fn Db.query<T>(self, sql: str, params: Vec(Param)) !alloc !db -> Result(Vec(T), DbError)
+std/sqlite.Db.query_one fn Db.query_one<T>(self, sql: str, params: Vec(Param)) !alloc !db -> Result(Option(T), DbError)
+std/sqlite.Db.script fn Db.script(self, sql: str) !alloc !db -> Result(unit, DbError)
+std/sqlite.Db.transaction fn Db.transaction<T>(self, f: fn() !any -> Result(T, DbError)) !alloc !db -> Result(T, DbError)
+std/sqlite.Db.write_transaction fn Db.write_transaction<T>(self, f: fn() !any -> Result(T, DbError)) !alloc !db -> Result(T, DbError)
+std/sqlite.DbError struct DbError { | message: str | code: i64 | sql: str }
+std/sqlite.DbError.show fn DbError.show(self) !alloc -> str
+std/sqlite.Param enum Param { | null | int(i64) | float(f64) | text(str) | blob(Vec(u8)) }
+std/sqlite.memory fn memory() !alloc !db -> Result(Db, DbError)
+std/sqlite.open fn open(path: str) !alloc !db -> Result(Db, DbError)
+std/sse.Event struct Event { | data: str | kind: str = "" | id: Option(str) = .none | retry_ms: Option(i64) = .none }
+std/sse.Options struct Options { | host: str | port: i64 = 80 | tls: bool = false | path: str = "/" | timeout: f64 = 30.0 | attempts: i64 = 3 | last_id: str = "" }
+std/sse.Reader struct Reader { | last_id: str = "" | delay_ms: i64 = 3000 }
+std/sse.Reader.feed fn Reader.feed(mut self, bytes: Vec(u8), receive: fn(Event) !any -> bool) !alloc -> Result(bool, StreamError)
+std/sse.StreamError struct StreamError { | message: str }
+std/sse.StreamError.show fn StreamError.show(self) -> str
+std/sse.encode fn encode(e: Event) !alloc -> Result(str, StreamError)
+std/sse.listen fn listen(o: Options, receive: fn(Event) !any -> bool) !alloc !net !time -> Result(unit, StreamError)
+std/sse.send fn send(s: Stream, e: Event) !alloc !net -> Result(unit, StreamError)
+std/sse.stream fn stream(write: fn(Stream) !any) !alloc -> Reply
+std/stats.Extrema struct Extrema { | min: f64 | max: f64 }
+std/stats.Line struct Line { | slope: f64 | intercept: f64 }
+std/stats.Options struct Options { | seed: u64 = 0 | rounds: i64 = 100 }
+std/stats.Running struct Running { }
+std/stats.Running.correlation fn Running.correlation(self) -> Result(f64, StatsError)
+std/stats.Running.mean fn Running.mean(self) -> Result(f64, StatsError)
+std/stats.Running.push fn Running.push(mut self, x: f64, y: f64) -> Result(unit, StatsError)
+std/stats.Running.regression fn Running.regression(self) -> Result(Line, StatsError)
+std/stats.Running.variance fn Running.variance(self) -> Result(f64, StatsError)
+std/stats.StatsError struct StatsError { | message: str }
+std/stats.StatsError.show fn StatsError.show(self) -> str
+std/stats.histogram fn histogram(xs: Vec(f64), edges: Vec(f64)) !alloc -> Result(Vec(i64), StatsError)
+std/stats.kmeans fn kmeans(rows: Vec(Vec(f64)), k: i64, options: Options) !alloc -> Result(Vec(Vec(f64)), StatsError)
+std/stats.mean fn mean(xs: Vec(f64)) -> Result(f64, StatsError)
+std/stats.median fn median(xs: Vec(f64)) !alloc -> Result(f64, StatsError)
+std/stats.min_max fn min_max(xs: Vec(f64)) -> Result(Extrema, StatsError)
+std/stats.paired fn paired(xs: Vec(f64), ys: Vec(f64)) -> Result(Running, StatsError)
+std/stats.quantile fn quantile(xs: Vec(f64), p: f64) !alloc -> Result(f64, StatsError)
+std/stats.stddev fn stddev(xs: Vec(f64)) -> Result(f64, StatsError)
+std/stats.variance fn variance(xs: Vec(f64)) -> Result(f64, StatsError)
+std/svg.Command enum Command { | move(Point) | line(Point) | quad(Point, Point) | cubic(Point, Point, Point) | close }
+std/svg.Item struct Item { | shape: Shape | fill: str = "black" | stroke: str = "none" | width: f64 = 1.0 }
+std/svg.Matrix struct Matrix { | a: f64 = 1.0 | b: f64 = 0.0 | c: f64 = 0.0 | d: f64 = 1.0 | e: f64 = 0.0 | f: f64 = 0.0 }
+std/svg.Matrix.apply fn Matrix.apply(self, p: Point) -> Point
+std/svg.Point struct Point { | x: f64 | y: f64 }
+std/svg.Shape enum Shape { | rect(Point, f64, f64) | circle(Point, f64) | line(Point, Point) | path(Vec(Command)) | text(Point, str) }
+std/svg.SvgError struct SvgError { | message: str }
+std/svg.SvgError.show fn SvgError.show(self) -> str
+std/svg.flatten fn flatten(commands: Vec(Command), m: Matrix) !alloc -> Result(Vec(Vec(Point)), SvgError)
+std/svg.paint fn paint(text: str, width: i64, height: i64) !alloc -> Result(Image, SvgError)
+std/svg.parse fn parse(text: str) !alloc -> Result(Vec(Command), SvgError)
+std/svg.path fn path(commands: Vec(Command)) !alloc -> str
+std/svg.transform fn transform(text: str) !alloc -> Result(Matrix, SvgError)
+std/svg.write fn write(w: i64, h: i64, items: Vec(Item)) !alloc -> Result(str, SvgError)
+std/syntax.Kind enum Kind { | plain | keyword | name | number | string | comment | operator | tag | attribute | literal }
+std/syntax.Language enum Language { | squid | c | rust | python | javascript | typescript | go | shell | json | toml | html | css }
+std/syntax.Token struct Token { | start: i64 | end: i64 | kind: Kind }
+std/syntax.html fn html(s: str, lang: Language) !alloc -> str
+std/syntax.terminal fn terminal(s: str, lang: Language) !alloc -> str
+std/syntax.tokens fn tokens(s: str, lang: Language) !alloc -> Vec(Token)
+std/tar.Entry struct Entry { | name: str | data: Vec(u8) = [] | kind: Kind = .file | mtime: str = "0" }
+std/tar.Kind enum Kind { | file | directory | link(str) }
+std/tar.Limits struct Limits { | size: i64 = 134217728 | entries: i64 = 100000 }
+std/tar.TarError struct TarError { | message: str }
+std/tar.TarError.show fn TarError.show(self) !alloc -> str
+std/tar.read fn read(data: Vec(u8)) !alloc -> Result(Vec(Entry), TarError)
+std/tar.read_with fn read_with(data: Vec(u8), limits: Limits) !alloc -> Result(Vec(Entry), TarError)
+std/tar.unpack fn unpack(entries: Vec(Entry), folder: str) !alloc !fs -> Result(unit, Error)
+std/tar.write fn write(entries: Vec(Entry)) !alloc -> Result(Vec(u8), TarError)
+std/tar.write_gzip fn write_gzip(entries: Vec(Entry)) !alloc -> Result(Vec(u8), TarError)
+std/task.Channel struct Channel(T) { }
+std/task.Channel.close fn Channel.close<T>(self) !thread
+std/task.Channel.new fn Channel.new<T>(room: i64) !alloc -> Channel(T)
+std/task.Channel.receive fn Channel.receive<T>(self) !alloc !thread -> Option(T)
+std/task.Channel.receive_within fn Channel.receive_within<T>(self, seconds: f64) !alloc !thread -> Option(T)
+std/task.Channel.send fn Channel.send<T>(self, x: T) !thread -> bool
+std/task.Event struct Event { }
+std/task.Event.is_set fn Event.is_set(self) !thread -> bool
+std/task.Event.new fn Event.new() !alloc -> Event
+std/task.Event.set fn Event.set(self) !thread
+std/task.Event.wait fn Event.wait(self, seconds: f64) !thread -> bool
+std/task.Group struct Group { }
+std/task.Group.spawn fn Group.spawn<T>(self, f: fn() !any -> T) !alloc !thread -> Task(T)
+std/task.Group.stop fn Group.stop(self) !thread
+std/task.Mutex struct Mutex(T) { }
+std/task.Mutex.get fn Mutex.get<T>(self) !thread -> T
+std/task.Mutex.new fn Mutex.new<T>(x: T) !alloc -> Mutex(T)
+std/task.Mutex.set fn Mutex.set<T>(self, x: T) !thread
+std/task.Mutex.with fn Mutex.with<T, R>(self, f: fn(mut T) !any -> R) !thread -> R
+std/task.Task struct Task(T) { }
+std/task.Task.join fn Task.join<T>(self) !thread -> T
+std/task.cores fn cores() !thread -> i64
+std/task.group fn group<T>(f: fn(mut Group) !any -> T) !alloc !thread -> T
+std/task.group_within fn group_within<T>(seconds: f64, f: fn(mut Group) !any -> T) !alloc !thread -> T
+std/task.map fn map<T, U>(xs: Vec(T), f: fn(T) !any -> U) !alloc !thread -> Vec(U)
+std/task.spawn fn spawn<T>(f: fn() !any -> T) !alloc !thread -> Task(T)
+std/task.stopping fn stopping() !thread -> bool
+std/term.Color enum Color { | red | green | yellow | blue | magenta | cyan }
+std/term.Size struct Size { | width: i64 | height: i64 }
+std/term.TermError struct TermError { | message: str }
+std/term.TermError.show fn TermError.show(self) -> str
+std/term.color fn color(text: str, fg: Color) !alloc !env !io -> str
+std/term.full_screen fn full_screen() !io -> bool
+std/term.progress fn progress(done: i64, total: i64) !alloc !io -> Result(str, TermError)
+std/term.raw fn raw<T>(body: fn() !any -> T) !io -> Result(T, TermError)
+std/term.read fn read(ms: i64) !alloc !io !time -> Result(Vec(u8), TermError)
+std/term.resized fn resized() !io -> bool
+std/term.size fn size() !io -> Result(Size, TermError)
+std/term.table fn table(rows: Vec(Vec(str))) !alloc -> Result(str, TermError)
+std/term.width fn width(text: str) -> i64
+std/time.Date struct Date { | year: i64 | month: i64 | day: i64 }
+std/time.Date.add_days fn Date.add_days(self, n: i64) -> Date
+std/time.Date.days fn Date.days(self) -> i64
+std/time.Date.from_days fn Date.from_days(days: i64) -> Date
+std/time.Date.parse fn Date.parse(s: str) -> Option(Date)
+std/time.Date.show fn Date.show(self) !alloc -> str
+std/time.Date.valid fn Date.valid(self) -> bool
+std/time.Date.weekday fn Date.weekday(self) -> i64
+std/time.DateTime struct DateTime { | date: Date | hour: i64 = 0 | minute: i64 = 0 | second: i64 = 0 | offset: i64 = 0 | zone: str = "" }
+std/time.DateTime.format fn DateTime.format(self, pattern: str) !alloc -> str
+std/time.DateTime.parse fn DateTime.parse(s: str) -> Option(DateTime)
+std/time.DateTime.show fn DateTime.show(self) !alloc -> str
+std/time.DateTime.to_unix fn DateTime.to_unix(self) -> i64
+std/time.Zone struct Zone { }
+std/time.Zone.at fn Zone.at(self, unix: i64) -> DateTime
+std/time.Zone.load fn Zone.load(name: str) !alloc !fs -> Result(Zone, Error)
+std/time.Zone.local fn Zone.local() !alloc !fs -> Result(Zone, Error)
+std/time.Zone.midnight fn Zone.midnight(self, date: Date) -> i64
+std/time.Zone.offset fn Zone.offset(self, unix: i64) -> i64
+std/time.Zone.utc fn Zone.utc() -> Zone
+std/time.http_date fn http_date(unix: i64) !alloc -> str
+std/time.monotonic fn monotonic() !time -> f64
+std/time.now fn now() !time -> f64
+std/time.now_ms fn now_ms() !time -> i64
+std/time.sleep fn sleep(seconds: f64) !time
+std/time.utc_now fn utc_now() !time -> DateTime
+std/toml.TomlError struct TomlError { | line: i64 | message: str }
+std/toml.TomlError.show fn TomlError.show(self) !alloc -> str
+std/toml.parse fn parse(text: str) !alloc -> Result(Value, TomlError)
+std/totp.Algorithm enum Algorithm { | sha1 | sha256 }
+std/totp.Key struct Key { | secret: Vec(u8) | algorithm: Algorithm = .sha1 | digits: i64 = 6 | period: i64 = 30 | counter: Option(u64) = .none | account: str = "" | issuer: str = "" }
+std/totp.Key.at fn Key.at(self, seconds: i64) !alloc -> Result(str, OtpError)
+std/totp.Key.hotp fn Key.hotp(self, counter: u64) !alloc -> Result(str, OtpError)
+std/totp.Key.show fn Key.show(_self: Key) -> str
+std/totp.Key.uri fn Key.uri(self) !alloc -> Result(str, OtpError)
+std/totp.Key.verify fn Key.verify(self, seconds: i64, code: str, window: i64) !alloc -> Result(bool, OtpError)
+std/totp.Key.verify_hotp fn Key.verify_hotp(self, counter: u64, code: str) !alloc -> Result(bool, OtpError)
+std/totp.OtpError struct OtpError { | message: str }
+std/totp.OtpError.show fn OtpError.show(self) -> str
+std/totp.parse fn parse(s: str) !alloc -> Result(Key, OtpError)
+std/trie.Entry struct Entry(T) { | key: str | value: T }
+std/trie.RouteError struct RouteError { | message: str }
+std/trie.RouteError.show fn RouteError.show(self) -> str
+std/trie.Routes struct Routes(T) { }
+std/trie.Routes.insert fn Routes.insert<T>(mut self, network: str, value: T) !alloc -> Result(unit, RouteError)
+std/trie.Routes.lookup fn Routes.lookup<T>(self, ip: str) !alloc -> Result(Option(T), RouteError)
+std/trie.Trie struct Trie(T) { }
+std/trie.Trie.get fn Trie.get<T>(self, key: str) -> Option(T)
+std/trie.Trie.insert fn Trie.insert<T>(mut self, key: str, value: T) !alloc
+std/trie.Trie.len fn Trie.len<T>(self) -> i64
+std/trie.Trie.longest fn Trie.longest<T>(self, text: str) -> Option(Entry(T))
+std/trie.Trie.remove fn Trie.remove<T>(mut self, key: str) !alloc -> Option(T)
+std/trie.Trie.with_prefix fn Trie.with_prefix<T>(self, prefix: str) !alloc -> Vec(Entry(T))
+std/trie.new fn new<T>() !alloc -> Trie(T)
+std/trie.routes fn routes<T>() !alloc -> Routes(T)
+std/tui.Decoder struct Decoder { }
+std/tui.Decoder.feed fn Decoder.feed(mut self, chunk: Vec(u8)) !alloc -> Result(Vec(Event), TuiError)
+std/tui.Decoder.timeout fn Decoder.timeout(mut self) !alloc -> Option(Event)
+std/tui.Event enum Event { | key(str) | text(str) | paste(str) | mouse(i64, i64, i64, bool) | resize(i64, i64) }
+std/tui.Input struct Input { | value: str = "" | cursor: i64 = 0 }
+std/tui.Input.edit fn Input.edit(mut self, e: Event) !alloc -> Result(unit, TuiError)
+std/tui.Rect struct Rect { | x: i64 = 0 | y: i64 = 0 | width: i64 | height: i64 }
+std/tui.Rect.split fn Rect.split(self, n: i64, columns: bool) !alloc -> Result(Vec(Rect), TuiError)
+std/tui.Screen struct Screen { }
+std/tui.Screen.area fn Screen.area(self) -> Rect
+std/tui.Screen.clear fn Screen.clear(mut self) !alloc
+std/tui.Screen.diff fn Screen.diff(mut self, full: bool) !alloc -> str
+std/tui.Screen.list fn Screen.list(mut self, r: Rect, items: Vec(str), first: i64, selected: i64) !alloc
+std/tui.Screen.present fn Screen.present(mut self, full: bool) !alloc !io -> Result(unit, TuiError)
+std/tui.Screen.progress fn Screen.progress(mut self, r: Rect, fraction: f64) !alloc
+std/tui.Screen.table fn Screen.table(mut self, r: Rect, rows: Vec(Vec(str)), first: i64) !alloc -> Result(unit, TuiError)
+std/tui.Screen.text fn Screen.text(mut self, r: Rect, s: str) !alloc
+std/tui.TuiError struct TuiError { | message: str }
+std/tui.TuiError.show fn TuiError.show(self) -> str
+std/tui.event fn event(packet: str) !alloc -> Result(Event, TuiError)
+std/tui.run fn run<T>(initial: T, draw: fn(T, mut Screen) !any, on_event: fn(mut T, Event) !any -> bool) !alloc !io !time -> Result(unit, TuiError)
+std/tui.screen fn screen(w: i64, h: i64) !alloc -> Result(Screen, TuiError)
+std/unicode.category fn category(code: u32) -> str
+std/unicode.fold fn fold(text: str) !alloc -> str
+std/unicode.graphemes fn graphemes(text: str) !alloc -> Vec(str)
+std/unicode.lower fn lower(text: str) !alloc -> str
+std/unicode.nfc fn nfc(text: str) !alloc -> str
+std/unicode.nfd fn nfd(text: str) !alloc -> str
+std/unicode.upper fn upper(text: str) !alloc -> str
+std/unicode.width fn width(text: str) !alloc -> i64
+std/url.Param struct Param { | name: str | value: str }
+std/url.Url struct Url { | scheme: str | host: str | port: Option(i64) = .none | path: str = "" | query: Vec(Param) = [] | fragment: str = "" }
+std/url.Url.join fn Url.join(self, link: str) !alloc -> Result(Url, Error)
+std/url.Url.show fn Url.show(self) !alloc -> str
+std/url.build_query fn build_query(query: Vec(Param)) !alloc -> str
+std/url.decode fn decode(text: str) !alloc -> Result(str, Error)
+std/url.encode fn encode(text: str) !alloc -> str
+std/url.parse fn parse(text: str) !alloc -> Result(Url, Error)
+std/url.parse_query fn parse_query(text: str) !alloc -> Vec(Param)
+std/uuid.Uuid struct Uuid { }
+std/uuid.Uuid.show fn Uuid.show(self) !alloc -> str
+std/uuid.UuidError struct UuidError { | message: str }
+std/uuid.UuidError.show fn UuidError.show(self) -> str
+std/uuid.parse fn parse(text: str) !alloc -> Result(Uuid, UuidError)
+std/uuid.v4 fn v4() !alloc !rand -> Result(Uuid, UuidError)
+std/uuid.v7 fn v7() !alloc !rand !time -> Result(Uuid, UuidError)
+std/wav.Clip struct Clip { | rate: i64 = 44100 | channels: i64 = 1 | samples: Vec(f64) }
+std/wav.Format enum Format { | pcm8 | pcm16 | pcm24 | pcm32 | float32 | float64 }
+std/wav.WavError struct WavError { | message: str }
+std/wav.WavError.show fn WavError.show(self) -> str
+std/wav.read fn read(data: Vec(u8)) !alloc -> Result(Clip, WavError)
+std/wav.write fn write(clip: Clip, format: Format) !alloc -> Result(Vec(u8), WavError)
+std/webp.Image struct Image { | width: i64 | height: i64 | pixels: Vec(u8) }
+std/webp.WebpError struct WebpError { | message: str }
+std/webp.WebpError.show fn WebpError.show(self) -> str
+std/webp.read fn read(data: Vec(u8)) !alloc -> Result(Image, WebpError)
+std/webp.read_within fn read_within(data: Vec(u8), most: i64) !alloc -> Result(Image, WebpError)
+std/webp.size fn size(data: Vec(u8)) !alloc -> Option([i64; 2])
+std/ws.Accept struct Accept { | subprotocols: Vec(str) = [] | origins: Vec(str) = [] | max_message: i64 = 1048576 | ping_every: f64 = 30.0 | ping_timeout: f64 = 30.0 }
+std/ws.Connect struct Connect { | headers: Vec(Header) = [] | subprotocols: Vec(str) = [] | timeout: f64 = 30.0 | max_message: i64 = 1048576 | ca: str = "" }
+std/ws.Message enum Message { | text(str) | binary(Vec(u8)) }
+std/ws.Socket struct Socket { }
+std/ws.Socket.close fn Socket.close(self, code: i64, reason: str) !alloc !net -> Result(unit, WsError)
+std/ws.Socket.ping fn Socket.ping(self, data: Vec(u8)) !alloc !net -> Result(unit, WsError)
+std/ws.Socket.receive fn Socket.receive(self) !alloc !net -> Result(Option(Message), WsError)
+std/ws.Socket.send fn Socket.send(self, text: str) !alloc !net -> Result(unit, WsError)
+std/ws.Socket.send_bytes fn Socket.send_bytes(self, data: Vec(u8)) !alloc !net -> Result(unit, WsError)
+std/ws.Socket.set_timeout fn Socket.set_timeout(self, seconds: f64) !net -> Result(unit, WsError)
+std/ws.Socket.subprotocol fn Socket.subprotocol(self) -> Option(str)
+std/ws.WsError struct WsError { | message: str | code: i64 = 0 | timed_out: bool = false }
+std/ws.WsError.show fn WsError.show(self) -> str
+std/ws.accept fn accept(req: Incoming, handler: fn(Socket) !any -> Result(unit, Error)) !alloc !net -> Reply
+std/ws.accept_with fn accept_with(req: Incoming, options: Accept, handler: fn(Socket) !any -> Result(unit, Error)) !alloc !net -> Reply
+std/ws.connect fn connect(address: str) !alloc !net -> Result(Socket, WsError)
+std/ws.connect_with fn connect_with(address: str, options: Connect) !alloc !net -> Result(Socket, WsError)
+std/xml.Attribute struct Attribute { | name: str | value: str | uri: str = "" }
+std/xml.Event enum Event { | start(Tag) | end(str) | text(str) | cdata(str) | comment(str) }
+std/xml.Node enum Node { | element(Tag, Vec(Node)) | text(str) | cdata(str) | comment(str) }
+std/xml.Options struct Options { | comments: bool = false }
+std/xml.Reader struct Reader { }
+std/xml.Reader.next fn Reader.next(mut self) !alloc -> Result(Option(Event), XmlError)
+std/xml.Tag struct Tag { | name: str | uri: str = "" | attributes: Vec(Attribute) = [] }
+std/xml.XmlError struct XmlError { | at: i64 | message: str }
+std/xml.XmlError.show fn XmlError.show(self) !alloc -> str
+std/xml.parse fn parse(text: str) !alloc -> Result(Node, XmlError)
+std/xml.parse_with fn parse_with(text: str, options: Options) !alloc -> Result(Node, XmlError)
+std/xml.reader fn reader(text: str, options: Options) !alloc -> Reader
+std/xml.write fn write(root: Node) !alloc -> Result(str, XmlError)
+std/xz.Options struct Options { | max_size: i64 = 134217728 | max_dict: i64 = 134217728 }
+std/xz.XzError struct XzError { | message: str }
+std/xz.XzError.show fn XzError.show(self) !alloc -> str
+std/xz.compress fn compress(data: Vec(u8)) !alloc -> Vec(u8)
+std/xz.decompress fn decompress(data: Vec(u8)) !alloc -> Result(Vec(u8), XzError)
+std/xz.decompress_with fn decompress_with(data: Vec(u8), options: Options) !alloc -> Result(Vec(u8), XzError)
+std/yaml.YamlError struct YamlError { | line: i64 | column: i64 | message: str }
+std/yaml.YamlError.show fn YamlError.show(self) !alloc -> str
+std/yaml.documents fn documents(text: str) !alloc -> Result(Vec(Value), YamlError)
+std/yaml.parse fn parse(text: str) !alloc -> Result(Value, YamlError)
+std/yaml.write fn write(value: Value) !alloc -> Result(str, YamlError)
+std/zip.Entry struct Entry { | name: str | data: Vec(u8) = [] }
+std/zip.Limits struct Limits { | size: i64 = 134217728 | entries: i64 = 100000 }
+std/zip.ZipError struct ZipError { | message: str }
+std/zip.ZipError.show fn ZipError.show(self) !alloc -> str
+std/zip.read fn read(b: Vec(u8)) !alloc -> Result(Vec(Entry), ZipError)
+std/zip.read_with fn read_with(b: Vec(u8), limits: Limits) !alloc -> Result(Vec(Entry), ZipError)
+std/zip.unpack fn unpack(entries: Vec(Entry), folder: str) !alloc !fs -> Result(unit, Error)
+std/zip.write fn write(entries: Vec(Entry)) !alloc -> Result(Vec(u8), ZipError)
+std/zstd.Options struct Options { | max_size: i64 = 134217728 | max_window: i64 = 134217728 }
+std/zstd.ZstdError struct ZstdError { | message: str }
+std/zstd.ZstdError.show fn ZstdError.show(self) !alloc -> str
+std/zstd.compress fn compress(data: Vec(u8)) !alloc -> Vec(u8)
+std/zstd.decompress fn decompress(data: Vec(u8)) !alloc -> Result(Vec(u8), ZstdError)
+std/zstd.decompress_with fn decompress_with(data: Vec(u8), options: Options) !alloc -> Result(Vec(u8), ZstdError)

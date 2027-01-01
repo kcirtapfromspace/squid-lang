@@ -1,0 +1,18 @@
+import "std/sqlite"
+
+struct Book {
+    id: i64
+    title: str
+    rating: Option(i64)
+    in_stock: bool = true
+}
+
+fn main() !io !db !alloc -> Result(unit) {
+    let db = sqlite.memory()?
+    db.script("create table books(id integer primary key, title text not null, rating integer)")?
+    let _ = db.exec("insert into books(title, rating) values (?, ?)", [.text("Dune"), .int(5)])?
+    let _ = db.exec("insert into books(title, rating) values (?, ?)", [.text("Solaris"), .null])?
+    let books = db.query<Book>("select id, title, rating from books order by id", [])?
+    for b in books { print("${b.id}: ${b.title} rating=${b.rating} stock=${b.in_stock}") }
+    .ok
+}

@@ -1,0 +1,57 @@
+// A function whose last act is to call itself with a part of what it was given leaves the caller's value alone.
+// Clang on x86-64 does not see to that by itself.
+struct Node { line: i64, column: i64, file: i64, kind: Kind }
+enum Kind { local(i64), field(Node, i64), other }
+
+fn is_path(n: Node) -> bool {
+    match n.kind {
+        .local(_) => true
+        .field(of, _) => is_path(of)
+        .other => false
+    }
+}
+
+fn name(n: Node) !alloc -> str {
+    match n.kind {
+        .local(i) => "x${i}"
+        .field(of, i) => "${name(of)}.${i}"
+        .other => "?"
+    }
+}
+
+fn describe(n: Node) !alloc -> str {
+    if !is_path(n) { return "none at ${n.line}" }
+    "${name(n)} at ${n.line}:${n.column}"
+}
+
+fn last(n: Node, depth: i64) -> i64 {
+    match n.kind {
+        .field(of, _) => last(of, depth + 1)
+        _ => depth * 100 + n.line
+    }
+}
+
+enum Names { more(str, Names), end }
+
+fn final(name: str, rest: Names) -> i64 {
+    match rest {
+        .more(next, others) => final(next, others)
+        .end => name.len()
+    }
+}
+
+fn first(name: str, rest: Names) !alloc -> str {
+    let n = final(name, rest)
+    "${name} is first, the last has ${n}"
+}
+
+fn main() !io !alloc {
+    let n = Node { line: 1, column: 2, file: 0, kind: .local(7) }
+    for i in 0..4 {
+        n = Node { line: n.line + 10, column: i, file: 0, kind: .field(n, i) }
+        print(describe(n))
+        print("${last(n, 0)} ${n.line}")
+    }
+    print(describe(Node { line: 5, column: 0, file: 0, kind: .field(Node { line: 6, column: 0, file: 0, kind: .other }, 1) }))
+    print(first("one", .more("three", .more("eleven", .end))))
+}

@@ -1,0 +1,97 @@
+// A struct of more than 64 bytes goes to a function by its address. Nobody may notice.
+import "std/task"
+
+struct Big { name: str, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, list: Vec(i64), more: Vec(Big) = [] }
+
+struct Two { left: Big, right: Big, count: i64 }
+
+enum Shape { none, one(Big), pair(Big, Big) }
+
+fn big(name: str, a: i64) !alloc -> Big { Big { name, a, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, list: [a, a + 1] } }
+
+fn total(xs: Vec(i64)) -> i64 {
+    let n = 0
+    for x in xs { n += x }
+    n
+}
+
+fn sum(x: Big) -> i64 { x.a + x.b + x.c + x.d + x.e + x.f + x.g + total(x.list) }
+
+fn change(mut x: Big) !alloc -> i64 {
+    x.a += 100
+    x.list.push(1000)
+    x.name += "!"
+    x.a
+}
+
+fn both(x: Big, n: i64, y: Big) !alloc -> str { "${x.name} ${x.a} ${x.list} ${n} ${y.name} ${y.a} ${y.list}" }
+
+fn same(x: Big) -> Big { x }
+
+fn grown(x: Big) !alloc -> Big {
+    let y = x
+    y.a += 1
+    y.list.push(x.a)
+    y
+}
+
+fn into(mut to: Big, from: Big) !alloc -> i64 {
+    to.a = 50
+    to.list = [9]
+    from.a + total(from.list)
+}
+
+fn all(mut to: Vec(Big), x: Big) !alloc -> i64 {
+    to.clear()
+    for i in 0..20 { to.push(big("n${i}", i)) }
+    x.a + total(x.list)
+}
+
+fn Two.swap(mut self, x: Big) {
+    self.left = self.right
+    self.right = x
+    self.count += x.a
+}
+
+fn deep(x: Big, n: i64) !alloc -> i64 { if n == 0 { sum(x) } else { deep(if n % 2 == 0 { x } else { grown(x) }, n - 1) } }
+
+fn which(s: Shape) !alloc -> str {
+    match s {
+        .none => "none"
+        .one(x) => "one ${sum(x)}"
+        .pair(x, y) => "pair ${both(x, 0, y)}"
+    }
+}
+
+fn apply<T, U>(x: T, f: fn(T) !alloc -> U) !alloc -> U { f(x) }
+
+fn main() !alloc !io !thread {
+    let a = big("a", 1)
+    // Changed by a later argument, or by the call itself.
+    print(both(a, change(mut a), a))
+    print("${into(mut a, a)} ${a.a} ${a.list}")
+    let two = Two { left: big("l", 10), right: big("r", 20), count: 0 }
+    two.swap(two.left)
+    print("${two.left.name} ${two.right.name} ${two.count}")
+    print("${into(mut two.left, two.right)} ${into(mut two.left, two.left)} ${two.left.a}")
+    // Out of a list that the call throws away.
+    let list = [big("x", 3), big("y", 4)]
+    print("${all(mut list, list[1])} ${list.len()} ${list[19].name}")
+    // Given back, kept, made for the call only.
+    let b = same(list[2])
+    b.a = 77
+    print("${list[2].a} ${b.a} ${sum(same(grown(big("t", 5))))} ${deep(a, 9)}")
+    print("${which(.none)}, ${which(.one(b))}, ${which(.pair(b, list[3]))}")
+    // Through closures, lists and other threads.
+    print("${apply(b, |x| x.a + 1)} ${apply(b, grown).list} ${total(list.map(sum))} ${total(list.map(grown).map(|x| x.list.len()))}")
+    let all_of = [b, a].fold(big("f", 0), |t, x| {
+        let u = t
+        u.a += x.a
+        u.list.push(x.a)
+        u
+    })
+    print("${all_of.a} ${all_of.list}")
+    print("${b == same(b)} ${a == b} ${list.filter(|x| x.a > 17).map(|x| x.name)}")
+    print(total(task.map(list, |x| sum(x) + sum(b))))
+    print(same(b))
+}

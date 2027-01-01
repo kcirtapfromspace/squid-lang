@@ -1,0 +1,11 @@
+fn keep_last(mut queue: Vec(str), limit: i64) !alloc {
+    while queue.len() > limit {
+        let _ = queue.remove(0)
+    }
+}
+
+fn main() !io !alloc {
+    let jobs = ["scan", "build", "sign", "upload"]
+    keep_last(mut jobs, 2)
+    print(jobs.join(", "))
+}

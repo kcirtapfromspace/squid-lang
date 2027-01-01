@@ -1,0 +1,55 @@
+
+test "inner rollback leaves outer transaction usable" {
+    let db = memory()?
+    db.script("create table t(x unique)")?
+    db.transaction(| | -> Result(unit, DbError) {
+        db.script("insert into t values(1)")?
+        let bad: Result(unit, DbError) = db.transaction(| | db.script("insert into t values(2); insert into t values(1)"))
+        if bad.is_ok() { return .err(DbError { message: "expected constraint", code: 1, sql: "" }) }
+        db.script("insert into t values(3)")
+    })?
+    let values: Result(Vec(i64), DbError) = db.query("select x from t order by x", [])
+    assert_eq(values?, [1, 3])
+}
+
+test "a deferred foreign key failure rolls back at commit" {
+    let db = memory()?
+    db.script("create table parent(id primary key); create table child(id references parent(id) deferrable initially deferred)")?
+    let failed: Result(unit, DbError) = db.transaction(| | db.script("insert into child values(1)"))
+    assert(failed.is_err())
+    let count: Vec(i64) = db.query("select count(*) from child", [])?
+    assert_eq(count, [0])
+    let enabled: Vec(bool) = db.query("pragma foreign_keys", [])?
+    assert_eq(enabled, [true])
+    let nulls: Vec(Option(f64)) = db.query("select ?", [.float((-1.0).sqrt())])?
+    assert_eq(nulls, [.none])
+}
+
+test "a rollback by SQLite itself keeps its reason" {
+    let db = memory()?
+    db.script("create table t(x unique on conflict rollback); insert into t values(1)")?
+    let failed: Result(unit, DbError) = db.transaction(| | db.script("insert into t values(1)"))
+    assert(failed.error().unwrap().message.contains("UNIQUE"))
+    db.transaction(| | db.script("insert into t values(2)"))?
+}
+
+test "values that may be missing" {
+    let db = memory()?
+    db.script("create table t(x)")?
+    for x in [Option.some("a"), .none] {
+        let back: Vec(Option(str)) = db.query("insert into t values(?) returning x", [x.map(|t| Param.text(t)) ?? .null])?
+        assert_eq(back, [x])
+    }
+}
+
+test "one statement and what may follow it" {
+    let db = memory()?
+    for sql in ["select 1", "select 1;", "select 1; -- one", "select 1 /* one */ ; ; /* two */\n"] {
+        let values: Vec(i64) = db.query(sql, [])?
+        assert_eq(values, [1])
+    }
+    for sql in ["", ";", "-- none", "select 1; select 2", "select 1; -- one\nselect 2", "select 1; nonsense"] {
+        let bad: Result(Vec(i64), DbError) = db.query(sql, [])
+        assert(bad.is_err())
+    }
+}

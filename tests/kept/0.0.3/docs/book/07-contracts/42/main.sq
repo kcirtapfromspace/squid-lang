@@ -1,0 +1,12 @@
+// trap
+fn middle(xs: Vec(f64)) !alloc -> f64
+    requires xs.len() % 2 == 1
+{
+    let sorted = xs
+    sorted.sort()
+    sorted[sorted.len() / 2]
+}
+
+fn summary(day: Vec(f64)) !alloc -> str { "middle ${middle(day)}" }
+
+fn main() !io !alloc { print(summary([21.5, 19.0])) }

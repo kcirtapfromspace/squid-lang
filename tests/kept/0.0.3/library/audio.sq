@@ -1,0 +1,23 @@
+import "std/wav"
+
+test "signal operations" {
+    let c = source(.square, 4, Options { rate: 4, hz: 1.0 })?
+    assert_eq(c.samples, [1.0, 1.0, -1.0, -1.0])
+    assert_eq(resample(c, 8)?.samples[3], 0.0)
+    assert_eq(envelope(c, Envelope { attack: 2, release: 2 })?.samples, [0.5, 1.0, -0.5, 0.0])
+    let low = filter(c, .low_pass, 1.0)?
+    let high = filter(c, .high_pass, 1.0)?
+    let both = mix(low, high, 1.0)?
+    for i, x in c.samples { assert((both.samples[i] - x).abs() < 1.0e-12) }
+}
+
+test "transform" {
+    let xs = [Complex { re: 1.0 }, Complex { re: 0.0 }]
+    assert_eq(fft(fft(xs, false)?, true)?, xs)
+    assert(fft([], false).is_err())
+}
+
+test "invalid inputs" (xs: Vec(f64), rate: i64) {
+    let _ = resample(wav.Clip { samples: xs }, rate)
+    let _ = fft(xs.map(|x| Complex { re: x }), false)
+}

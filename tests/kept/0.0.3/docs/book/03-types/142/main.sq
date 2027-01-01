@@ -1,0 +1,21 @@
+const SIZE = 3
+
+struct Board { rows: [[str; SIZE]; SIZE] }
+
+fn Board.play(mut self: Board, row: i64, col: i64, mark: str) { self.rows[row][col] = mark }
+
+fn Board.winner(self: Board) -> Option(str) {
+    for row in self.rows {
+        let [a, b, c] = row
+        if a != "" && a == b && b == c { return .some(a) }
+    }
+    .none
+}
+
+fn main() !io !alloc {
+    let board = Board { rows: [[""; SIZE]; SIZE] }
+    let empty = board
+    for col in 0..SIZE { board.play(1, col, "x") }
+    print(board.rows[1])
+    print("${board.winner()} ${empty.winner()} ${board.rows.len()}")
+}

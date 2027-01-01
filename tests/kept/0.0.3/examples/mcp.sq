@@ -1,0 +1,38 @@
+/// Two tools, a text and a prompt for an assistant (MCP), over standard input or a port: mcp.sq [PORT]
+import "std/bytes"
+import "std/env"
+import "std/hash"
+import "std/http"
+import "std/json"
+import "std/jsonrpc"
+import "std/mcp"
+
+fn respond(c: jsonrpc.Call) !alloc -> Result(str) {
+    let args = c.params.get("arguments") ?? .null
+    let text = (args.get("text") ?? .null).as_str() ?? ""
+    if c.method == "resources/read" { return .ok("Provide text to sha256 or word_count.") }
+    if c.method == "prompts/get" { return .ok("Summarize this text in one sentence: " + text) }
+    if c.params.get("name") == .some(.str("sha256")) { return .ok(bytes.hex(hash.sha256(text.bytes()))) }
+    let n = 0
+    let word = false
+    for b in text.bytes() {
+        if b == 32 || b >= 9 && b <= 13 { word = false }
+        else if !word { n += 1
+            word = true }
+    }
+    .ok("${n}")
+}
+
+fn main() !alloc !env !io !net !rand !thread -> Result(unit) {
+    let tools: Vec(json.Value) = []
+    for name in ["sha256", "word_count"] {
+        tools.push(json.parse("{\"name\":\"${name}\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}}")?)
+    }
+    let guide = json.parse("{\"name\":\"guide\",\"uri\":\"file:///guide\"}")?
+    let prompt = json.parse("{\"name\":\"summarize\",\"arguments\":[{\"name\":\"text\",\"required\":true}]}")?
+    let server = mcp.Server { tools, resources: [guide], prompts: [prompt] }.with_sessions()
+    if let .some(port) = env.args().first() {
+        http.serve(http.Server { host: "127.0.0.1", port: port.to_i64() ?? 0, threads: 1 }, |r| mcp.reply(server, r, respond))?
+    } else { mcp.serve(server, respond)? }
+    .ok
+}

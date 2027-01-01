@@ -1,0 +1,19 @@
+import "std/html"
+import "std/http"
+import "std/task"
+
+fn page(req: http.Incoming) !alloc -> http.Reply {
+    let query = html.escape(req.param("q") ?? "")
+    http.html(200, "<p>Results for ${query}</p>")
+}
+
+fn main() !io !net !thread !alloc -> Result(unit) {
+    let server = http.listen(http.Server { host: "127.0.0.1", port: 0, threads: 2 })?
+    let url = "http://127.0.0.1:${server.port()}/?q=%3Cb%3Esale%3C/b%3E"
+    let job = task.spawn(|| { let _ = server.run(|req| page(req)) })
+    let res = http.get(url)?
+    server.stop()
+    job.join()
+    print(res.text())
+    .ok
+}

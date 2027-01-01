@@ -1,0 +1,30 @@
+import "std/http"
+import "std/json"
+import "std/task"
+
+struct Order { id: i64, item: str }
+struct NewOrder { item: str }
+
+fn answer(orders: task.Mutex(Vec(Order)), req: http.Incoming) !thread !alloc -> Result(http.Reply) {
+    match req.segments() {
+        ["orders"] if req.method == "POST" => {
+            let new = json.decode<NewOrder>(str.from_utf8_lossy(req.body))?
+            orders.with(|mut xs| xs.push(Order { id: xs.len() + 1, item: new.item }))
+            .ok(http.empty(201))
+        }
+        ["orders"] => .ok(http.json_text(200, json.encode(orders.get())))
+        _ => .ok(http.empty(404))
+    }
+}
+
+fn main() !io !net !thread !alloc -> Result(unit) {
+    let orders: task.Mutex(Vec(Order)) = task.Mutex.new([])
+    let server = http.listen(http.Server { host: "127.0.0.1", port: 0, threads: 2 })?
+    let url = "http://127.0.0.1:${server.port()}/orders"
+    let job = task.spawn(|| { let _ = server.run(|req| answer(orders, req) ?? http.text(400, "bad")) })
+    let post = http.send(http.Request { method: "POST", url, body: "{\"item\":\"bolts\"}".bytes() })?
+    print("${post.status} ${http.get(url)?.text()}")
+    server.stop()
+    job.join()
+    .ok
+}

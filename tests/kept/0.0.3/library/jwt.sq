@@ -1,0 +1,14 @@
+import "std/json"
+
+test "claim boundaries" {
+    let key = "k".repeat(32).bytes()
+    let claims = json.parse("{\"aud\":[\"a\",\"b\"],\"exp\":10,\"nbf\":9}")?
+    let t = sign(claims, key)?
+    let o = Options { now: 9, audience: .some("b") }
+    assert_eq(verify(t, key, o)?, claims)
+    assert(verify(t + "a", key, o).is_err())
+    o.now = 10
+    assert(verify(t, key, o).is_err())
+    o.now = 8
+    assert(verify(t, key, o).is_err())
+}

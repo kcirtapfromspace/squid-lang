@@ -1,0 +1,7 @@
+
+test "a table can be too big although its file is small" {
+    let t = Table { columns: [Column { name: "x", values: .int64(Vec.filled(1000, .none)) }] }
+    let data = write(t)?
+    assert_eq(read_with(data, ReadOptions { max_bytes: 17000 })?, t)
+    assert(read_with(data, ReadOptions { max_bytes: 15999 }).is_err())
+}

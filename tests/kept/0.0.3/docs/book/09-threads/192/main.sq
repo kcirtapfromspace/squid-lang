@@ -1,0 +1,18 @@
+import "std/task"
+
+fn lookup() -> Result(i64, str) { .err("unknown user") }
+
+fn main() !io !alloc !thread {
+    let inbox: task.Channel(str) = task.Channel.new(1)
+    let result: Result(i64, str) = task.group(|mut g| {
+        let user = g.spawn(|| lookup())
+        let news = g.spawn(|| {
+            defer print("finished reading")
+            inbox.receive_within(60.0)
+        })
+        let id = user.join()?
+        let _ = news.join()
+        .ok(id)
+    })
+    if let .err(message) = result { print(message) }
+}

@@ -1,0 +1,53 @@
+
+test "full pipes and input" {
+    let text = "x".repeat(200000)
+    let c = Command { program: "sh", args: ["-c", "head -c 200000 /dev/zero >&2; cat; exit 7"], input: text, timeout: .some(5.0) }
+    let r = c.run()?
+    assert_eq(r.text(), text)
+    assert_eq(r.err.len(), 200000)
+    assert_eq(r.code, 7)
+}
+
+test "errors, signals and timeout" {
+    assert(run([]).is_err())
+    assert(run(["/no/such/command"]).is_err())
+    assert(run(["echo", str.from_code(0)]).is_err())
+    assert_eq(run(["sh", "-c", "kill -TERM $$"])?.code, 143)
+    let c = Command { program: "sh", args: ["-c", "sleep 10 & wait"], timeout: .some(0.05) }
+    assert(c.run().error().unwrap().timed_out)
+}
+
+test "another program in place of this one" {
+    assert_eq(replace(["/no/such/command"]).message, "No such file or directory")
+    assert_eq(replace([]).program, "")
+    assert_eq(replace(["echo", str.from_code(0)]).program, "echo")
+}
+
+test "child environment and working directory" {
+    let c = Command { program: "sh", args: ["-c", "printf '%s' \"$SQUID_TEST\"; pwd"], cwd: .some("/") }
+    c.env["SQUID_TEST"] = "yes"
+    assert_eq(c.run()?.text(), "yes/\n")
+}
+
+test "stop is sticky" {
+    assert(catch_stop())
+    assert(!wait_stop(0.001))
+    let _ = run(["sh", "-c", "kill -INT ${pid()}"])?
+    assert(wait_stop(1.0))
+    assert(stopping())
+}
+
+test "attach inherits the terminal and overrides the environment" {
+    let c = Command { program: "sh", args: ["-c", "test \"$SQUID_TEST\" = yes && exit 7"], cwd: .some("/") }
+    c.env["SQUID_TEST"] = "yes"
+    assert_eq(c.attach()?, Status { code: 7, signal: 0 })
+    assert(Command { program: "/no/such/command" }.attach().is_err())
+    assert_eq(Command { program: "sh", args: ["-c", "kill -TERM $$"] }.attach()?, Status { code: 143, signal: 15 })
+    c.env["bad=name"] = ""
+    assert(c.attach().is_err())
+}
+
+test "attached filter drains a full pipe" {
+    let c = Command { program: "sh", args: ["-c", "head -c 200000 /dev/zero >&2"] }
+    assert_eq(c.attach_with(|piece| piece[0..0])?.code, 0)
+}

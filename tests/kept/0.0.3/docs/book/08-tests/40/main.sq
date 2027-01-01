@@ -1,0 +1,7 @@
+fn main() {}
+
+test "last delivery" (orders: Vec(i64))
+    requires orders.len() > 0
+{
+    assert_eq(orders.last(), .some(orders[orders.len() - 1]))
+}

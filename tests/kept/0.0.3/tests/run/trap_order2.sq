@@ -1,0 +1,7 @@
+// Both ends of the range are too large to turn round. The first one stops the program.
+fn count(p: i64) !io { for i in -p..-(p + 0) { print(i) } }
+
+fn main() !io {
+    count(-1)
+    count(-9223372036854775807 - 1)
+}

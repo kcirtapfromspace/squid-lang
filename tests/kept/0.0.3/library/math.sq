@@ -1,0 +1,18 @@
+
+test "hypot" {
+    assert_eq(hypot(3.0, 4.0), 5.0)
+    assert_eq(hypot(0.0, 0.0), 0.0)
+    assert(hypot(3e200, 4e200).is_finite())
+}
+
+test "angles and gcd" {
+    assert_eq(radians(180.0), PI)
+    assert_eq(degrees(TAU), 360.0)
+    assert_eq(gcd(12, -18), 6)
+}
+
+test "NaN inside a list" {
+    let xs: Vec(Option(f64)) = [.some((-1.0).sqrt())]
+    let same = xs
+    assert(xs != same)
+}

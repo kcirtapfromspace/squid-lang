@@ -1,0 +1,12 @@
+
+test "reference pairs" {
+    assert_eq(levenshtein("kitten", "sitting"), 3)
+    assert_eq(damerau("CA", "ABC")?, 2)
+    assert((jaro_winkler("MARTHA", "MARHTA") - 0.96111111).abs() < 1e-7)
+}
+
+test "distance bounds" (a: str, b: str) {
+    if let .ok(d) = damerau(a, b) { assert(d >= 0 && d <= levenshtein(a, b)) }
+    let j = jaro_winkler(a, b)
+    assert(j >= 0.0 && j <= 1.0)
+}

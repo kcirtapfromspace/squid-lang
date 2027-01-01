@@ -1,0 +1,31 @@
+// The right side of `&&` and `||` runs only when it has to, whatever it is made of.
+struct P { x: i64, name: str }
+const TABLE = [P { x: 1, name: "one" }, P { x: 2, name: "two" }]
+
+fn main() !io !alloc {
+    let xs = ["a"]
+    let i = 3
+    let a = i < xs.len() && xs[i] + "!" == "a!"
+    let b = i >= xs.len() || xs[i] + "!" == "a!"
+    let m: HashMap(str, str) = HashMap.new()
+    let c = m.contains("a") && m["a"] + "c" == "bc"
+    let n: HashMap(str, i64) = HashMap.new()
+    n["a"] = 1
+    let d = i < 1 && n[xs[i]] == 1
+    let e = i >= 2 || TABLE[i] == P { x: 1, name: "one" }
+    let f = i < 1 && (i < 2 && xs[i] + "x" == "ax" || xs[i + 1] + "y" == "") || xs[0] + "z" == "az"
+    print("${a} ${b} ${c} ${d} ${e} ${f}")
+    print("${true} ${false}")
+
+    // `break` in the condition of a loop leaves that loop.
+    let turns = 0
+    while true {
+        turns += 1
+        while {
+            if turns == 2 { break }
+            false
+        } {}
+        if turns > 2 { break }
+    }
+    print(turns)
+}

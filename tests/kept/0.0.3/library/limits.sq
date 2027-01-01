@@ -1,0 +1,16 @@
+
+test "a host has a port" {
+    assert(network([8080, 0], ["example.com:443", "[::1]:80", "*:25", "*"]).is_ok())
+    for x in ["example.com", "example.com:0", ":80", "https://example.com:443", "a b:1", "example.com:65536", "[abc]:443", "127.1:443", "300.1.1.1:443", "01.2.3.4:443", "[::ffff:01.2.3.4]:443", "[00000::1]:443"] {
+        let .err(e) = network([], [x]) else { panic(x) }
+        assert(e.show().starts_with("connect: ${x}: "))
+    }
+    assert(network([-1], []).is_err() && network([65536], []).is_err())
+}
+
+test "a path has to be there" {
+    assert(files(["/"], ["/"]).is_ok())
+    let .err(wrong) = files([], ["/nothing/is/here"]) else { panic("it is not there") }
+    assert(wrong.show().starts_with("write: /nothing/is/here: "))
+    assert(files([""], []).is_err())
+}

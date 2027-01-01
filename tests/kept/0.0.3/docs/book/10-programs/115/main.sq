@@ -1,0 +1,16 @@
+import "std/env"
+import "std/proc"
+
+fn main() !io !env !proc !alloc -> Result(unit) {
+    let cmd = proc.Command {
+        program: "sh"
+        args: ["-c", "printf '%s' \"$APP_MODE\""]
+        cwd: .some("/")
+        timeout: .some(5.0)
+    }
+    cmd.env["APP_MODE"] = "check"
+    let out = cmd.run()?
+    let has_path = env.get("PATH").is_some()
+    print("mode=${out.text()} code=${out.code} path=${has_path}")
+    .ok
+}

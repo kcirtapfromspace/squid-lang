@@ -1,0 +1,15 @@
+struct Division { quot: i64, rem: i64 }
+
+extern fn lldiv(a: i64, b: i64) !ffi -> Division from "c"
+extern fn calloc(count: i64, size: i64) !ffi -> ptr from "c"
+extern fn put(to: ptr, bytes: Vec(u8)) !ffi -> ptr from "c" as "memcpy"
+extern fn number(text: ptr, end: i64, base: i32) !ffi -> i64 from "c" as "strtoll"
+extern fn free(p: ptr) !ffi from "c"
+
+fn main() !alloc !ffi !io {
+    print(lldiv(47, 10))
+    let digits = calloc(16, 1)
+    let _ = put(digits, "250".bytes())
+    print(number(digits, 0, 10))
+    free(digits)
+}

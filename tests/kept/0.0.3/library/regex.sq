@@ -1,0 +1,106 @@
+import "std/task"
+
+test "preference, laziness and counts" {
+    let first = |p: str, s: str| -> Option(str) { compile(p).unwrap().find(s).map(|m| m.text) }
+    assert_eq([first("a|ab", "ab"), first("ab|a", "ab"), first("<.*>", "<a><b>"), first("<.*?>", "<a><b>")], [.some("a"), .some("ab"), .some("<a><b>"), .some("<a>")])
+    assert_eq([first("a{2,3}", "aaaa"), first("a{2,3}?", "aaaa"), first("a{2}", "a"), first("a{0}b", "ab"), first("(ab){2,}", "xababab")], [.some("aaa"), .some("aa"), .none, .some("b"), .some("ababab")])
+    assert_eq(first("(?is)A.B", "a\nb"), .some("a\nb"))
+    assert_eq([first("^b", "ab"), first("(?m)^b$", "a\nb\nc"), first("a$", "a\n"), first("a.b", "a\nb"), first("(?s)a.b", "a\nb"), first("(?i)straße [K-N]", "STRAßE l")], [.none, .some("b"), .none, .none, .some("a\nb"), .some("STRAßE l")])
+    assert_eq([first("\\bfoo\\b", "food foo"), first("\\Boo", "oo foo"), first("[^\\s,]+", " ,é🦑,"), first("[]a-]+", "x-]a"), first("[α-ω]+", "abc λόγος".replace("ό", "ο"))], [.some("foo"), .some("oo"), .some("é🦑"), .some("-]a"), .some("λογος")])
+    assert_eq([first("\\x41\\u{1F991}\\u00e9", "A🦑é"), first("\\D\\W\\S", "1a é"), first("(a*)*b", "aab"), first("(|a)+", "aa")], [.some("A🦑é"), .some("a é"), .some("aab"), .some("")])
+}
+
+test "replacing and splitting" {
+    let re = compile("(\\d+)-(\\d+)")?
+    assert_eq(re.replace("1-2, 30-40", "$2-$1"), "2-1, 40-30")
+    assert_eq(re.replace("1-2", "$$1 $0 $9 $x$"), "$1 1-2  $x$")
+    assert_eq(re.replace_with("1-2, 3-4", |m| "${m.end - m.start}"), "3, 3")
+    assert_eq(compile(",\\s*")?.split("a, b,c,"), ["a", "b", "c", ""])
+    assert_eq(compile("")?.find_all("é!").map(|m| m.start), [0, 2, 3])
+    assert_eq(compile("x*")?.replace("abc", "-"), "-a-b-c-")
+    assert(compile("^${escape("a.b*[c] é_1\n")}$")?.matches("a.b*[c] é_1\n"))
+}
+
+test "mistakes in patterns" {
+    for p in ["(", ")", "a)", "[a", "[b-a]", "*", "a**", "a{2", "a{3,2}", "a{,2}", "a{5000}", "\\", "\\q", "(a)\\1", "(?=a)", "(?<n>a)(?<n>b)", "\\x4", "\\u{110000}", "((a{1000}){1000}){1000}", "(".repeat(200)] {
+        assert(compile(p).is_err())
+    }
+}
+
+test "no pattern takes forever" {
+    let n = 2000
+    assert(!compile("(a*)*(a*)*b")?.matches("a".repeat(n)))
+    assert(compile("(a?){30}a{30}")?.matches("a".repeat(30)))
+    assert(!compile("(x+x+)+y")?.matches("x".repeat(n)))
+}
+
+test "block boundaries and preference" {
+    for i in 0..4 {
+        let pad = "🦑".repeat(1024) + "x".repeat(i)
+        let text = pad + "abca"
+        assert_eq(compile("abc|a|b")?.replace(text, "!"), pad + "!!")
+        assert_eq(compile("a|abc|b")?.replace(text, "!"), pad + "!!c!")
+        assert_eq(compile("bc|abc")?.split(text), [pad, "a"])
+        assert_eq(compile("(x){0}[a]+")?.find_all(text)[0].groups.len(), 2)
+    }
+}
+
+test "more states than there is room for" {
+    let text = ""
+    for i in 0..60000 { text += if i * i % 1000003 % 2 == 0 { "a" } else { "b" } }
+    for n in [8, 20, 40] {
+        assert(compile("(a|b)*a(a|b){${n}}")?.matches(text))
+        assert(!compile("(a|b)*a(a|b){${n}}[cd]")?.matches(text))
+    }
+}
+
+test "threads share a pattern" {
+    let re = compile("\\b(\\w+)-(\\d+)\\b")?
+    let found = task.map([1, 2, 3, 4, 5, 6, 7, 8], |k| {
+        let n = 0
+        for i in 0..300 { if let .some(m) = re.find("x ab-${i * k}, é") && m.groups[2] == .some("${i * k}") { n += 1 } }
+        n
+    })
+    assert_eq(found, Vec.filled(8, 300))
+}
+
+test "one search after another" {
+    let re = compile("(?m)^#+ .+$")?
+    for i in 0..40 {
+        let text = "é\n".repeat(i) + "## one\nno\n# two é\n"
+        assert_eq(re.find_all(text).map(|m| m.start), [3 * i, 3 * i + 10])
+        assert_eq(re.find_from(text, 3 * i + 1).map(|m| m.text), .some("# two é"))
+        assert(!re.matches("no # one"))
+    }
+}
+
+test "byte scans leave complete characters between matches" {
+    let pad = "🦑".repeat(20)
+    assert_eq(compile("<[^>]*>")?.replace(pad + "<é><><", "!"), pad + "!!<")
+    assert_eq(compile("[|][^|]+[|]")?.split(pad + "||é|||"), [pad + "|", "||"])
+    assert_eq(compile(">.*\\n|\\n")?.replace(pad + ">ab\n\n>cd", ""), pad + ">cd")
+    assert_eq(compile("[a-z]+")?.replace(pad + "éabc🦑def", "."), pad + "é.🦑.")
+    for n in [62, 63] {
+        let p = "[ab]" + "a".repeat(n)
+        assert_eq(compile(p)?.replace(pad + "b" + "a".repeat(n), "!"), pad + "!")
+    }
+}
+
+test "prefixes, fixed widths and fallback" {
+    let pad = "🦑".repeat(110)
+    for p in ["ab|bc", "a[bc]a|b[ab]b", "a[abc][abc]aaa", "(?i)ab", "(a|aa)b", "a\\b", "a.*z|b", "[α-ω]"] {
+        let re = compile(p)?
+        let s = pad + "aaabaaababα".repeat(50)
+        let all = re.find_all(s)
+        assert_eq(re.find_all(s).len(), all.len())
+        assert_eq(re.matches(s), !all.is_empty())
+        assert_eq(re.replace(s, "!"), re.split(s).join("!"))
+    }
+    let re = compile("a[abc][abc]aaa")?
+    assert_eq(re.replace("abcaaa" + pad + "abaaaa", "."), "." + pad + ".")
+    assert(!re.matches("abcaa"))
+    assert_eq(compile("a.*z|b")?.find(pad + "a" + pad + "z").unwrap().text, "a" + pad + "z")
+    assert_eq(compile("a.*z|b")?.find("a".repeat(20000) + "b").unwrap().start, 20000)
+    assert_eq(compile("(é|ab)\\b")?.find(pad + "ab").unwrap().start, pad.len())
+    assert_eq(compile("ab|a")?.replace(pad + "aba", "x"), pad + "xx")
+}

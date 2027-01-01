@@ -1,0 +1,9 @@
+// The same when the text is put together from parts.
+fn main() !io !alloc {
+    let a = ["", ""]
+    let b = [1; 3]
+    let i = 2
+    a[i - 1] += "x${b[i]}"
+    print(a)
+    a[i + 1] += "x${b[i]}y${b[i + 2]}"
+}

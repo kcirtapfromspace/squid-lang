@@ -1,0 +1,16 @@
+import "std/bytes"
+import "std/hash"
+
+test "the pixels of libwebp" {
+    // The checksums are those of what dwebp 1.6 makes of the same files.
+    let files = [
+        "UklGRr4AAABXRUJQVlA4WAoAAAAQAAAAEwAAEAAAQUxQSBkAAAABD/Cz/4iIoJBtBGjnL3wCH0JE/yeAbG1/AFZQOCB+AAAA0AQAnQEqFAARAD8RfLRTrCekoqgKqYAiCWwAnSCpwWSlTLZdKtGesZujLceYgcgA/rngXqTaypCYB/gZEpfLQXtqD+goX1Yqdc8/f2rAXsUdQK+PtjCnZUhEebp4ZH9OT8Cle+nQx7O0xLoBXyHSfe6gGb86s/NBlQ3tKAAA",
+        "UklGRrgDAABXRUJQVlA4TKsDAAAvEwAEEAk1bRuw8ExnRP9jpXBYKGjbhknb8cd7gQw+QbZNZ3J/uiP0PwiDrh41D0CCbNtpI91YkWJWMzN3z/63wsw8ZhRkG5Bsa0/byJFlrtllhhF31A67h+4UV8DcDnvCMUOYJQNka9sTJw3RsabpGZ/qDndnBzfLTbBjCbdQL041Y5UMQbZNBcdxptsGX3VQG7T/UfyBLuFMIMwwhzakNiH9K/qMF3QMJ9ApQgl+QVIBw5hYXIPLYI4dfD3yG5BhdSVU8safkVamZaV3qc0lajPh/i0RSAawA4nD/uJXIPo5KhmGAgzyMyOOK7Y1X0h6S5GOBOeO/UCZQslVuObUclQleuHb/1VFtwt/tTeMd5AIFBizGfQGtBe/6HNhOdomY4qihPHm9GAJKL27njybGTodYGVfiJFP2S9cGxrDSCBLoUzh/sNfsUpGKDqVlA2ULdYKzRJlirnNm4heMf3enPtn+v4fpCQyaL1uev8hoU9Dah5DFA5IB4xpam81PBH1ApvbSx5hf+QfxdySfpm+HJcs+NRgcH8Olc3GE4E9exIQhIYjYYb3Alc3mDwDWowSablY+RQZdamVckoWXl8Ia2RQ9oQVl8JHT5rkJmjw31jYNRQIoHIOIwNGYF+hjfzlKxQW6pYJaunzJXD/AJhdYNCIBlkKgknhW/859Q9xU083oC0Ix/8fWIiAgA6hXUP6xJwj1iwb24AHRD+07fpAnoYlVp2FAAieoyTRQFxyrmx7tpm8Y8IO2cW0hvhPIOZUAsr8wGL0p/3iio6wCBnLOMIV3WBPbGpcATKzEdssuDBlvG0bZ5I6uDGUJAYPOFhwQ09KMhJxYbgnHCtuHFHmyOY845elvZaQ+EyYG5oqhlV2c3hirqxlAPs0tv3WIZIUfaZrufaUUInapnJudwA924pJ2ed7ltiYEArWxb/EpOlqpco4gLG7/pNP/wf/zGoAew1eEIJtLJAd+cOeBX2jfGXdVeZbdW5atl22YtNQ0ZtCPZtYlqpSw/fc+wbgGBjILABlPWMyvJWTljnEFBX76CNtONcT3/ce8q9Y++22/X5r0kJmV5YUfSddOOH+xipgAABQJnDsjon9zH6s8C8/2YpXlSmY8SPEjRHBC9awmAq2qRM/ccvWdE22lU4RLONjPMModCYMpcwHiSGbIYZKqbRLAqXMqV1S0XVNDCUNC0YnXBWJlQQSkWKhowsOVoQTIADQFrCFYCMFlCqgrxm0ApQAuTVQFmjNTG0A"
+    ]
+    let sums: Vec(u32) = [3524093420, 2888807909]
+    for i, f in files {
+        let p = read(bytes.from_base64(f)?)?
+        assert_eq([p.width, p.height, p.pixels.len()], [20, 17, 1360])
+        assert_eq(hash.crc32(p.pixels), sums[i])
+    }
+}

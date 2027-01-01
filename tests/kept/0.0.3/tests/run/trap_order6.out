@@ -1,0 +1,4 @@
+["", "x1"]
+tests/run/trap_order6.sq:8:29: trap: index 4 is out of range; the length is 3
+  in main
+exit 134

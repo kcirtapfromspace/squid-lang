@@ -1,0 +1,11 @@
+import "std/time"
+
+fn main() !alloc !io !panic !time {
+    let readings: Vec(i64) = []
+    let start = time.monotonic()
+    readings.reserve(30000)
+    for i in 0..30000 { readings.push(i % 100) }
+    let seconds = time.monotonic() - start
+    assert(seconds >= 0.0)
+    print(readings.len())
+}

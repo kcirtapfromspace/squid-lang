@@ -1,0 +1,7 @@
+fn main() !io !alloc {
+    let city = "Zürich"
+    print("${city.len()} bytes, ${city.count_chars()} chars")
+    print("${city[..3]} | ${city[3..]}")
+    print(city.chars().join(" "))
+    print(city.byte(0) == 'Z')
+}
