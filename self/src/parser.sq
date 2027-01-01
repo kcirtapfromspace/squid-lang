@@ -601,6 +601,8 @@ fn Parser.conditions(mut self) !alloc -> Result(Vec(tree.Cond), Syntax) {
         let and = self.next()
         ands.push(self.span(and))
     }
+    // `if x = 3`: whoever comes from another language writes it once.
+    if self.is(.eq) { return .err(self.fail("PRS_CONDITION_ASSIGN", self.here(), "`=` gives a variable a value; to compare, write `==`")) }
     .ok(out)
 }
 

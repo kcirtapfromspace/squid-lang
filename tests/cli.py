@@ -183,6 +183,9 @@ fn main() !alloc !io !proc -> Result(i64) {
     (tmp / "torn.sq").write_text('fn main() !io {\n    print("a\n    b")\n}\n')
     text = squidc("check", "torn.sq", cwd=tmp, want=1)
     check("one message for one string", "2 errors" in text and "PRS_" not in text, text)
+    (tmp / "assigned.sq").write_text("fn main() !io {\n    let x = 3\n    if x = 3 { print(x) }\n}\n")
+    text = squidc("check", "assigned.sq", cwd=tmp, want=1)
+    check("`=` in a condition", "assigned.sq:3:10: error: `=` gives a variable a value; to compare, write `==`" in text and "1 error" in text, text)
     for asked in ("version", "help"):
         p = subprocess.run([SQUIDC, asked], capture_output=True, text=True)
         check(f"{asked} goes to standard output", p.stdout.startswith("squidc ") and not p.stderr)

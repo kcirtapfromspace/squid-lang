@@ -1,0 +1,18 @@
+// `=` where `==` was meant. The message says which of the two compares.
+fn a(x: i64) -> i64 {
+    if x = 3 { return 1 } //~ PRS_CONDITION_ASSIGN
+    0
+}
+
+fn b(x: i64) -> i64 {
+    let n = x
+    while n = 3 { n += 1 } //~ PRS_CONDITION_ASSIGN
+    n
+}
+
+fn c(x: Option(i64), y: bool) -> i64 {
+    if y && let .some(n) = x = 3 { return n } //~ PRS_CONDITION_ASSIGN
+    0
+}
+
+fn main() {}

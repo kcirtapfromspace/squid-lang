@@ -635,6 +635,8 @@ const Parser = struct {
             if (!p.is(.amp_amp)) break;
             try ands.append(p.arena, p.span(p.next()));
         }
+        // `if x = 3`: whoever comes from another language writes it once.
+        if (p.is(.eq)) return p.fail("PRS_CONDITION_ASSIGN", p.here(), "`=` gives a variable a value; to compare, write `==`", .{});
         return out.items;
     }
 
