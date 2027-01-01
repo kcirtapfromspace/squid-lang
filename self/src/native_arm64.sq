@@ -584,28 +584,35 @@ fn Code.checked(mut self: Code, o: ir.Op, d: i64, a: i64, b: i64, t: ir.Mem, ok:
         self.fault = "invalid checked operation"
         return
     }
+    // On overflow the IR leaves d undefined. Write its home directly.
+    // For multiplication read both inputs for the high half first, since
+    // the low half can overwrite either input.
+    let h = self.frame_info.homes[d]
+    let dest = if h < 0 { -1 - h } else { 11 }
     let signed = t == .i64
     let fail = 1
     if o == .mul {
-        self.put(tri(MUL, 11, n, m))
         if regs.size(t) == 8 {
             self.put(tri(if signed { SMULH } else { UMULH }, 12, n, m))
-            if signed { self.put(rr(SIGN, 9, 11)) }
+        }
+        self.put(tri(MUL, dest, n, m))
+        if regs.size(t) == 8 {
+            if signed { self.put(rr(SIGN, 9, dest)) }
             self.put(tri(SUBS, 31, 12, if signed { 9 } else { 31 }))
         }
     } else {
-        if k >= 0 { self.put(imm(if o == .add { 0xb1000000 } else { 0xf1000000 }, 11, n, k)) }
-        else { self.put(tri(if o == .add { ADDS } else { SUBS }, 11, n, m)) }
+        if k >= 0 { self.put(imm(if o == .add { 0xb1000000 } else { 0xf1000000 }, dest, n, k)) }
+        else { self.put(tri(if o == .add { ADDS } else { SUBS }, dest, n, m)) }
         fail = if signed { 6 } else if o == .add { 2 } else { 3 }
     }
     if regs.size(t) < 8 {
         // Extended inputs give an exact 64-bit result (including u32 * u32).
-        self.put(rr(ext(t), 12, 11))
-        self.put(tri(SUBS, 31, 12, 11))
+        self.put(rr(ext(t), 12, dest))
+        self.put(tri(SUBS, 31, 12, dest))
         fail = 1
     }
     self.when(fail, bad)
-    self.set(d, 11)
+    self.set(d, dest)
     if ok != self.fall { self.branch(ok) }
 }
 
@@ -663,6 +670,228 @@ fn Code.last(mut self: Code, v: ir.Last) !alloc {
     }
 }
 
+// Register offset with 64-bit index (option 011), S selects log2(size).
+fn indexed_op(t: ir.Mem, load: bool, scaled: bool) -> i64 {
+    (memop(t, load) - 0x1000000) | 0x206800 | if scaled { 0x1000 } else { 0 }
+}
+
+// Fold adjacent (index << scale), base + offset, load/store. The
+// intermediates have no other use, so we need neither their homes nor
+// extra live ranges. No instruction between the inputs and the memory
+// access survives. In particular, the index home is still intact.
+fn Code.indexed(mut self: Code, insts: Vec(ir.Inst), j: i64, count: i64) !alloc -> i64 {
+    let index = -1
+    let shifted = -1
+    let scale = 0
+    let at = j
+    if let .op(.shl, offset, i, k) = insts[j] {
+        scale = self.frame_info.known[k]
+        if scale < 1 || scale > 3 || self.frame_info.uses[offset] != 1 { return 0 }
+        index = i
+        shifted = offset
+        at += 1
+    }
+    if at + 1 >= count { return 0 }
+    let .op(.add, addr, base, delta) = insts[at] else { return 0 }
+    if self.frame_info.uses[addr] != 1 { return 0 }
+    if shifted < 0 { index = delta }
+    else if shifted != delta { return 0 }
+    let load = false
+    let value = -1
+    let ty: ir.Mem = .u8
+    match insts[at + 1] {
+        .load(d, a, k, t) => {
+            if a != addr || k != 0 { return 0 }
+            load = true
+            value = d
+            ty = t
+        }
+        .store(a, k, b, t) => {
+            if a != addr || k != 0 { return 0 }
+            value = b
+            ty = t
+        }
+        _ => return 0
+    }
+    if scale != 0 && regs.size(ty) != 1 << scale { return 0 }
+    let n = self.get(base, 9)
+    let m = self.get(index, 10)
+    let h = self.frame_info.homes[value]
+    let r = if !load { self.get(value, 16) } else if h < 0 { -1 - h } else { 16 }
+    self.put(tri(indexed_op(ty, load, scale != 0), r, n, m))
+    if load { self.set(value, r) }
+    at + 2 - j
+}
+
+// An early exit can hide a short allocation. Require Lower.length and
+// .vec_data for the same vector before reading ahead in a scan.
+fn vector_input(f: ir.Func, at: i64, base: i64, limit: i64) -> bool {
+    if at < 2 { return false }
+    let before = f.blocks[at - 2]
+    let length = f.blocks[at - 1]
+    let ops = f.blocks[at].insts
+    if ops.len() != 6 || length.insts.len() != 1 { return false }
+    let .some(.move(n, v)) = before.insts.last() else { return false }
+    let .branch(test, yes, no) = before.last else { return false }
+    let .load(d, ptr, 16, .i64) = length.insts[0] else { return false }
+    let .jump(end) = length.last else { return false }
+    if n != limit || d != limit || ptr != v || test != v || yes != at - 1 || no != at || end != at { return false }
+    let .int(z, 0) = ops[0] else { return false }
+    let .compare(.ne, some, a, b) = ops[1] else { return false }
+    let .int(k, 5) = ops[2] else { return false }
+    let .op(.shl, offset, x, y) = ops[3] else { return false }
+    let .op(.add, data, vec, delta) = ops[4] else { return false }
+    a == v && b == z && x == some && y == k && data == base && vec == v && delta == offset
+}
+
+// Match a complete counted reduction or scan at its zero initializer. Only one load,
+// no stores, no calls. Leave at least one scalar iteration for nonempty inputs:
+// even the loop temporaries then have their original values at the exit.
+fn Code.vector_loop(mut self: Code, f: ir.Func, at: i64) !alloc {
+    let entry = f.blocks[at]
+    let .branch_if(.lt, index, limit, top, stop) = entry.last else { return }
+    let .some(.int(zero, 0)) = entry.insts.last() else { return }
+    if zero != index { return }
+    let body = f.blocks[top]
+    let ops = body.insts
+    let base = -1
+    let acc = -1
+    let next = -1
+    let op: ir.Op = .add
+    let temps: Vec(i64) = []
+    let scan: Option(ir.Cond) = .none
+    let threshold = 0
+    if ops.len() == 3 {
+        let .op(.add, addr, p, i) = ops[0] else { return }
+        let .load(value, a, 0, .u8) = ops[1] else { return }
+        let .int(k, bound) = ops[2] else { return }
+        let .branch_if(c, left, right, _, pass) = body.last else { return }
+        if i != index || a != addr || left != value || right != k || bound > 255 { return }
+        match c {
+            .gt | .ge | .above | .above_eq | .lt | .le | .below | .below_eq => {}
+            _ => return
+        }
+        if !vector_input(f, at, p, limit) || !f.blocks[pass].insts.is_empty() { return }
+        let .jump(back) = f.blocks[pass].last else { return }
+        base = p
+        next = back
+        scan = .some(c)
+        threshold = bound.to_i64()
+        temps = [addr, value, k]
+    } else if ops.len() == 5 {
+        let .int(k, 3) = ops[0] else { return }
+        let .op(.shl, offset, i, shift) = ops[1] else { return }
+        let .op(.add, addr, p, delta) = ops[2] else { return }
+        let .load(value, a, 0, ty) = ops[3] else { return }
+        let .op(o, d, left, right) = ops[4] else { return }
+        let .jump(back) = body.last else { return }
+        if i != index || k != shift || delta != offset || addr != a || (ty != .i64 && ty != .u64) { return }
+        if d != left || right != value || (o != .bit_xor && o != .bit_or && o != .bit_and) { return }
+        base = p
+        acc = d
+        next = back
+        op = o
+        temps = [k, offset, addr, value]
+    } else if ops.len() == 2 {
+        let .op(.add, addr, p, i) = ops[0] else { return }
+        let .load(value, a, 0, .u8) = ops[1] else { return }
+        let .checked(.add, d, left, right, .i64, ok, _) = body.last else { return }
+        if i != index || addr != a || d != left || right != value || !f.blocks[ok].insts.is_empty() { return }
+        let .jump(back) = f.blocks[ok].last else { return }
+        base = p
+        acc = d
+        next = back
+        temps = [addr, value]
+    } else { return }
+    let step = f.blocks[next]
+    if step.insts.len() != 2 { return }
+    let .int(one, 1) = step.insts[0] else { return }
+    let .op(.add, d, i, k) = step.insts[1] else { return }
+    let .branch_if(.lt, x, n, yes, no) = step.last else { return }
+    if one != k || d != index || i != index || x != index || n != limit || yes != top || no != stop { return }
+    // A replay can trap before the scalar step defines its literal.
+    if self.frame_info.uses[one] != 1 { return }
+    // No temporary may overwrite an invariant or carry another recurrence.
+    temps.extend([index, limit, acc, base, one])
+    for j, r in temps {
+        for t in 0..j { if temps[t] == r { return } }
+    }
+    if let .some(c) = scan { self.scan_prefix(c, threshold, base, index, limit) }
+    else { self.vector_prefix(op, base, index, limit, acc) }
+}
+
+// Short forward branches within the prefix, independent of register spills.
+fn Code.here(mut self: Code, at: i64, cond: i64) !alloc {
+    let v = 0x54000000 | (((self.bytes.len() - at) >> 2) << 5) | cond
+    for i in 0..4 { self.bytes[at + i] = (v >> (i * 8)).wrap_u8() }
+}
+
+// Skip only groups whose extremum proves every comparison false.
+// Replay the first suspect group in order, including any early exit or trap.
+fn Code.scan_prefix(mut self: Code, c: ir.Cond, threshold: i64, base: i64, index: i64, limit: i64) !alloc {
+    self.read(limit, 11)
+    self.put(imm(0xf1000000, 11, 11, 16))
+    let short = self.bytes.len()
+    self.put(0)
+    self.read(base, 9)
+    self.number(10, 0)
+    let start = self.bytes.len()
+    self.put(0x3cc10531) // ldr q17,[x9],#16
+    let upper = c == .gt || c == .ge || c == .above || c == .above_eq
+    self.put(if upper { 0x6e30aa30 } else { 0x6e31aa30 }) // umaxv or uminv b16,v17.16b
+    self.put(0x0e013e10) // umov w16,v16.b[0]
+    self.put(imm(0xf1000000, 31, 16, threshold))
+    let suspect = self.bytes.len()
+    self.put(0)
+    self.put(imm(PLUS, 10, 10, 16))
+    self.put(imm(0xf1000000, 11, 11, 16))
+    self.put(0x5400000c | ((((start - self.bytes.len()) >> 2) & 0x7ffff) << 5)) // b.gt
+    self.here(suspect, condition(c, false))
+    self.set(index, 10)
+    self.here(short, 13) // b.le
+}
+
+fn Code.vector_prefix(mut self: Code, op: ir.Op, base: i64, index: i64, limit: i64, acc: i64) !alloc {
+    // x9..12, x16..17 and v16..17 are reserved by native_regs.
+    let width = if op == .add { 16 } else { 2 }
+    self.read(limit, 11)
+    self.put(imm(0xf1000000, 11, 11, width)) // subs x11,x11,#width
+    let short = self.bytes.len()
+    self.put(0)
+    self.read(base, 9)
+    self.number(10, 0)
+    self.read(acc, 12)
+    if op != .add { self.put(if op == .bit_and { 0x4f07e7f0 } else { 0x4f00e410 }) } // movi v16.16b, #255 or #0
+    let start = self.bytes.len()
+    self.put(0x3cc10531) // ldr q17,[x9],#16
+    let overflow = 0
+    if op == .add {
+        // All increments are nonnegative. If the chunk doesn't fit, leave
+        // both index and sum unchanged and replay it at the scalar trap site.
+        self.put(0x6e303a30) // uaddlv h16,v17.16b
+        self.put(0x0e023e10) // umov w16,v16.h[0]
+        self.put(tri(ADDS, 16, 12, 16))
+        overflow = self.bytes.len()
+        self.put(0)
+        self.mov(12, 16, false)
+    } else {
+        self.put(if op == .bit_xor { 0x6e311e10 } else if op == .bit_or { 0x4eb11e10 } else { 0x4e311e10 })
+    }
+    self.put(imm(PLUS, 10, 10, width))
+    self.put(imm(0xf1000000, 11, 11, width))
+    self.put(0x5400000c | ((((start - self.bytes.len()) >> 2) & 0x7ffff) << 5)) // b.gt
+    if op == .add { self.here(overflow, 6) }
+    else {
+        self.put(0x4e183e10) // umov x16,v16.d[1]
+        self.put(rr(FROM_D, 17, 16))
+        self.put(tri(arithmetic(op), 12, 12, 16))
+        self.put(tri(arithmetic(op), 12, 12, 17))
+    }
+    self.set(acc, 12)
+    self.set(index, 10)
+    self.here(short, 13) // b.le
+}
+
 fn Code.blocks(mut self: Code, f: ir.Func) !alloc {
     self.edges = []
     let starts = Vec.filled(f.blocks.len(), 0)
@@ -674,13 +903,21 @@ fn Code.blocks(mut self: Code, f: ir.Func) !alloc {
             self.fall = falls[i]
             let test = self.frame_info.fused(b)
             let count = b.insts.len() - if test == .none { 0 } else { 1 }
-            for j in 0..count { self.inst(b.insts[j]) }
+            let j = 0
+            while j < count {
+                let used = match b.insts[j] { .op(.shl, _, _, _) | .op(.add, _, _, _) => self.indexed(b.insts, j, count), _ => 0 }
+                if used == 0 { self.inst(b.insts[j]) }
+                j += max(1, used)
+            }
             if let .some(t) = test {
                 if t.fp {
                     self.compare(t.a, t.b, true)
                     self.choose(condition(t.cond, true), t.yes, t.no)
                 } else { self.last(.branch_if(t.cond, t.a, t.b, t.yes, t.no)) }
-            } else { self.last(b.last) }
+            } else {
+                if let .branch_if(.lt, _, _, _, _) = b.last { self.vector_loop(f, i) }
+                self.last(b.last)
+            }
             self.frame_info.clear_constants(b)
         }
     }

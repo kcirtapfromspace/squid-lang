@@ -2077,8 +2077,26 @@ fn Walk.known_call(mut self, n: tir.Node, info: sema.Fn, args: Vec(tir.Arg), val
             self.fact(self.t.either(none, self.t.at_most(r, vals[4])))
             return r
         }
-        "u32_le" | "u64_le" => {
-            let last = self.t.sub(self.t.length(vals[0]), self.t.number(if info.name == "u32_le" { 4 } else { 8 }))
+        "set_u16_le" | "set_u32_le" | "set_u64_le" => {
+            let old = self.t.length(vals[0])
+            let last = self.t.sub(old, self.t.number(match info.name {
+                "set_u16_le" => 2
+                "set_u32_le" => 4
+                _ => 8
+            }))
+            let a = self.t.natural(vals[1])
+            self.check(self.t.both(a, self.t.at_most(vals[1], last)), n.span, "the slice may be out of range", false)
+            let v = self.t.unknown("…", .other)
+            let now = self.t.length(v)
+            self.fact(self.t.equal(now, old))
+            return self.gives(places, v)
+        }
+        "u16_le" | "u32_le" | "u64_le" => {
+            let last = self.t.sub(self.t.length(vals[0]), self.t.number(match info.name {
+                "u16_le" => 2
+                "u32_le" => 4
+                _ => 8
+            }))
             let a = self.t.natural(vals[1])
             self.check(self.t.both(a, self.t.at_most(vals[1], last)), n.span, "the slice may be out of range", false)
             return self.nothing(n.ty)
@@ -2175,6 +2193,28 @@ fn Walk.known_call(mut self, n: tir.Node, info: sema.Fn, args: Vec(tir.Arg), val
         "Vec.clear" => return self.gives(places, self.t.app(.list, [], .other))
         "Vec.reserve" => return self.nothing(types.UNIT)
         "Vec.extend" => return self.gives(places, self.t.app(.joined, [vals[0], vals[1]], .other))
+        "Vec.copy_within" | "Vec.copy_from" => {
+            let within = info.name == "copy_within"
+            let from = if within { vals[1] } else { vals[3] }
+            let to = if within { vals[2] } else { vals[4] }
+            let at = if within { vals[3] } else { vals[1] }
+            let b = self.t.length(vals[0])
+            let source = if within { b } else { self.t.length(vals[2]) }
+            let natural = self.t.natural(from)
+            let order = self.t.at_most(from, to)
+            let inside = self.t.at_most(to, source)
+            order = self.t.both(order, inside)
+            self.check(self.t.both(natural, order), n.span, "the slice may be out of range", false)
+            let n_of = self.t.sub(to, from)
+            let end = self.t.add(at, n_of)
+            let starts = self.t.natural(at)
+            let fits = self.t.at_most(end, b)
+            self.check(self.t.both(starts, fits), n.span, "the slice may be out of range", false)
+            let v = self.t.unknown("…", .other)
+            let a = self.t.length(v)
+            self.fact(self.t.equal(a, b))
+            return self.gives(places, v)
+        }
         "Vec.reverse" | "Vec.sort" | "Vec._reorder" => {
             let v = self.t.unknown("…", .other)
             let a = self.t.length(v)

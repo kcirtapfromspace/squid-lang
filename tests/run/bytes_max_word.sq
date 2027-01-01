@@ -1,0 +1,7 @@
+// The end of what was asked for is told, and it is never below its start.
+import "std/bytes"
+
+fn main() !alloc {
+    let data: Vec(u8) = [1, 2, 3]
+    bytes.set_u16_le(mut data, 9223372036854775807, 7)
+}

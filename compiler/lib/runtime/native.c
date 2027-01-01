@@ -18,6 +18,9 @@
 #include <stdarg.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <dirent.h>
+#include <time.h>
+#include <sys/time.h>
 #ifdef __linux__
 #include <sys/mman.h>
 #endif
@@ -142,13 +145,119 @@ typedef struct {
     const char *start, *end, *name;
     size_t len;
     int lines;
-    bool small;
+    bool small, separate;
+    int next;
 } NbFn;
+
 enum { NB_MAX = 12 };
 typedef struct {
-    NbText runtime, modules, head, part[NB_MAX];
+    NbText runtime, modules, head, part[NB_MAX + 1];
     int count;
 } NbPlan;
+
+// Generated identifiers occur literally. A name can denote several records
+// (forward declaration, prototype, definition). Always follow all of them.
+typedef struct {
+    const char *start, *end, *name;
+    size_t len;
+    int next;
+    unsigned parts;
+} NbDecl;
+
+static bool nb_ident(unsigned char c) {
+    return (unsigned)(c - 'a') < 26 || (unsigned)(c - 'A') < 26 || (unsigned)(c - '0') < 10 || c == '_';
+}
+
+static unsigned nb_bucket(const char *p, size_t len, unsigned n) {
+    unsigned h = 0;
+    while (len--) h = h * 31 + (unsigned char)*p++;
+    return h % n;
+}
+
+// Only the backend's generated declarations, after the common runtime API.
+// Unindexed lines are roots in every part. Preserve original emission order.
+static bool nb_select(NbBuild *b, NbPlan *plan, const char *decls, const char *tail) {
+    int cap = 1;
+    for (const char *p = decls; *p; p = nb_next(p)) cap++;
+    NbDecl *d = nb_alloc(b, cap * sizeof *d);
+    int *bucket = nb_alloc(b, cap * sizeof(int)), *queue = nb_alloc(b, cap * sizeof(int));
+    int n = 0;
+    for (const char *p = decls, *e; *p; p = e) {
+        e = nb_next(p);
+        const char *name = NULL;
+        if (NB_IS(p, "typedef struct {")) {
+            while (*e && *e != '}') e = nb_next(e);
+            if (!NB_IS(e, "} T")) return false;
+            name = e + 2;
+            e = nb_next(e);
+        } else if (NB_IS(p, "struct ")) {
+            name = p + 7;
+        } else if (NB_IS(p, "static const ")) {
+            name = memchr(p + 13, ' ', e - (p + 13));
+            if (name) name++;
+        } else if (NB_IS(p, "SQ_DEF ") || NB_IS(p, "static inline ")) {
+            const char *paren = memchr(p, '(', e - p);
+            if (!paren) return false;
+            name = nb_name(p, paren);
+            if (e[-2] == '{') {
+                while (*e && *e != '}') e = nb_next(e);
+                if (!*e) return false;
+                e = nb_next(e);
+            }
+        }
+        NbDecl *item = &d[++n];
+        item->start = p;
+        item->end = e;
+        if (!name || !nb_ident(*name)) continue;
+        item->name = name;
+        while (nb_ident(name[item->len])) item->len++;
+        unsigned k = nb_bucket(name, item->len, cap);
+        item->next = bucket[k];
+        bucket[k] = n;
+    }
+    // Trace names are strings, not references. Include main and the test
+    // table in part zero. A record enters the worklist once even in cycles.
+    const char *trace = strstr(tail, "\nconst SqTraceName sq_trace_names[] = {");
+    for (int j = 0; j < plan->count; j++) {
+        NbText *t = &plan->part[j];
+        unsigned bit = 1u << j;
+        int count = 0;
+        for (int i = 1; i <= n; i++) {
+            if (d[i].name) continue;
+            d[i].parts |= bit;
+            queue[count++] = i;
+        }
+        if (!j) nb_add(b, t, tail, trace ? (size_t)(trace - tail) : strlen(tail));
+        d[0] = (NbDecl){.start = t->s, .end = t->s ? t->s + t->n : NULL};
+        queue[count++] = 0;
+        while (count) {
+            NbDecl *item = &d[queue[--count]];
+            const char *p = item->start;
+            while (p != item->end) {
+                if (!nb_ident(*p)) {
+                    p++;
+                    continue;
+                }
+                const char *start = p++;
+                while (p != item->end && nb_ident(*p)) p++;
+                size_t len = p - start;
+                unsigned k = nb_bucket(start, len, cap);
+                for (int i = bucket[k]; i; i = d[i].next) {
+                    if ((d[i].parts & bit) || len != d[i].len || memcmp(start, d[i].name, len)) continue;
+                    d[i].parts |= bit;
+                    queue[count++] = i;
+                }
+            }
+        }
+        NbText out = {0};
+        for (int i = 1; i <= n; i++)
+            if (d[i].parts & bit) nb_add(b, &out, d[i].start, d[i].end - d[i].start);
+        if (t->n) nb_add(b, &out, t->s, t->n);
+        if (!j && trace) NB_PUT(&out, trace);
+        *t = out;
+    }
+    return true;
+}
 
 // How many parts there are depends on the program alone: the same source gives the same program on every machine.
 static bool nb_split(NbBuild *b, NbPlan *plan, const char *code, bool release) {
@@ -231,6 +340,24 @@ static bool nb_split(NbBuild *b, NbPlan *plan, const char *code, bool release) {
         NB_PUT(first, types);
         return true;
     }
+    // Terminating helpers (error reporting, exits) need no hot return
+    // path. Give them one definition without shifting the normal boundaries.
+    int separate = plan->count;
+    int *bucket = nb_alloc(b, (n + 1) * sizeof(int));
+    for (int i = 0; i < n; i++) {
+        NbFn *f = &fn[i];
+        if (!f->small) continue;
+        if (release && (NB_IS(f->start + 7, "SQ_MINE _Noreturn ") || NB_IS(f->start + 7, "_Noreturn "))) {
+            f->separate = true;
+            plan->count = separate + 1;
+            continue;
+        }
+        unsigned k = nb_bucket(f->name, f->len, n + 1);
+        f->next = bucket[k];
+        bucket[k] = i + 1;
+    }
+    NbText generated = {0};
+    if (release) head = &generated;
     // Shared mutable constants live in part zero. Type descriptions and
     // literal sites are immutable and can stay local to each translation unit.
     for (const char *q = types + 1, *e; q < body; q = e) {
@@ -243,8 +370,9 @@ static bool nb_split(NbBuild *b, NbPlan *plan, const char *code, bool release) {
             } else {
                 const char *name = nb_name(q, paren);
                 bool small = false;
-                for (int i = 0; i < n; i++)
-                    if (fn[i].small && fn[i].len == (size_t)(paren - name) && !memcmp(fn[i].name, name, fn[i].len)) {
+                unsigned k = nb_bucket(name, paren - name, n + 1);
+                for (int a = bucket[k]; a; a = fn[a - 1].next)
+                    if (fn[a - 1].len == (size_t)(paren - name) && !memcmp(fn[a - 1].name, name, paren - name)) {
                         small = true;
                         break;
                     }
@@ -258,13 +386,14 @@ static bool nb_split(NbBuild *b, NbPlan *plan, const char *code, bool release) {
     int part = 0, used = 0;
     for (int i = 0; i < n; i++) {
         NbFn f = fn[i];
-        if (!f.small && part + 1 < plan->count && used >= (part + 1) * lines / plan->count) part++;
-        NbText *t = f.small ? head : &plan->part[part];
-        const char *prefix = f.small ? "static inline " : "SQ_DEF ";
+        if (!f.small && part + 1 < separate && used >= (part + 1) * lines / separate) part++;
+        NbText *t = f.separate ? &plan->part[separate] : f.small ? head : &plan->part[part];
+        const char *prefix = t == head ? "static inline " : "SQ_DEF ";
         NB_PUT(t, prefix);
         nb_add(b, t, f.start + 7, f.end - f.start - 7);
         if (!f.small) used += f.lines;
     }
+    if (release) return nb_select(b, plan, generated.s, p);
     NB_PUT(first, p);
     return true;
 }
@@ -279,9 +408,10 @@ extern char **environ;
 #endif
 
 typedef struct {
-    char *dir, *output, *source, *stamp, *tmp, *err;
+    char *dir, *output, *source, *stamp, *tmp, *err, *locked;
     NbText *header, *body;
     int lock;
+    int tries;
     pid_t pid;
     bool done;
 } NbJob;
@@ -304,6 +434,25 @@ static bool nb_valid(NbJob *j) {
     return ok;
 }
 
+/// Whether a file that is open still has a name: `nb_sweep` removes a lock while it holds it.
+static bool nb_named(int fd) {
+    struct stat st;
+    return !fstat(fd, &st) && st.st_nlink;
+}
+
+/// The same for what is going to be used. The lock is shared with others that use it, and held until all of the build is done, so that `nb_sweep` leaves it.
+static bool nb_take(NbJob *j) {
+    int fd = open(j->locked, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return false;
+    if (flock(fd, LOCK_SH | LOCK_NB) || !nb_named(fd) || !nb_valid(j)) {
+        close(fd);
+        return false;
+    }
+    utimes(j->stamp, NULL);
+    j->lock = fd;
+    return true;
+}
+
 static NbJob nb_job(NbBuild *b, const char *root, uint64_t key, NbText *head, NbText *body) {
     NbJob j = {.header = head, .body = body, .lock = -1};
     j.dir = nb_fmt(b, "%s/%016llx", root, (unsigned long long)key);
@@ -312,6 +461,7 @@ static NbJob nb_job(NbBuild *b, const char *root, uint64_t key, NbText *head, Nb
     j.stamp = nb_fmt(b, "%s/size", j.dir);
     j.tmp = nb_fmt(b, "%s.new", j.output);
     j.err = nb_fmt(b, "%s/errors", j.dir);
+    j.locked = nb_fmt(b, "%s/lock", j.dir);
     return j;
 }
 
@@ -327,13 +477,15 @@ static char *nb_run(NbBuild *b, NbJob *jobs, int n, int limit, char **flags, int
         for (int i = 0; i < n && active < limit && !nb_stop; i++) {
             NbJob *j = jobs + i;
             if (j->done || j->pid) continue;
-            if (nb_valid(j)) {
+            if (nb_take(j)) {
                 j->done = true;
                 done++;
                 continue;
             }
             if (mkdir(j->dir, 0755) && errno != EEXIST) return NULL;
-            j->lock = open(nb_fmt(b, "%s/lock", j->dir), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+            j->lock = open(j->locked, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+            // Cleared away since `mkdir`. That does not happen many times in a row.
+            if (j->lock < 0 && errno == ENOENT && j->tries++ < 100) continue;
             if (j->lock < 0) return NULL;
             if (flock(j->lock, LOCK_EX | LOCK_NB)) {
                 int e = errno;
@@ -342,11 +494,17 @@ static char *nb_run(NbBuild *b, NbJob *jobs, int n, int limit, char **flags, int
                 if (e != EWOULDBLOCK) return NULL;
                 continue;
             }
-            if (nb_valid(j)) {
+            if (!nb_named(j->lock)) {  // The same, since `open`.
                 close(j->lock);
                 j->lock = -1;
-                j->done = true;
-                done++;
+                if (j->tries++ < 100) continue;
+                errno = ENOENT;
+                return NULL;
+            }
+            if (nb_valid(j)) {
+                // Shared from here on. Should it be cleared away in between, it is built again.
+                close(j->lock);
+                j->lock = -1;
                 continue;
             }
             unlink(j->stamp);
@@ -409,6 +567,7 @@ static char *nb_run(NbBuild *b, NbJob *jobs, int n, int limit, char **flags, int
                     while ((len = fread(buf, 1, sizeof buf, f))) nb_add(b, &error, buf, len);
                     fclose(f);
                 }
+                unlink(j->tmp);
                 return error.s;
             }
             struct stat st;
@@ -417,14 +576,176 @@ static char *nb_run(NbBuild *b, NbJob *jobs, int n, int limit, char **flags, int
             if (!f) return NULL;
             bool ok = fwrite(&st.st_size, sizeof st.st_size, 1, f) == 1;
             if (fclose(f) || !ok) return NULL;
-            close(j->lock);
-            j->lock = -1;
+            // Only what did not compile is looked at again.
+            unlink(j->source);
+            unlink(j->err);
+            // Others may use it from now on. It is new, so nobody clears it away while the lock changes.
+            flock(j->lock, LOCK_SH);
             j->done = true;
             done++;
         }
         if (!progress && done < n) usleep(2000);
     }
     return nb_stop ? NULL : "";
+}
+
+/// The common header, if it is there as it should be. It is held until the parts have compiled, as `nb_take` does it. -1 if it has to be written.
+static int nb_head(const char *file, size_t size) {
+    int fd = open(file, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return -1;
+    struct stat st;
+    // Who clears it away has it for a moment only.
+    if (flock(fd, LOCK_SH) || fstat(fd, &st) || !st.st_nlink || (size_t)st.st_size != size) {
+        close(fd);
+        return -1;
+    }
+    utimes(file, NULL);
+    return fd;
+}
+
+/// How many GB may stay, unless SQUID_CACHE_GB says so.
+#define NB_ROOM 10
+/// What was used in these last seconds stays in any case: a program that was just built is about to be copied or started.
+#define NB_RECENT 3600
+/// So many seconds lie between two looks at all of it.
+#define NB_PAUSE 600
+
+typedef struct {
+    time_t used;
+    off_t size;
+    bool head;
+    char name[32];
+} NbKept;
+
+/// 16 digits are an entry, and with `.h` behind them a header; one that was not finished has six more letters. Nothing else in there is ours.
+static bool nb_ours(const char *name, bool *head) {
+    size_t n = strspn(name, "0123456789abcdef");
+    const char *rest = name + n;
+    *head = *rest != 0;
+    return n == 16 && (!*head || !strcmp(rest, ".h") || (NB_IS(rest, ".h.") && strlen(rest) == 9 && !strchr(rest + 3, '.')));
+}
+
+/// What a build writes into an entry, beside its `lock`. The C compiler puts letters of its own between `part.o` and `.new`.
+static bool nb_written(const char *name) {
+    return NB_IS(name, "part.") || !strcmp(name, "program") || NB_IS(name, "program.") || NB_IS(name, "program-") || !strcmp(name, "size") || !strcmp(name, "errors");
+}
+
+static int nb_older(const void *a, const void *b) {
+    time_t x = ((const NbKept *)a)->used, y = ((const NbKept *)b)->used;
+    return (x > y) - (x < y);
+}
+
+/// When an entry was used and how much is in it, or false if it is none.
+static bool nb_look(const char *root, NbKept *k) {
+    char path[PATH_MAX];
+    int end = snprintf(path, sizeof path, "%s/%s", root, k->name);
+    struct stat st;
+    if (end < 0 || end >= (int)sizeof path || lstat(path, &st)) return false;
+    k->used = st.st_mtime;
+    k->size = st.st_size;
+    if (k->head) return S_ISREG(st.st_mode);
+    if (!S_ISDIR(st.st_mode)) return false;
+    DIR *d = opendir(path);
+    if (!d) return false;
+    bool locked = false;
+    for (struct dirent *e; (e = readdir(d));) {
+        bool lock = !strcmp(e->d_name, "lock");
+        if (!lock && !nb_written(e->d_name)) continue;
+        if (snprintf(path + end, sizeof path - end, "/%s", e->d_name) >= (int)sizeof path - end || lstat(path, &st)) continue;
+        if (lock) locked = S_ISREG(st.st_mode);
+        else k->size += st.st_size;
+        if (!strcmp(e->d_name, "size")) k->used = st.st_mtime;
+    }
+    closedir(d);
+    return locked;
+}
+
+/// Removes one that nobody uses, and says whether it is gone. Who uses it holds its lock; the header is its own.
+static bool nb_clear(const char *root, NbKept *k) {
+    char path[PATH_MAX];
+    int end = snprintf(path, sizeof path, k->head ? "%s/%s" : "%s/%s/", root, k->name);
+    if (end < 0 || end >= (int)sizeof path - 8) return false;
+    if (!k->head) strcpy(path + end, "lock");
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return false;
+    NbKept now = *k;
+    bool out = !flock(fd, LOCK_EX | LOCK_NB) && nb_named(fd) && nb_look(root, &now) && now.used == k->used;
+    if (out && k->head) out = !unlink(path);
+    else if (out) {
+        // Without its size nothing of it counts as finished, whatever happens from here on.
+        strcpy(path + end, "size");
+        out = !unlink(path) || errno == ENOENT;
+        path[end] = 0;
+        DIR *d = out ? opendir(path) : NULL;
+        if (!d) out = false;
+        for (struct dirent *e; d && (e = readdir(d));)
+            if (nb_written(e->d_name) && snprintf(path + end, sizeof path - end, "%s", e->d_name) < (int)sizeof path - end && unlink(path)) out = false;
+        if (d) closedir(d);
+        strcpy(path + end, "lock");
+        if (out && !unlink(path)) {
+            path[end - 1] = 0;
+            rmdir(path);
+        }
+    }
+    close(fd);
+    return out;
+}
+
+static bool nb_rested(int fd) {
+    struct stat st;
+    time_t now = time(NULL);
+    return !fstat(fd, &st) && st.st_mtime <= now && now - st.st_mtime < NB_PAUSE;
+}
+
+/// Lets what was not used for longest go, until the rest has room. It removes for two seconds at most; what is left then goes after the next build.
+static void nb_sweep(NbBuild *b, const char *root) {
+    long long room = NB_ROOM, all = 0;
+    const char *said = getenv("SQUID_CACHE_GB");
+    if (said && *said && strspn(said, "0123456789") == strlen(said) && strlen(said) < 8) room = atoll(said);
+    room *= 1000000000LL;
+    char *mark = nb_fmt(b, "%s/swept", root);
+    struct stat st;
+    bool first = lstat(mark, &st);
+    int fd = open(mark, O_CREAT | O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    // Whoever holds it is at it. It may just have finished, too.
+    if ((!first && nb_rested(fd)) || flock(fd, LOCK_EX | LOCK_NB) || (!first && nb_rested(fd))) {
+        close(fd);
+        return;
+    }
+    DIR *d = opendir(root);
+    NbKept *list = NULL;
+    size_t n = 0, cap = 0;
+    for (struct dirent *e; d && (e = readdir(d));) {
+        NbKept k = {0};
+        if (!nb_ours(e->d_name, &k.head)) continue;
+        strcpy(k.name, e->d_name);
+        if (!nb_look(root, &k)) continue;
+        if (n == cap) {
+            NbKept *more = realloc(list, (cap * 2 + 1024) * sizeof *list);
+            if (!more) break;
+            list = more;
+            cap = cap * 2 + 1024;
+        }
+        list[n++] = k;
+        all += k.size;
+    }
+    if (d) closedir(d);
+    if (n) qsort(list, n, sizeof *list, nb_older);
+    time_t now = time(NULL);
+    struct timespec from, at;
+    clock_gettime(CLOCK_MONOTONIC, &from);
+    bool ready = true;
+    for (size_t i = 0; i < n && ready && all > room && now - list[i].used > NB_RECENT; i++) {
+        if (nb_clear(root, &list[i])) all -= list[i].size;
+        clock_gettime(CLOCK_MONOTONIC, &at);
+        ready = (at.tv_sec - from.tv_sec) * 1000 + (at.tv_nsec - from.tv_nsec) / 1000000 < 2000;
+    }
+    free(list);
+    // One from long ago says that there is more to do.
+    struct timeval past[2] = {{0}};
+    futimes(fd, ready ? NULL : past);
+    close(fd);
 }
 
 /// `whole`: the code is one C file, and not in the layout that the back end writes.
@@ -463,10 +784,26 @@ static char *nb_build(NbBuild *b, const char *root, const char *code, bool whole
         if (!strcmp(flags[i], "-DSQ_DEV") || !strcmp(flags[i], "-DSQ_PROFILE") || NB_IS(flags[i], "-fsanitize="))
             release = false;
     }
+    // In split release builds the full C input determines the ordered
+    // parts. Key the executable before partitioning so a no-op need not
+    // discover the graph again. Bump this tag when the split rules change.
+    NbJob program = {0};
+    if (!whole && release) {
+        uint64_t key = nb_hash(h, nb_fmt(b, "split-release-v1:%d", nf));
+        key = nb_hash(key, root);
+        key = nb_hash(key, code);
+        for (int i = 0; i < nl; i++) key = nb_hash(key, libs[i]);
+        program = nb_job(b, root, key, NULL, NULL);
+        if (nb_take(&program)) {
+            nb_sweep(b, root);
+            close(program.lock);
+            return nb_fmt(b, "=%s", program.output);
+        }
+    }
     if (whole) nb_add(b, &plan.runtime, code, strlen(code));
     else if (!nb_split(b, &plan, code, release)) return "!invalid native C layout";
-    NbJob all[NB_MAX + 3];
-    int n = 0;
+    NbJob all[NB_MAX + 4];
+    int n = 0, common = -1;
     if (plan.runtime.n) all[n++] = nb_job(b, root, nb_hash(h, plan.runtime.s), NULL, &plan.runtime);
     if (plan.modules.n) all[n++] = nb_job(b, root, nb_hash(h, plan.modules.s), NULL, &plan.modules);
     uint64_t head = plan.head.n ? nb_hash(h, plan.head.s) : h;
@@ -475,8 +812,8 @@ static char *nb_build(NbBuild *b, const char *root, const char *code, bool whole
         // independent of the location of the cache.
         char *name = nb_fmt(b, "%016llx.h", (unsigned long long)nb_hash(0, plan.head.s));
         char *file = nb_fmt(b, "%s/%s", root, name);
-        struct stat st;
-        if (stat(file, &st) || (size_t)st.st_size != plan.head.n) {
+        for (int tries = 0; (common = nb_head(file, plan.head.n)) < 0; tries++) {
+            if (tries == 100) return nb_fmt(b, "!cannot keep %s", file);
             char *tmp = nb_fmt(b, "%s.XXXXXX", file);
             int fd = mkstemp(tmp);
             if (fd < 0) return nb_fmt(b, "!cannot write %s: %s", file, strerror(errno));
@@ -496,9 +833,13 @@ static char *nb_build(NbBuild *b, const char *root, const char *code, bool whole
     }
     for (int i = 0; i < plan.count; i++)
         if (plan.part[i].n) all[n++] = nb_job(b, root, nb_hash(head, plan.part[i].s), &plan.head, &plan.part[i]);
-    for (int i = 0; i < n; i++) h = nb_hash(h, all[i].output);
-    for (int i = 0; i < nl; i++) h = nb_hash(h, libs[i]);
-    all[n] = nb_job(b, root, h, NULL, NULL);
+    if (release && plan.count > 1) {
+        all[n] = program;
+    } else {
+        for (int i = 0; i < n; i++) h = nb_hash(h, all[i].output);
+        for (int i = 0; i < nl; i++) h = nb_hash(h, libs[i]);
+        all[n] = nb_job(b, root, h, NULL, NULL);
+    }
     struct sigaction act = {0}, old[3];
     int signals[] = {SIGINT, SIGTERM, SIGHUP};
     act.sa_handler = nb_signal;
@@ -516,8 +857,10 @@ static char *nb_build(NbBuild *b, const char *root, const char *code, bool whole
             }
         if (all[i].lock >= 0) close(all[i].lock);
     }
+    if (common >= 0) close(common);
     for (int i = 0; i < 3; i++) sigaction(signals[i], &old[i], NULL);
     if (nb_stop) _exit(128 + nb_stop);
+    nb_sweep(b, root);
     return *result ? result : nb_fmt(b, "=%s", all[n].output);
 }
 

@@ -1,0 +1,3 @@
+tests/run/copy_within_bounds.sq:3:5: trap: the slice 1..9223372036854775807 is out of range; the length is 3
+  in main
+exit 134

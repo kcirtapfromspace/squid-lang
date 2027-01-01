@@ -1,0 +1,30 @@
+// Four modes measure the cost of address calculation, reads and writes.
+// From Calamari 1fece23. Run with python3 bench/calamari/run.py.
+import "std/bytes"
+import "std/env"
+
+fn main() !alloc !env !io {
+    let way = env.args().len()
+    let m: Vec(u8) = []
+    for i in 0..65552 { m.push((i * 7).wrap_u8()) }
+    let e = 0
+    let h: u32 = 0
+    for i in 0..20000000 {
+        e = e * 5 + 4 & 0xfffc
+        if e > m.len() - 16 { break }
+        if way == 0 {
+            h = h.wrapping_add(e.wrap_u32())
+        } else if way == 1 {
+            h = h.wrapping_add(bytes.u32_le(m, e))
+        } else if way == 2 {
+            h = h.wrapping_add(bytes.u32_le(m, e)).wrapping_add(bytes.u32_le(m, e + 4)).wrapping_add(bytes.u32_le(m, e + 8)).wrapping_add(bytes.u32_le(m, e + 12))
+        } else {
+            bytes.set_u32_le(mut m, e, bytes.u32_le(m, e).wrapping_add(1))
+            bytes.set_u32_le(mut m, e + 4, bytes.u32_le(m, e + 4).wrapping_add(1))
+            bytes.set_u32_le(mut m, e + 8, bytes.u32_le(m, e + 8).wrapping_add(1))
+            bytes.set_u32_le(mut m, e + 12, bytes.u32_le(m, e + 12).wrapping_add(1))
+        }
+    }
+    for i in 0..1000 { h = h.wrapping_mul(31).wrapping_add(m[i * 16].to_u32()) }
+    print("${h}")
+}

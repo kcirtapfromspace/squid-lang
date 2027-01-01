@@ -1,0 +1,19 @@
+// Split builds must keep the element size known at each typed write.
+// From Calamari 1fece23. Run with python3 bench/calamari/run.py.
+import "./more"
+
+fn main() !alloc !io {
+    let bytes: Vec(u8) = []
+    let words: Vec(i64) = []
+    for i in 0..4096 {
+        bytes.push((i * 7).wrap_u8())
+        words.push(i * 5)
+    }
+    for round in 0..5000 {
+        for i in 0..4095 { bytes[i] = bytes[i + 1] }
+        for i in 0..4095 { words[i] = words[i + 1].wrapping_add(round) }
+    }
+    let h = more.all(1)
+    for i in 0..4096 { h = (h * 31 + bytes[i].to_i64() + words[i] % 1000) % 1000000007 }
+    print("${h}")
+}

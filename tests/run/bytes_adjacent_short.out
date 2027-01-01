@@ -1,0 +1,3 @@
+tests/run/bytes_adjacent_short.sq:9:32: trap: the slice 2..4 is out of range; the length is 3
+  in main
+exit 134

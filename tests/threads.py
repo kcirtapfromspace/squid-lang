@@ -242,6 +242,55 @@ def memory(pid):
     return int(kb) / 1024
 
 
+# 40 lists of 12 MB, one after the other, each grown from nothing. What `realloc` of macOS leaves behind when it moves a large block stays for ever.
+LARGE = """
+import "std/io"
+
+fn main() !alloc !io {
+    let sum = 0
+    for k in 0..40 {
+        let xs: Vec(u32) = []
+        for i in 0..3 << 20 { xs.push((k + i).wrap_u32()) }
+        sum += xs[k].to_i64()
+    }
+    eprint("${sum}")
+    let _ = io.read_all()
+}
+"""
+
+
+# The same for what the runtime itself lets grow: 16 times two million pieces of JSON. The last block stays with macOS for the next one; before, each time left one behind, 1.3 GB in all.
+PIECES = """
+import "std/io"
+import "std/json"
+
+fn main() !alloc !io !panic {
+    let text = "[" + "1,".repeat(2 << 20) + "1]"
+    let sum = 0
+    for _ in 0..16 {
+        let xs = json.decode<Vec(u8)>(text).unwrap()
+        sum += xs.len()
+    }
+    eprint("${sum}")
+    let _ = io.read_all()
+}
+"""
+
+# Room that nobody has used yet costs nothing, also when it grows.
+ROOM = """
+import "std/io"
+
+fn main() !alloc !io {
+    let xs: Vec(u8) = [7]
+    xs.reserve(64 << 20)
+    xs.reserve(256 << 20)
+    eprint("${xs[0]}")
+    let _ = io.read_all()
+    xs.push(1)
+}
+"""
+
+
 def held_by(tmp, code, says, most, what):
     source, program = Path(tmp, "held.sq"), Path(tmp, "held")
     source.write_text(code)
@@ -295,6 +344,9 @@ def main():
             subprocess.run([groups.with_suffix(".out")], check=True, timeout=30)
         held_by(tmp, MANY, "2999\n", 15, "3,000 tasks that have ended")
         held_by(tmp, GROWING, "81066720\n", 8, "48 threads whose texts have grown and gone")
+        held_by(tmp, LARGE, "1560\n", 60, "40 large lists that have grown and gone")
+        held_by(tmp, PIECES, f"{16 * ((2 << 20) + 1)}\n", 300, "16 large JSON texts that were read")
+        held_by(tmp, ROOM, "7\n", 30, "a list with room for 256 MB and one byte in it")
         for name, body in [("shared", SHARED), ("channel", CHANNEL), ("detached", DETACHED), ("stack", None)]:
             path = Path(tmp, name + ".sq")
             source = large_frame() if body is None else "fn main() !thread !alloc !panic {\n" + body + "}\n"

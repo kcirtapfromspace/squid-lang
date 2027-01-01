@@ -1,0 +1,17 @@
+0 1 0 1 2 3 6 7 8 9
+0 1 0 3 6 7 8 9 8 9
+0 1 0 3 6 7 8 9 0 1
+0 1 2 3 4 5 6 7 8 9
+0 7 8 9 6 7 8 9 0 1
+7 8 9 0 1 7 8 9 0 1
+00 00 11 22 33 55
+11 22 33 55 33 55
+11 22 33 11 22 55
+11 11 22 33 11 22
+a name that is long enough 11
+[[3, 4], [5, 6], [5, 6]]
+[7, 7, 1, 2, 7]
+0
+tests/run/copy_within.sq:58:5: trap: the slice 7..11 is out of range; the length is 10
+  in main
+exit 134

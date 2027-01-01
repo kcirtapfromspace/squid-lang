@@ -1,0 +1,59 @@
+struct Name { text: str, all: Vec(str) }
+
+fn names(n: i64) !alloc -> Vec(Name) {
+    let out: Vec(Name) = []
+    for i in 0..n { out.push(Name { text: "a name that is long enough ${i}", all: ["${i}"] }) }
+    out
+}
+
+fn told(all: Vec(Name)) !alloc -> str { all.map(|x| (x.text.split(" ").last() ?? "") + x.all[0]).join(" ") }
+
+fn main() !io !alloc {
+    let xs = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    let old = xs
+    // Down, up, and where the two parts have something in common.
+    xs.copy_within(0, 4, 2)
+    print(xs.map(|x| "${x}").join(" "))
+    xs.copy_within(5, 10, 3)
+    print(xs.map(|x| "${x}").join(" "))
+    xs.copy_within(0, 2, 8)
+    xs.copy_within(3, 3, 10)
+    xs.copy_within(0, 10, 0)
+    print(xs.map(|x| "${x}").join(" "))
+    // Who else has the list keeps it as it was.
+    print(old.map(|x| "${x}").join(" "))
+
+    xs.copy_from(1, old, 7, 10)
+    xs.copy_from(10, old, 4, 4)
+    print(xs.map(|x| "${x}").join(" "))
+    // From itself.
+    xs.copy_from(0, xs, 5, 10)
+    print(xs.map(|x| "${x}").join(" "))
+
+    // What is counted: each has the owners it should have, whatever was written over what.
+    let all = names(6)
+    let kept = all[1]
+    all.copy_within(0, 4, 1)
+    print(told(all))
+    all.copy_within(2, 6, 0)
+    print(told(all))
+    all.copy_from(3, names(3), 1, 3)
+    print(told(all))
+    all.copy_from(1, all, 0, 5)
+    print(told(all))
+    print(kept.text + kept.all[0])
+
+    // Pairs of numbers, bytes, and nothing at all.
+    let at = [[1, 2], [3, 4], [5, 6]]
+    at.copy_within(1, 3, 0)
+    print("${at}")
+    let some: Vec(u8) = Vec.filled(5, 7)
+    some.copy_from(2, [1, 2], 0, 2)
+    print("${some}")
+    let none: Vec(str) = []
+    none.copy_within(0, 0, 0)
+    none.copy_from(0, [], 0, 0)
+    print("${none.len()}")
+    // Its end would lie behind the list.
+    xs.copy_within(4, 8, 7)
+}

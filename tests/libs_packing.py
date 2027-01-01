@@ -2212,7 +2212,7 @@ fn main() !alloc !fs !io !panic -> Result(unit) {
 
     # A second working tree, and a tag and a branch of the same name, loose and packed.
     twice = Path(folder) / "twice"
-    author = [x for k in ("user.name=a", "user.email=a@example.com", "commit.gpgsign=false") for x in ("-c", k)]
+    author = [x for k in ("user.name=a", "user.email=a@example.com", "commit.gpgsign=false", "tag.gpgsign=false") for x in ("-c", k)]
     git_out(folder, "init", "-q", "-b", "main", str(twice))
     for step in (["commit", "-q", "--allow-empty", "-m", "one"], ["tag", "same"], ["commit", "-q", "--allow-empty", "-m", "two"], ["branch", "same"], ["branch", "config"],
                  ["worktree", "add", "-q", str(Path(folder) / "second"), "-b", "side"]):

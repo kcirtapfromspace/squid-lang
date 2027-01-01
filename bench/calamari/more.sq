@@ -1,0 +1,5 @@
+/// Stub replaced by run.py in its temporary build directory.
+pub fn all(x: i64) -> i64 {
+    let s = x
+    s
+}

@@ -186,6 +186,12 @@ pub fn str.is_boundary(self: str, i: i64) -> bool {
     i == 0 || i == self.len() || i > 0 && i < self.len() && (self.byte(i) < 128 || self.byte(i) >= 192)
 }
 
+/// The byte range [from, to), or .none for reversed, out-of-range or partial UTF-8 characters.
+pub fn str.try_slice(self: str, from: i64, to: i64) -> Option(str) {
+    if from > to || !self.is_boundary(from) || !self.is_boundary(to) { return .none }
+    .some(self[from..to])
+}
+
 pub fn str.find(self: str, part: str) -> Option(i64) { self.find_from(part, 0) }
 
 /// Looks from byte `from` on.
@@ -493,6 +499,12 @@ pub extern fn Vec.remove<T>(mut self: Vec(T), i: i64) !alloc -> T from "squid:si
 pub extern fn Vec.swap<T>(mut self: Vec(T), i: i64, j: i64) !alloc from "squid:site"
 
 pub extern fn Vec.extend<T>(mut self: Vec(T), more: Vec(T)) !alloc from "squid"
+
+/// Writes what is in `self[from..to]` over the elements from `at` on. The two may have elements in common.
+pub extern fn Vec.copy_within<T>(mut self: Vec(T), from: i64, to: i64, at: i64) !alloc from "squid:site"
+
+/// Writes `other[from..to]` over the elements from `at` on. The length stays as it is.
+pub extern fn Vec.copy_from<T>(mut self: Vec(T), at: i64, other: Vec(T), from: i64, to: i64) !alloc from "squid:site"
 
 /// `xs[a..b]`, a copy.
 pub extern fn Vec.slice<T>(self: Vec(T), from: i64, to: i64) !alloc -> Vec(T) from "squid:site"

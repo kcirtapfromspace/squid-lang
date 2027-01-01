@@ -21735,3 +21735,87 @@ Without a fault in the tree every suite ended with 0, both times.
 **Not done.** The proof as a rate, over more runs than two. Linux. The other 28 suites of the gate against the fourteen. All three meetings were on one Mac that ran other work at the time.
 
 **Review.** Codex looked once, at the record and at this text next to the three sources. Every `first` agrees with the proof's output, and 7 of 14 is the right reading of rule 6. `memory` still waits, so the label, the guarantee and the proofs of a release are as they were; `claims/claims.py plan` now tries 95 faults, and `proof memory` 32. Two findings, both in this text and both taken: it said seven where the count of what no random program found is six, and it said that the gate finds fault 3 each time, which one run does not carry. The times of the proof are from the files of this run, and what is said of the witnesses is from the notes of the lot (`notes.md` beside `faults.json`), which Codex was not given.
+
+## Round 58 — Calamari workloads on two Macs, 2027-01-01
+
+### Codex
+
+Starting at 7ff9cb5, I brought the byte operations and bulk copies over from the browser compiler (69ddddb and 19ba6f5), together with its pending macOS allocation and cache work. I added checked UTF-8 slices, passed the element size through both C emitters on typed vector writes and added a local wrapper for compiler identity, edit previews and copy samples.
+
+The split-build loop gave 23949303 on each run. Its median fell from 204.1 to 53.3 million instructions in the first comparison and from 205.7 to 55.3 million in a repeat. The Mac held 31.3 MB after 40 grown vectors and 160.0 MB after 16 JSON loads, down from 486.4 and 1290.4 MB. These are retained sizes. See bench/calamari for reproduction.
+
+37 suites passed with 120 random programs per generator and seed 1. Both compilers agreed on 1,140 programs and 300 random programs. Stages two and three emitted identical C. The separate browser branch still needs its own compiler with AppKit. Calamari 2c9025b on ThinkStudio passed 405 web fixtures and 30 saved interaction checks. The GPU-free Tour differs from its saved visual reference equally on the prior and candidate builds.
+
+## squid-opt-bytes · design · 2027-01-01
+
+Group straight-line little-endian accesses on one local vector and one local index plus nonnegative constants. A successful range test proves every offset fits. On failure emit the ordinary statements with their original traps and order. Materialize the first store's arguments before testing ownership. No ownership fact survives a statement that could share or resize the vector, change the base, call user code or branch. Compare both emitters, the split build and all four byte modes.
+
+## squid-opt-bytes · implementation review · 2027-01-01
+
+The initial fast path wrote memcpy directly. Forced native execution rejected it. Both emitters now call typed runtime helpers, with each name visible to the native symbol test. A guard compares the base with length minus the largest end, so the guard itself cannot overflow. The fallback emits the original statements. Only integer bindings, scalar arithmetic, core wrapping operations and the selected byte operations can share a guard. A local assignment is considered alone, and debug stops retain the original statements.
+
+I checked the generated calls and compared results, trap sites and order with a285127. Separate cases cover aliasing, an exact fit, truncation, a negative base and two kinds of overflow. Five runs of the four updates gave medians of 97.82 and 43.79 instructions per iteration on ThinkMac. Forced native tests passed. Independent review remains for integration.
+
+## squid-opt-native — ARM64 loop addresses and checked results, 2027-01-01
+
+### Codex design
+
+The held-out filter loop shifted each index, added it to a base, then loaded a word. Fold adjacent single-use address operations into register-offset loads and stores when the scale fits the access. Keep the original memory operation in order. Separate checks and possible aliases make grouping iterations for SIMD a larger change requiring proof of independence and trap order.
+
+A checked result can go straight to its register because it is undefined on the failing edge. Multiply must compute the high half before overwriting either operand. The machine test now exercises overlapping operands, a reused address and a stride differing from the access width. Explicit SQUIDC_SELF takes precedence over the sibling worktree.
+
+On Apple M5 Max, five paired forced-native samples after subtracting zero-work runs gave 21.2% fewer instructions for filter and 19.6% fewer for heat. The four other loops also improved. See bench/native_loops/run.py. These are instruction counts on one Mac.
+
+## squid-r2-simd · ARM64 reductions · 2027-01-01
+
+Match a zero-based counted loop in the native IR before emitting its entry branch. Accept a single contiguous read with a bitwise fold of 64-bit words or a checked sum of unsigned bytes into i64. Reject writes, calls, extra branches, floating point and overlapping register roles. Keep at least one scalar iteration for nonempty inputs so the original code leaves all loop temporaries in their final state.
+
+Implementation review focused on overflow and liveness. Sixteen bytes sum to at most 4080. If adding that to the running total overflows, the prefix commits neither the new sum nor its index. The scalar body replays the chunk, preserving the trap site. The step literal must have no other uses because replay can trap before the step. The vector loop uses only reserved scratch registers.
+
+On Apple M5 Max five alternating pairs with SQUID_NATIVE=only gave 90.6% fewer retired instructions for brightness and 50.0% fewer for flags after subtracting zero rounds. The runner images show uaddlv.16b and orr.16b respectively. tests/simd.py matched results and diagnostics across 46 lengths and 11 trap cases. Independent review remains for integration.
+
+## squid-r2-cow · design and local review · 2027-01-01
+
+A direct local alias of a string or numeric vector can release its count after its last complete statement. Count uses by local ID, including assignment targets, captures, both branches, loop bodies and invariants. Leave a deferred read or a use in the block result to normal cleanup. A nested block runs its own defers before returning. Keep the drop on the frame while emitting the last statement so an early exit still cleans up. On fallthrough emit the drop once and remove it from the frame. Wait until grouped byte statements finish and keep debugger locals intact.
+
+Compared emitted C with 7ba10f4. The table and text examples move one drop ahead of the write. The live snapshot emits identical C and still copies 3,932,160,000 bytes. The other two examples each avoid 30,000 copies. The profiler counts each buffer at these sizes. See bench/cow/run.py and tests/run/cow_last.sq. Searching the remaining statements per alias can cost quadratic time in large blocks. Independent review remains for integration.
+
+## squid-r2-incremental · 2027-01-01
+
+### Codex design and checks
+
+Changing the guide error message in self rebuilt twelve program objects. Its small function lived in the common header, so every part depended on the text of the message. Keep the prototypes there. Give each release part the inline function instances it reaches, including those called by other small functions. Scan the generated names literally, even in comments and strings, except for the final table of trace names. Follow shared helper references in every part. Keep the existing keys over the actual C bytes and leave development and profile builds alone.
+
+The guide edit now rebuilds one program object, a change to fatal rebuilds five, and a change to the layout of Pos still rebuilds twelve. tests/incremental.py compares the ordered object keys and bytes and the program's behavior with a clean build. It also covers recursive helpers, changes to flags and compiler, failed compiles and links and competing builders. bench/incremental.py times through linking. Independent review and regeneration of the two native version stamps remain for integration.
+
+## squid-r3-rebuild · 2027-01-01
+
+### Design and local review
+
+In a split release build, index generated declarations by their C names. For each part follow the names it uses through every declaration and definition, including nested types and the functions named by type descriptions. Mark before following to handle cycles. Keep unindexed lines everywhere and write selected records in source order. The runtime API stays shared. Small terminating functions get one object of their own, so changing an error message does not require compiling every caller. Keep the ordinary small arithmetic helpers available for inlining.
+
+Walking this graph made a repeat build more expensive. Look up a finished split release program first using the complete ordered C input, split revision, compiler identity and settings, cache root and link arguments. Future changes to the split must bump the revision. This hit refreshes only the program. Its parts can age out without use. On a miss the actual header and body bytes still determine which parts to compile.
+
+Five alternating pairs with two workers on the M5 Max reduced the median self fatal edit from 6307 to 388 ms, Pos from 11888 to 8270 ms and no-op from 204 to 164 ms. The ledger shared edit went from 711 to 696 ms. All four program parts still use that helper. The nested layout test rebuilt two of the four. Compare with python3 bench/incremental.py using the same packed self and embedded runtime. tests/incremental.py compares outputs and ordered object bytes with fresh builds. Independent review remains for integration.
+
+## squid-r3-ownership · 2027-01-01
+
+Profiling the site's SVG renderer found a copy at picture.sq line 318 for every step of the ink simulation. Iterating over a vector normally keeps the old vector alive. When the body consists of one assignment to the current index and its right side never refers to the vector, each element has its last read before its only possible write. Both emitters now borrow the vector for this case. They load its data inside the loop because a live owner can still cause the first write to detach. The ordinary mutation check stays in place.
+
+Local review covered error exits, captured values, assignments through other indices and mutation during the right side. The rule accepts only direct local vectors of unmanaged elements, with a read-only index, no invariant and no debugger watching. It uses one resolved-ID walk of the right side. The Python model checks lengths 0 through 40 and counts all 80 required copies for live containers and writes to a different index. Four calls of pictures.hero avoided 42,076 copies of 624 bytes each, with identical SVG output.
+
+## squid-r3-simd · 2027-01-01
+
+### Codex design and checks
+
+Distinct.load in std/sketch rejects a snapshot if any rank exceeds 55. Match the vector length, data pointer and zero-based loop together. Read sixteen bytes only when more than sixteen remain. A maximum below or at 55 proves that the whole group passes. The same reasoning with a minimum handles lower bounds. When the test might succeed, leave the index at the start of the group for scalar execution.
+
+The ordinary loop still chooses the first match, including its side effects or trap. A second index operation can introduce another data pointer before the loop and prevent a match. Keep that fallback. tests/simd.py compares each first-hit position for lengths 0 through 81, competing traps, a running sum and the previous reduction cases. bench/simd/disassemble.py --verify checks actual instructions including the rejected scan. bench/simd/time_scan.py separates runner time from compiler overhead. Independent review remains for integration.
+
+## squid-r3-bench · 2027-01-01
+
+### Codex design and checks
+
+The first smoke run built exactly the same mistaken Markdown program on every edit. It measured a cache hit. Give each pair a different wrong opening tag, require the corresponding assertion failure and check the actual HTML from both release executables. Restoring the original still measures reuse. In the first five-pair control, whichever compiler ran the new binary first paid an extra 45–55 ms. Record the first and second launches separately. Keep these checks outside the edit cycle.
+
+The opt-in bench/realworld runner uses temporary copies for edits and Spotter. With its collector disabled a local client can exercise both a cached index and a database miss without fetching any aircraft data. The prebuilt Calamari comparison verifies the adapter and the pixels only. tests/realworld.py also tries a deliberately wrong frame hash and can check a recorded run's medians.

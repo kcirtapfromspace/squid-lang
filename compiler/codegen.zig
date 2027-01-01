@@ -1460,6 +1460,7 @@ const Fun = struct {
     seen: std.ArrayList(Seen) = .empty,
     /// The entry of a map that has just been looked up, while nothing can change the map.
     entry: ?Entry = null,
+    words: enum { plain, guarded, unique, fallback } = .plain,
     /// How each variable is read in C.
     text: [][]const u8 = &.{},
     n: u32 = 0,
@@ -1833,7 +1834,7 @@ const Fun = struct {
                 };
                 const v = f.address(x.obj, .unit);
                 const t = f.temp();
-                if (x.seen) |l| f.line("{s} *{s} = sq_seen_mut({s}, &{s}, &{s}, {s}, {s}, {s}, {s});", .{ f.g.cType(x.elem), t, v, l.data, l.mine, l.len, x.index.code, f.g.desc(x.elem), f.site(x.span) }) else f.line("{s} *{s} = sq_vec_mut({s}, {s}, {s}, {s});", .{ f.g.cType(x.elem), t, v, x.index.code, f.g.desc(x.elem), f.site(x.span) });
+                if (x.seen) |l| f.line("{s} *{s} = sq_seen_mut({s}, &{s}, &{s}, {s}, {s}, {s}, {s}, sizeof({s}));", .{ f.g.cType(x.elem), t, v, l.data, l.mine, l.len, x.index.code, f.g.desc(x.elem), f.site(x.span), f.g.cType(x.elem) }) else f.line("{s} *{s} = sq_vec_mut({s}, {s}, {s}, {s});", .{ f.g.cType(x.elem), t, v, x.index.code, f.g.desc(x.elem), f.site(x.span) });
                 return t;
             },
             .entry => |x| {
@@ -1860,13 +1861,157 @@ const Fun = struct {
 
     // ---- statements
 
+    // One local vector, one base (null for absolute offsets). A failed
+    // guard must execute the original operations, including earlier stores.
+    const Words = struct {
+        vec: u32 = 0,
+        base: ?u32 = null,
+        end: u64 = 0,
+        count: usize = 0,
+
+        fn add(w: *Words, g: *Gen, n: *const Node) bool {
+            switch (n.kind) {
+                .local, .int => return n.ty.isInt(),
+                .binary => |b| return n.ty.isInt() and w.add(g, b.lhs) and w.add(g, b.rhs),
+                .call => |c| {
+                    const info = g.s.fns.items[g.s.insts.items[c.inst].fn_];
+                    if (!info.is_extern) return false;
+                    if (info.module == 0 and n.ty.isInt() and std.mem.indexOf(u8, info.full_name, ".wrapping_") != null) {
+                        for (c.args) |a| if (a.is_mut or !w.add(g, a.node)) return false;
+                        return true;
+                    }
+                    if (!std.mem.eql(u8, g.s.modules[info.module].name, "std/bytes")) return false;
+                    const name = info.full_name;
+                    const width: u64 = if (std.mem.eql(u8, name, "u16_le") or std.mem.eql(u8, name, "set_u16_le")) 2 else
+                        if (std.mem.eql(u8, name, "u32_le") or std.mem.eql(u8, name, "set_u32_le")) 4 else
+                        if (std.mem.eql(u8, name, "u64_le") or std.mem.eql(u8, name, "set_u64_le")) 8 else return false;
+                    if (c.args[0].node.kind != .local) return false;
+                    const vec = c.args[0].node.kind.local;
+                    const at = c.args[1].node;
+                    var base: ?u32 = null;
+                    var offset: u64 = 0;
+                    switch (at.kind) {
+                        .int => |k| offset = k,
+                        .local => |id| base = id,
+                        .binary => |b| {
+                            if (b.op != .add or b.lhs.kind != .local or b.rhs.kind != .int) return false;
+                            base = b.lhs.kind.local;
+                            offset = b.rhs.kind.int;
+                        },
+                        else => return false,
+                    }
+                    if (offset > std.math.maxInt(i64) - width) return false;
+                    if (w.count != 0 and (vec != w.vec or base != w.base)) return false;
+                    w.vec = vec;
+                    w.base = base;
+                    w.end = @max(w.end, offset + width);
+                    w.count += 1;
+                    return c.args.len == 2 or w.add(g, c.args[2].node);
+                },
+                else => return false,
+            }
+        }
+    };
+
+    fn wordRun(f: *Fun, stmts: []const tir.Stmt) usize {
+        var words: Words = .{};
+        var size: usize = 0;
+        for (stmts) |s| {
+            const n = switch (s) {
+                .expr => |e| e,
+                .let_ => |l| if (l.value.ty.isInt()) l.value else break,
+                .assign => |a| if (size == 0 and a.target.kind == .local and a.target.ty.isInt()) a.value else break,
+                else => break,
+            };
+            var next = words;
+            if (!next.add(f.g, n) or next.count == words.count) break;
+            words = next;
+            size += 1;
+            if (s == .assign) break;
+        }
+        if (words.count < 2) return 0;
+        const base = if (words.base) |id| f.text[id] else "0";
+        f.at = switch (stmts[0]) {
+            .expr => |e| e.span,
+            .let_ => |l| l.value.span,
+            .assign => |a| a.span,
+            else => unreachable,
+        };
+        // Integer bindings must remain visible after both branches.
+        for (stmts[0..size]) |s| if (s == .let_) {
+            f.line("{s} {s};", .{ f.g.cType(f.body.locals[s.let_.local].ty), f.cName(s.let_.local) });
+        };
+        f.line("if (sq_bytes_fit({s}, {s}, ((int64_t){d}))) {{", .{ f.text[words.vec], base, words.end });
+        f.words = .guarded;
+        for (stmts[0..size]) |s| f.statement(s, null);
+        f.words = .fallback;
+        f.line("}} else {{", .{});
+        for (stmts[0..size]) |s| f.statement(s, null);
+        f.line("}}", .{});
+        f.words = .plain;
+        return size;
+    }
+
+    // Only shorten the lifetime of an owned, direct alias with no user resources.
+    // The whole last statement (including its branches and loop) must finish first.
+    // Earlier exits still emit the ordinary frame cleanup. Escapes own their counts.
+    const AliasEnd = struct { id: u32, after: usize };
+
+    fn aliasEnd(f: *Fun, block: *const Node, start: usize) ?AliasEnd {
+        const b = block.kind.block;
+        const l = b.stmts[start].let_;
+        if (l.value.kind != .local) return null;
+        const ty = l.value.ty;
+        if (ty != .str) {
+            const k = f.g.s.types.kind(ty);
+            if (k != .vec or !(k.vec.isInt() or k.vec == .f64)) return null;
+        }
+        var uses: Count = .{ .id = l.local };
+        if (b.value) |v| walk(v, &uses);
+        if (uses.n != 0) return null;
+        var after = start + 1;
+        var one = block.*;
+        one.kind.block.value = null;
+        for (start + 1..b.stmts.len) |i| {
+            one.kind.block.stmts = b.stmts[i..][0..1];
+            uses.n = 0;
+            walk(&one, &uses);
+            if (uses.n == 0) continue;
+            if (b.stmts[i] == .defer_) return null;
+            after = i + 1;
+        }
+        if (after == b.stmts.len and b.value == null) return null;
+        return .{ .id = l.local, .after = after };
+    }
+
+    fn finishAliases(f: *Fun, pending: *std.ArrayList(AliasEnd), done: usize) void {
+        var i = pending.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (pending.items[i].after > done) continue;
+            const id = pending.orderedRemove(i).id;
+            const name = f.cName(id);
+            f.line("{s}", .{f.g.dropText(f.body.locals[id].ty, name)});
+            f.disown(name);
+        }
+    }
+
     // A named list used only by a loop in this block can stream too.
     // Evaluate and own both arguments here, even if the loop is much later.
     fn statements(f: *Fun, block: *const Node) void {
         const g = f.g;
         const stmts = block.kind.block.stmts;
         var streams: std.AutoHashMapUnmanaged(usize, []const u8) = .empty;
+        var pending: std.ArrayList(AliasEnd) = .empty;
+        var until: usize = 0;
         outer: for (stmts, 0..) |s, i| {
+            if (i < until) continue;
+            f.finishAliases(&pending, i);
+            if (s == .let_) if (f.aliasEnd(block, i)) |end| {
+                pending.append(g.a, end) catch oom();
+            };
+            until = i + f.wordRun(stmts[i..]);
+            if (until > i) continue;
             if (s == .let_) if (g.pieces(s.let_.value)) |next| {
                 const l = s.let_;
                 for (stmts[i + 1 ..], i + 1..) |later, j| {
@@ -1893,6 +2038,26 @@ const Fun = struct {
             };
             f.statement(s, streams.get(i));
         }
+        f.finishAliases(&pending, stmts.len);
+    }
+
+    // The only write consumes the current element after its last read. No
+    // future element can change, so the iterator needs no owning snapshot.
+    fn replacesCurrent(g: *Gen, iter: *const Node, first: ?u32, body: *const Node) bool {
+        const id = first orelse return false;
+        if (iter.kind != .local or body.kind != .block) return false;
+        const b = body.kind.block;
+        if (b.value != null or b.stmts.len != 1 or b.stmts[0] != .assign) return false;
+        const a = b.stmts[0].assign;
+        if (a.op != null or a.target.kind != .index) return false;
+        const at = a.target.kind.index;
+        if (at.obj.kind != .local or at.obj.kind.local != iter.kind.local or
+            at.index.kind != .local or at.index.kind.local != id) return false;
+        const k = g.s.types.kind(iter.ty);
+        if (k != .vec or g.managed(k.vec)) return false;
+        var uses: Count = .{ .id = iter.kind.local };
+        walk(a.value, &uses);
+        return uses.n == 0;
     }
 
     fn statement(f: *Fun, s: tir.Stmt, stream: ?[]const u8) void {
@@ -1910,7 +2075,7 @@ const Fun = struct {
             .let_ => |l| {
                 const local = f.body.locals[l.local];
                 const name = f.cName(l.local);
-                f.line("{s} {s};", .{ g.cType(local.ty), name });
+                if (f.words == .plain) f.line("{s} {s};", .{ g.cType(local.ty), name });
                 f.line("{{", .{});
                 f.pushFrame();
                 const given = l.value.kind == .local and f.body.given == l.value.kind.local;
@@ -2056,6 +2221,7 @@ const Fun = struct {
                 const i = if (r.first != null and g.s.types.kind(r.iter.ty) != .map) f.cName(r.first.?) else f.temp();
                 var more: []const u8 = undefined;
                 var prefix = stream;
+                var refresh: ?[]const u8 = null;
                 if (g.pieces(r.iter)) |next| {
                     const args = r.iter.kind.call.args;
                     var from: []const u8 = "";
@@ -2101,15 +2267,19 @@ const Fun = struct {
                     if (r.second) |x| f.text[x] = g.fmt("{s}[{s}]", .{ g.cells(r.iter.ty, it.code), i });
                     more = g.fmt("{s} < {d}", .{ i, g.s.types.kind(r.iter.ty).array.len });
                 } else {
-                    var it = f.steady(r.iter, f.expr(r.iter), &.{r.body});
+                    const replace = r.invariants.len == 0 and replacesCurrent(g, r.iter, r.first, r.body);
+                    const ev = f.expr(r.iter);
+                    var it = if (replace) ev else f.steady(r.iter, ev, &.{r.body});
                     if (!it.cheap) it = f.alias(it);
-                    // The body does not change what it goes through.
+                    // The length of the iteration is fixed.
                     const len = f.temp();
                     f.line("int64_t {s} = {s}({s});", .{ len, if (g.s.types.kind(r.iter.ty) == .vec) "sq_vec_len" else "sq_map_len", it.code });
                     switch (g.s.types.kind(r.iter.ty)) {
                         .vec => |e| if (r.second) |x| {
                             const data = f.temp();
-                            f.line("{s} *{s} = sq_vec_data({s});", .{ g.cType(e), data, it.code });
+                            // An external snapshot can make the first store detach.
+                            const read = g.fmt("{s} *{s} = sq_vec_data({s});", .{ g.cType(e), data, it.code });
+                            if (replace) refresh = read else f.line("{s}", .{read});
                             f.text[x] = g.fmt("{s}[{s}]", .{ data, i });
                         },
                         .map => |m| {
@@ -2128,6 +2298,7 @@ const Fun = struct {
                     for (r.invariants) |v| f.contract(v, "an `invariant` is broken");
                     f.line("if (!({s})) break;", .{more});
                 }
+                if (refresh) |read| f.line("{s}", .{read});
                 f.loops.append(g.a, f.frames.items.len) catch oom();
                 f.pushFrame();
                 _ = f.expr(r.body);
@@ -3002,6 +3173,12 @@ const Fun = struct {
             return .{ .code = "0", .ty = .unit, .cheap = true };
         }
         const vals = f.externArgs(args, info.params, moves, false);
+        if ((f.words == .guarded or f.words == .unique) and std.mem.eql(u8, g.s.modules[info.module].name, "std/bytes")) {
+            if (args.len == 2) return f.result(n, g.fmt("sq_bytes_{s}({s}, {s})", .{ info.full_name, vals[0], vals[1] }));
+            const first = f.words == .guarded;
+            f.words = .unique;
+            return f.result(n, g.fmt("sq_bytes_{s}({s}, {s}, {s}, {})", .{ info.full_name, vals[0], vals[1], vals[2], first }));
+        }
         if (g.sliced(n)) |text| if (g.holder(text)) |r| if (!Mutates.check_(args[1].node, r) and !Mutates.check_(args[2].node, r)) {
             // Borrowed from the text, as an element is from its list.
             const to = if (n.open_end) g.fmt("sqx_str_len({s})", .{vals[0]}) else vals[2];

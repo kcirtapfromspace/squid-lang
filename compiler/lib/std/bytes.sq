@@ -166,11 +166,23 @@ pub fn read_u32_le(data: Vec(u8), at: i64) -> Option(u32) {
     .some(x.to_u32())
 }
 
+/// The 16 bits at `at`, little-endian. Like `data[at]` it stops the program when they are not all there.
+pub extern fn u16_le(data: Vec(u8), at: i64) -> u16 from "squid:site"
+
 /// The 32 bits at `at`, little-endian. Like `data[at]` it stops the program when they are not all there.
 pub extern fn u32_le(data: Vec(u8), at: i64) -> u32 from "squid:site"
 
 /// The 64 bits at `at`, little-endian. Like `data[at]` it stops the program when they are not all there.
 pub extern fn u64_le(data: Vec(u8), at: i64) -> u64 from "squid:site"
+
+/// Writes 16 bits over those at `at`, little-endian. Like `data[at] = x` it stops the program when they are not all there.
+pub extern fn set_u16_le(mut data: Vec(u8), at: i64, x: u16) !alloc from "squid:site"
+
+/// Writes 32 bits over those at `at`, little-endian. Like `data[at] = x` it stops the program when they are not all there.
+pub extern fn set_u32_le(mut data: Vec(u8), at: i64, x: u32) !alloc from "squid:site"
+
+/// Writes 64 bits over those at `at`, little-endian. Like `data[at] = x` it stops the program when they are not all there.
+pub extern fn set_u64_le(mut data: Vec(u8), at: i64, x: u64) !alloc from "squid:site"
 
 /// How many bytes from `a[i]` and `b[j]` on are equal, `max` at most. `a` and `b` may be the same vector.
 pub extern fn same(a: Vec(u8), i: i64, b: Vec(u8), j: i64, max: i64) -> i64 from "squid:site"
@@ -295,4 +307,27 @@ test "words" {
     assert_eq(u32_le(data, 6), 0xfff80706)
     assert_eq(u64_le(data, 2), 0xfff8070605040302)
     for at in 0..7 { assert_eq(.some(u32_le(data, at)), read_u32_le(data, at)) }
+    for at in 0..9 { assert_eq(.some(u16_le(data, at)), read_u16_le(data, at)) }
+}
+
+test "writing words" (a: Vec(u8), x: u64) {
+    let data = a
+    data.extend([1, 2, 3, 4, 5, 6, 7, 8])
+    for size in [2, 4, 8] {
+        // Up to the last place where they fit.
+        for at in 0..data.len() - size + 1 {
+            let ours = data
+            match size {
+                2 => set_u16_le(mut ours, at, (x & 0xffff).to_u16())
+                4 => set_u32_le(mut ours, at, (x & 0xffffffff).to_u32())
+                _ => set_u64_le(mut ours, at, x)
+            }
+            // Made byte by byte, as a copy would hide a write that others see.
+            let plain: Vec(u8) = []
+            for i in 0..data.len() { plain.push(if i >= at && i < at + size { (x >> (8 * (i - at)) & 0xff).to_u8() } else { if i < a.len() { a[i] } else { (i - a.len() + 1).to_u8() } }) }
+            assert_eq(ours, plain)
+        }
+    }
+    // Who else holds the bytes does not notice.
+    for i in 0..data.len() { assert_eq(data[i], if i < a.len() { a[i] } else { (i - a.len() + 1).to_u8() }) }
 }

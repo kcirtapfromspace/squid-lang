@@ -1,0 +1,10 @@
+import "std/bytes"
+
+fn main() !alloc {
+    let b: Vec(u8) = [0, 0, 0, 0]
+    bytes.set_u16_le(mut b, 0, 1)
+    bytes.set_u16_le(mut b, 2, 2)
+    b.truncate(3)
+    bytes.set_u16_le(mut b, 0, 3)
+    bytes.set_u16_le(mut b, 2, bytes.u16_le(b, 2))
+}
