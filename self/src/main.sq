@@ -30,7 +30,7 @@ import "./types"
 import "./wasm"
 import "./wyhash"
 
-const VERSION = "0.0.3-dev"
+const VERSION = "0.0.3"
 const USAGE = """
     squidc ${VERSION}: the Squid compiler
 

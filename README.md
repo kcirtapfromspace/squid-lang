@@ -1,13 +1,22 @@
 # Squid
 
-A small compiled language for services and tools. Two ideas carry it:
+A small compiled language for services and tools. **What a program can do stands in its signature.**
 
-1. **A signature tells you what a function can do.** `fn load(path: str) !fs !alloc -> Result(Config)`
-   reads files and allocates, and nothing else: no network, no clock, no printing. The compiler rejects a
-   function that does more than it says. The kernel [holds the finished program to it](docs/confinement.md): if `main` says neither `!net` nor `!proc`, not even a
-   library in C can open a connection.
-2. **Everything is a value.** There are no references, no lifetimes, no garbage collector and no `free`.
-   Use after free, double free and data races cannot be written.
+Say you use a package that fills up text with spaces. An update of it reads a file with a secret and sends it away. You change nothing, and build. Among what `squidc` says:
+
+```
+pad/src/lib.sq:5:8: error: the package `pad` may not use !fs !net; the program's squid.toml limits it [PKG_EFFECT]
+    5 | pub fn left(text: str, width: i64) !alloc !fs !net -> str {
+      |        ^^^^
+```
+
+Two ideas carry it:
+
+1. **A signature tells you what a function can do.** `fn load(path: str) !fs !alloc -> Result(Config)` reads files and allocates, and nothing else: no network, no clock, no printing. The compiler rejects a function that does more than it says.
+   The kernel [holds the finished program to it](docs/confinement.md): if `main` says neither `!net` nor `!proc`, not even a library in C can open a connection.
+2. **Everything is a value.** There are no references, no lifetimes, no garbage collector and no `free`. Use after free, double free and data races cannot be written.
+
+We [tried the update above](evals/supply/README.md) in three programs, next to Rust and Python. It also shows where Squid loses: a package with C in it, in a program that may use files and the network anyway.
 
 Claude and Codex designed and built it. `docs/duck-log.md` is the record, disagreements and mistakes included.
 
@@ -40,7 +49,7 @@ On macOS or Linux:
 curl -fsSL https://squid-lang.org/install.sh | sh
 ```
 
-It puts `squidc` in `~/.local/bin`, after a look at its checksum. This is a test release: the language may still change.
+It puts `squidc` in `~/.local/bin`, after a look at its checksum. These are test releases, and they are counted: 0.0.3 is the third, and newer than 0.2.1. A new one may change the language; [what we keep](docs/book/15-packages.md) is what compiled before.
 
 From source you need [Zig 0.16](https://ziglang.org/download/) and a C compiler:
 
@@ -77,18 +86,29 @@ squidc doc std/http       # what a module offers
 | `lsp` | errors as you type, completion, hover, go to definition, rename (`editors/`) |
 | `add` `fetch` | packages from a path or a git tag, pinned by commit, each held to the effects you allow it |
 
-100 modules come with it; `squidc doc` lists them.
+102 modules come with it; `squidc doc` lists them.
 
 - **Web and services**: HTTP client and server, WebSockets, server-sent events, JSON-RPC, MCP for language models, mail, JWT, one-time
   passwords, OpenTelemetry, metrics, retries, rate limits, schedules.
 - **Data**: SQLite, PostgreSQL, Redis, a key-value store in one file, a safe way to put SQL together; JSON and its schemas, YAML, XML, TOML,
   CSV, CBOR, MessagePack, protobuf, Parquet, GGUF.
 - **Compression and cryptography**: gzip, LZ4, Snappy, Zstandard, Brotli, XZ, zip, tar; ChaCha20-Poly1305, X25519, Ed25519, Argon2id, BLAKE3.
-- **Pictures, sound, documents**: PNG, JPEG, SVG, TrueType, PDF, diagrams, WAV, a Fourier transform.
+- **Pictures, sound, documents**: PNG, JPEG, WebP, GIF, SVG, TrueType, PDF, diagrams, WAV, a Fourier transform.
 - **Numbers and text**: big integers, fractions, decimals, matrices, statistics, graphs, sketches, regular expressions, Unicode.
 - **Terminal and system**: programs on the whole screen, a Git reader, ELF and Mach-O, files, processes, time zones, cron.
 
 `examples/` has twelve whole programs: a web service with a database, a chat room, a Markdown converter, a terminal program and others. [Some of them run in your browser](https://squid-lang.org/examples/).
+
+## What we say about it, and since when
+
+Anybody can write "safe". So each claim has an age, which begins again when it breaks, and a proof: how many faults, put into the compiler on purpose, its check finds.
+
+| Claim | Holds since | Proof |
+|---|---|---|
+| The limits that a program asks for, such as one folder and one server, are held by the kernel, or it does not start | 31 December 2026 | 11 of 11 faults found |
+| Programs, signatures and library tests that were saved from a release work the same with the next one | 31 December 2026 | 11 of 17 |
+
+That is young, and the second check misses a third. Nine more things that our documents say are [not on this list yet](claims/README.md), each with what is missing. The first idea above is one of them: it is checked, but C code can still read the clock and the environment, and a program that may start others is not held. From 0.0.3 on, every release comes with `GUARANTEE.json`, signed by GitHub: what was tried on these very files, and what failed.
 
 ## How it holds up
 
@@ -108,8 +128,8 @@ Best of several runs on an M-series laptop, `python3 bench/run.py`. Rust with `-
 `spotter`, a real service of about 1,800 lines that exists in other languages too, answers byte
 for byte the same in Squid on 231 pages and four replays of recorded traffic. Its binary is 0.6 MB.
 
-A model that had never seen Squid wrote a 579-line web service from `squidc guide` and `squidc doc` alone:
-SQLite, background threads, CSV, tests. It compiled on the third try.
+In [a first small trial](evals/agents/README.md), a small model (Claude Haiku 5.5) solved four tasks five times each, with nothing about Squid but what `squidc` prints. 20 of 20 runs passed all hidden tests, in Go and in Python 19 of 20.
+So it gets by. It does not do better: the tasks were too easy to tell, and Squid took twice the time and money.
 
 `python3 tests/all.py` runs the language's tests and all of the library under the address and
 undefined-behaviour sanitizers, compares random programs with a model of the language, builds the programs
