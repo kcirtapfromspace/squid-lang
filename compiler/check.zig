@@ -1156,8 +1156,22 @@ const Ctx = struct {
                     else => null,
                 };
             },
+            .call => {
+                const map = c.entryOf(e) orelse return null;
+                return s.types.kind(c.placeType(map).?).map.value;
+            },
             else => return null,
         }
+    }
+
+    /// The map in `m.entry(key, start)`, the one call that is a place: `m[key]` that makes the entry when the key is missing.
+    fn entryOf(c: *Ctx, e: *const ast.Expr) ?*const ast.Expr {
+        if (e.kind != .call or e.kind.call.callee.kind != .field) return null;
+        const f = e.kind.call.callee.kind.field;
+        if (!std.mem.eql(u8, f.name.text, "entry") or c.path(f.obj) != null) return null;
+        const ty = c.placeType(f.obj) orelse return null;
+        if (c.s.types.kind(ty) != .map or c.traitMethod(ty, f.name) != null) return null;
+        return f.obj;
     }
 
     fn place(c: *Ctx, e: *const ast.Expr) *const Node {
@@ -1198,6 +1212,22 @@ const Ctx = struct {
                 if (s.types.kind(obj.ty) != .array) c.alloc(e.span, "writing into a `Vec` or `HashMap`, which copies it when it is shared");
                 return c.indexOf(obj, x.index, e.span);
             },
+            .call => |k| {
+                const map = c.entryOf(e) orelse return c.fail("MUT_NOT_A_PLACE", e.span, "only a variable, a field or an element can be changed", .{});
+                const name = k.callee.kind.field.name;
+                const obj = c.place(map);
+                const id = s.core_methods.get("HashMap.entry").?;
+                s.use(.{ .span = name.span, .def = s.fns.items[id].decl.name.span, .what = .{ .fn_ = id } });
+                if (obj.ty == .err) {
+                    for (k.args) |a| _ = c.expr(a.expr, .hole);
+                    return obj;
+                }
+                // Checked as the call that it is; only what is made of it differs.
+                const n = c.callFn(id, obj, k.args, .hole, name.span, e.span);
+                if (n.kind != .call) return n;
+                const args = n.kind.call.args;
+                return c.node(n.ty, e.span, .{ .entry = .{ .obj = args[0].node, .key = args[1].node, .start = args[2].node } });
+            },
             else => return c.fail("MUT_NOT_A_PLACE", e.span, "only a variable, a field or an element can be changed", .{}),
         }
     }
@@ -1213,6 +1243,7 @@ const Ctx = struct {
             .local => |i| i,
             .field => |f| root(f.obj),
             .index => |x| root(x.obj),
+            .entry => |x| root(x.obj),
             else => null,
         };
     }
@@ -2230,7 +2261,9 @@ const Ctx = struct {
                     const o = obj_ast orelse return c.bad(span);
                     switch (o.kind) {
                         .ident, .field, .index => receiver = c.place(o),
-                        else => return c.fail("MUT_NOT_A_PLACE", o.span, "`{s}` changes its receiver, but this value would be thrown away; give it a name with `let` first", .{name.text}),
+                        else => if (c.entryOf(o) != null) {
+                            receiver = c.place(o);
+                        } else return c.fail("MUT_NOT_A_PLACE", o.span, "`{s}` changes its receiver, but this value would be thrown away; give it a name with `let` first", .{name.text}),
                     }
                     if (receiver.ty == .err) {
                         for (args) |a| _ = c.expr(a.expr, .hole);

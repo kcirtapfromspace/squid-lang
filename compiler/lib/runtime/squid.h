@@ -609,6 +609,7 @@ int64_t sq_map_get_or_zero(SqMap **mp, void *key, const SqType *k, const SqType 
 uint64_t sq_decimal_product(uint64_t m, int scale);
 void sq_map_insert(SqMap **m, void *key, void *value, const SqType *k, const SqType *v);
 void sq_map_replace(void *at, void *value, const SqType *v);
+void *sq_map_mut_or(SqMap **m, const void *key, void *start, const SqType *k, const SqType *v);
 void sq_map_own(SqMap **m, const SqType *k, const SqType *v);
 
 static inline int64_t sq_map_len(const SqMap *m) { return m ? m->len : 0; }

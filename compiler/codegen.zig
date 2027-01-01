@@ -1135,6 +1135,7 @@ fn root(n: *const Node) ?u32 {
         .local => |i| i,
         .field => |f| root(f.obj),
         .index => |x| root(x.obj),
+        .entry => |x| root(x.obj),
         .try_ => |t| root(t.value),
         else => null,
     };
@@ -1156,6 +1157,10 @@ const Mutates = struct {
         switch (n.kind) {
             .call => |c| m.args(c.args),
             .call_value => |c| m.args(c.args),
+            // Taking its address may add to the map.
+            .entry => |x| if (root(x.obj) == m.id) {
+                m.found = true;
+            },
             // Closures hold copies.
             .lambda => return false,
             else => {},
@@ -1399,6 +1404,7 @@ const Uses = struct {
             n = switch (n.kind) {
                 .field => |x| x.obj,
                 .index => |x| x.obj,
+                .entry => |x| x.obj,
                 else => return,
             };
         }
@@ -1756,6 +1762,8 @@ const Fun = struct {
         field: struct { obj: *const Place, index: u32 },
         elem: struct { obj: *const Place, index: Val, elem: Type, span: ast.Span, seen: ?Seen },
         entry: struct { obj: *const Place, key: Val, k: Type, v: Type, span: ast.Span },
+        /// `m.entry(key, start)`: the entry is made when the address is taken. Until then `start` is ours.
+        made: struct { obj: *const Place, key: Val, start: Val, k: Type, v: Type },
         /// An element of an array. `at` checks the index.
         slot: struct { obj: *const Place, at: []const u8, array: Type },
         cell: []const u8,
@@ -1783,6 +1791,13 @@ const Fun = struct {
                     },
                     else => unreachable,
                 }
+            },
+            .entry => |x| blk: {
+                const obj = f.prepare(x.obj, later);
+                const m = f.g.s.types.kind(x.obj.ty).map;
+                const k = f.expr(x.key);
+                const own_key = if (x.key.kind == .str) f.owned(m.key, k.code) else f.keep(k);
+                break :blk .{ .made = .{ .obj = obj, .key = own_key, .start = f.keep(f.expr(x.start)), .k = m.key, .v = m.value } };
             },
             .cell => |x| .{ .cell = f.expr(x).code },
             else => unreachable,
@@ -1825,6 +1840,13 @@ const Fun = struct {
                 const v = f.address(x.obj, .unit);
                 const t = f.temp();
                 f.line("{s} *{s} = sq_map_mut({s}, &{s}, {s}, {s}, {s});", .{ f.g.cType(x.v), t, v, x.key.code, f.g.desc(x.k), f.g.desc(x.v), f.site(x.span) });
+                return t;
+            },
+            .made => |x| {
+                const v = f.address(x.obj, .unit);
+                const t = f.temp();
+                // The map takes `start` over, or drops it.
+                f.line("{s} *{s} = sq_map_mut_or({s}, &{s}, &{s}, {s}, {s});", .{ f.g.cType(x.v), t, v, x.key.code, f.take(x.start), f.g.desc(x.k), f.g.desc(x.v) });
                 return t;
             },
             .slot => |x| {
@@ -2289,6 +2311,8 @@ const Fun = struct {
                 return plain(n.ty, g.fmt("{s}.f{d}", .{ o.code, x.index }));
             },
             .cell => |x| return plain(n.ty, g.fmt("(*({s} *)((SqMutex *){s}.f0)->value)", .{ g.cType(n.ty), f.expr(x).code })),
+            // The checker makes it only where something is changed, and that goes by `prepare`. Read, it is what lies there.
+            .entry => return plain(n.ty, g.fmt("(*{s})", .{f.address(f.prepare(n, &.{}), n.ty)})),
             .index => |x| {
                 if (f.seenAs(x.obj)) |l| if (l.row) |r| {
                     const outer = f.site(x.obj.span);

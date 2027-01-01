@@ -1208,8 +1208,26 @@ fn Ctx.place_type(mut self, e: tree.Expr) !alloc -> Option(i64) {
             .map(_, v) => .some(v)
             _ => .none
         }
+        .call(_, _, _) => {
+            let map = self.entry_of(e)?
+            match self.s.types.kind(self.place_type(map)?) {
+                .map(_, v) => .some(v)
+                _ => .none
+            }
+        }
         _ => .none
     }
+}
+
+/// The map in `m.entry(key, start)`, the one call that is a place: `m[key]` that makes the entry when the key is missing.
+fn Ctx.entry_of(mut self, e: tree.Expr) !alloc -> Option(tree.Expr) {
+    let .call(callee, _, _) = e.kind else { return .none }
+    let .field(o, name) = callee.kind else { return .none }
+    if name.text != "entry" || self.path(o).is_some() { return .none }
+    let ty = self.place_type(o)?
+    let is_map = match self.s.types.kind(ty) { .map(_, _) => true, _ => false }
+    if !is_map || self.trait_method(ty, name).is_some() { return .none }
+    .some(o)
 }
 
 fn Ctx.place(mut self, e: tree.Expr) !alloc !panic -> tir.Node {
@@ -1251,6 +1269,21 @@ fn Ctx.place(mut self, e: tree.Expr) !alloc !panic -> tir.Node {
             if let .array(_, _) = self.s.types.kind(obj.ty) {} else { self.alloc(e.span, "writing into a `Vec` or `HashMap`, which copies it when it is shared") }
             self.index_of(obj, i, e.span)
         }
+        .call(callee, args, _) => {
+            let .some(map) = self.entry_of(e) else { return self.fail("MUT_NOT_A_PLACE", e.span, "only a variable, a field or an element can be changed") }
+            let .field(_, name) = callee.kind else { return bad(e.span) }
+            let obj = self.place(map)
+            let id = self.s.core_methods["HashMap.entry"]
+            self.s.use_sym(name.span, .func(id))
+            if obj.ty == ERR {
+                self.look_at(args, HOLE)
+                return obj
+            }
+            // Checked as the call that it is; only what is made of it differs.
+            let n = self.call_fn(id, .some(obj), args, HOLE, name.span, e.span)
+            let .call(_, out) = n.kind else { return n }
+            node(n.ty, e.span, .entry(out[0].node, out[1].node, out[2].node))
+        }
         _ => self.fail("MUT_NOT_A_PLACE", e.span, "only a variable, a field or an element can be changed")
     }
 }
@@ -1261,6 +1294,7 @@ fn root(n: tir.Node) -> Option(i64) {
         .local(i) => .some(i)
         .field(o, _) => root(o)
         .index(o, _) => root(o)
+        .entry(o, _, _) => root(o)
         _ => .none
     }
 }
@@ -2274,7 +2308,7 @@ fn Ctx.method_call(mut self, obj: tir.Node, from: Option(tree.Expr), name: tree.
             let .some(o) = from else { return bad(span) }
             let is_place = match o.kind {
                 .ident(_) | .field(_, _) | .index(_, _) => true
-                _ => false
+                _ => self.entry_of(o).is_some()
             }
             if !is_place { return self.fail("MUT_NOT_A_PLACE", o.span, "`${name.text}` changes its receiver, but this value would be thrown away; give it a name with `let` first") }
             let receiver = self.place(o)

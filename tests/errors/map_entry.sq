@@ -1,0 +1,45 @@
+// `m.entry(key, start)` is a place only on a map that may be changed, and it is the one call that is a place.
+struct Book { n: i64 }
+
+fn Book.entry(self, key: i64, start: i64) -> i64 { self.n + key + start }
+fn make() -> HashMap(i64, i64) { HashMap.new() }
+fn both(mut a: i64, mut b: i64) { a = b }
+fn one(mut a: i64, m: HashMap(i64, i64)) { a = m.len() }
+fn whole(mut a: i64, mut m: HashMap(i64, i64)) !alloc { m[a] = a }
+
+fn read_only(m: HashMap(i64, i64)) !alloc -> i64 {
+    m.entry(1, 0) += 1 //~ MUT_PARAM
+    m.entry(2, 0) //~ MUT_PARAM
+}
+
+fn quiet(mut m: HashMap(i64, i64)) { //~ EFF_MISSING
+    m.entry(1, 0) += 1
+}
+
+fn asks(mut m: HashMap(i64, i64)) !alloc
+    requires m.entry(1, 0) == 0 //~ CTR_EFFECT
+{
+    m[1] = 1
+}
+
+fn main() !io !alloc {
+    let m: HashMap(i64, i64) = HashMap.new()
+    let f = || {
+        m.entry(1, 0) += 1 //~ MUT_CAPTURED
+    }
+    f()
+    let maps = [m]
+    for x in maps { x.entry(1, 0) += 1 } //~ MUT_BINDING
+    make().entry(1, 0) += 1 //~ MUT_NOT_A_PLACE
+    both(mut m.entry(1, 0), mut m.entry(2, 0)) //~ MUT_TWICE
+    whole(mut m.entry(1, 0), mut m) //~ MUT_TWICE
+    one(mut m.entry(1, 0), m)
+    m.entry("a", 0) += 1 //~ TYP_MISMATCH
+    m.entry(1, "a") += 1 //~ TYP_MISMATCH
+    m.entry(1) += 1 //~ TYP_ARITY
+    m.entry(1, 0).push(1) //~ NAM_UNKNOWN_METHOD
+    m.get(1) += 1 //~ MUT_NOT_A_PLACE
+    let b = Book { n: 1 }
+    b.entry(1, 0) += 1 //~ MUT_NOT_A_PLACE
+    print("${m} ${b.entry(1, 0)}")
+}

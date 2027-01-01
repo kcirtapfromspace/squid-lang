@@ -62,6 +62,8 @@ pub enum Kind {
     field(Node, i64)
     /// An element of a `Vec`, or the value of a key that must be in a `HashMap`.
     index(Node, Node)
+    /// `m.entry(key, start)` where it is changed: as `index`, but a missing key gets `start` first.
+    entry(Node, Node, Node)
     /// What a `Mutex` guards. Only `std/task` can write this.
     cell(Node)
     /// instance, arguments
@@ -139,6 +141,7 @@ pub fn Node.parts(self) !alloc -> Vec(Node) {
         .convert(x, _) => [x]
         .attempt(x, _) => [x]
         .index(a, b) => [a, b]
+        .entry(a, b, c) => [a, b, c]
         .binary(_, a, b) => [a, b]
         .both(a, b) => [a, b]
         .either(a, b) => [a, b]

@@ -1352,6 +1352,7 @@ fn root(n: tir.Node) -> Option(i64) {
         .local(i) => .some(i)
         .field(obj, _) => root(obj)
         .index(obj, _) => root(obj)
+        .entry(obj, _, _) => root(obj)
         .attempt(x, _) => root(x)
         _ => .none
     }
@@ -1390,6 +1391,8 @@ fn mutates(n: tir.Node, id: i64) -> bool {
         .convert(x, _) => mutates(x, id)
         .attempt(x, _) => mutates(x, id)
         .index(a, b) => mutates(a, id) || mutates(b, id)
+        // Taking its address may add to the map.
+        .entry(a, b, c) => root(a) == .some(id) || mutates(a, id) || mutates(b, id) || mutates(c, id)
         .binary(_, a, b) => mutates(a, id) || mutates(b, id)
         .both(a, b) => mutates(a, id) || mutates(b, id)
         .either(a, b) => mutates(a, id) || mutates(b, id)
@@ -1509,6 +1512,7 @@ fn count_uses(n: tir.Node, id: i64) -> i64 {
         .convert(x, _) => count_uses(x, id)
         .attempt(x, _) => count_uses(x, id)
         .index(a, b) => count_uses(a, id) + count_uses(b, id)
+        .entry(a, b, c) => count_uses(a, id) + count_uses(b, id) + count_uses(c, id)
         .binary(_, a, b) => count_uses(a, id) + count_uses(b, id)
         .both(a, b) => count_uses(a, id) + count_uses(b, id)
         .either(a, b) => count_uses(a, id) + count_uses(b, id)
@@ -1825,6 +1829,7 @@ fn Uses.assigned(mut self, g: Gen, target: tir.Node) !alloc {
         match n.kind {
             .field(x, _) => { n = x }
             .index(x, _) => { n = x }
+            .entry(x, _, _) => { n = x }
             _ => return
         }
     }
@@ -1874,6 +1879,8 @@ enum Place {
     field(Place, i64)
     elem(Place, Val, i64, tree.Span, Option(Seen))
     entry(Place, Val, i64, i64, tree.Span)
+    /// `m.entry(key, start)`: the entry is made when the address is taken. Until then `start` is ours.
+    made(Place, Val, Val, i64, i64)
     /// An element of an array: what holds it, the index with its check, the array's type.
     slot(Place, str, i64)
     cell(str)
@@ -2404,6 +2411,15 @@ fn Fun.prepare(mut self, mut g: Gen, n: tir.Node) !alloc !panic -> Place {
                 _ => panic("unexpected index target")
             }
         }
+        .entry(obj, key, start) => {
+            let p = self.prepare(mut g, obj)
+            let .map(k, v) = g.s.types.kind(obj.ty) else { panic("unexpected entry target") }
+            let kv = self.expr(mut g, key)
+            let is_str = match key.kind { .text(_) => true, _ => false }
+            let own_key = if is_str { self.owned(mut g, k, kv.code) } else { self.keep(mut g, kv) }
+            let sv = self.expr(mut g, start)
+            .made(p, own_key, self.keep(mut g, sv), k, v)
+        }
         .cell(x) => .cell(self.expr(mut g, x).code)
         _ => panic("unexpected place")
     }
@@ -2468,6 +2484,17 @@ fn Fun.address(mut self, mut g: Gen, p: Place, ty: i64) !alloc !panic -> str {
             let vd = g.desc(v)
             let st = self.site(mut g, span)
             self.line(g, "${vc} *${t} = sq_map_mut(${mv}, &${key.code}, ${kd}, ${vd}, ${st});")
+            t
+        }
+        .made(obj, key, start, k, v) => {
+            let mv = self.address(mut g, obj, types.UNIT)
+            let t = self.temp()
+            let vc = g.c_type(v)
+            // The map takes `start` over, or drops it.
+            let given = self.take(mut g, start)
+            let kd = g.desc(k)
+            let vd = g.desc(v)
+            self.line(g, "${vc} *${t} = sq_map_mut_or(${mv}, &${key.code}, &${given}, ${kd}, ${vd});")
             t
         }
         .slot(obj, at, array) => {
@@ -3057,6 +3084,12 @@ fn Fun.expr_of(mut self, mut g: Gen, n: tir.Node) !alloc !panic -> Val {
             let c = g.c_type(n.ty)
             let v = self.expr(mut g, x)
             plain(n.ty, "(*(${c} *)((SqMutex *)${v.code}.f0)->value)")
+        }
+        // The checker makes it only where something is changed, and that goes by `prepare`. Read, it is what lies there.
+        .entry(_, _, _) => {
+            let p = self.prepare(mut g, n)
+            let at = self.address(mut g, p, n.ty)
+            plain(n.ty, "(*${at})")
         }
         .index(obj, index) => {
             if let .some(l) = self.seen_as(obj) && let .some(r) = l.row {

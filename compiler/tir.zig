@@ -81,6 +81,8 @@ pub const Node = struct {
         field: struct { obj: *const Node, index: u32 },
         /// An element of a `Vec`, or the value of a key that must be in a `HashMap`.
         index: struct { obj: *const Node, index: *const Node },
+        /// `m.entry(key, start)` where it is changed: as `index`, but a missing key gets `start` first.
+        entry: struct { obj: *const Node, key: *const Node, start: *const Node },
         /// What a `Mutex` guards. Only `std/task` can write this.
         cell: *const Node,
         call: struct { inst: u32, args: []const Arg },
@@ -153,6 +155,11 @@ pub fn walk(n: *const Node, ctx: anytype) void {
         .index => |x| {
             walk(x.obj, ctx);
             walk(x.index, ctx);
+        },
+        .entry => |x| {
+            walk(x.obj, ctx);
+            walk(x.key, ctx);
+            walk(x.start, ctx);
         },
         .cell, .neg, .not, .bit_not, .repeat => |x| walk(x, ctx),
         .call => |c| for (c.args) |a| walk(a.node, ctx),

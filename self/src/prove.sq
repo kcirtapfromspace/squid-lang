@@ -584,6 +584,13 @@ pub fn Walk.expr(mut self, n: tir.Node) !alloc !panic -> i64 {
             let b = self.expr(i)
             self.look(a, b, xs.ty, n)
         }
+        .entry(_, _, _) => {
+            // The checker makes it only where something is changed. Read, it has still made the entry.
+            let p = self.place(n)
+            let v = self.read(p)
+            self.write(p, v)
+            v
+        }
         .call(id, args) => self.call(n, id, args)
         .call_value(f, args) => self.call_value(n, f, args)
         .fn_ref(id) => {
@@ -1011,6 +1018,8 @@ enum Place {
     item(Place, i64, i64, tree.Span)
     /// map, key
     entry(Place, i64, i64, tree.Span)
+    /// `m.entry(key, start)`: map, key. The key is there once it is read or written.
+    made(Place, i64, i64)
     /// What a lock guards, and what else has no name here.
     elsewhere(i64)
 }
@@ -1023,6 +1032,12 @@ fn Walk.place(mut self, n: tir.Node) !alloc !panic -> Place {
             let p = self.place(x)
             let k = self.expr(i)
             if self.s.elem_of(x.ty).is_some() { .item(p, k, x.ty, n.span) } else { .entry(p, k, n.ty, n.span) }
+        }
+        .entry(x, key, start) => {
+            let p = self.place(x)
+            let k = self.expr(key)
+            let _ = self.expr(start)
+            .made(p, k, n.ty)
         }
         .cell(x) => {
             let _ = self.expr(x)
@@ -1055,6 +1070,11 @@ fn Walk.read(mut self, p: Place) !alloc -> i64 {
             self.check(self.has(m, k), span, "the key may be missing", false)
             self.nothing(ty)
         }
+        .made(q, _, ty) => {
+            // What lies there is the old value or `start`: not known. The write that follows says what became of the map.
+            let _ = self.read(q)
+            self.nothing(ty)
+        }
         .elsewhere(ty) => self.nothing(ty)
     }
 }
@@ -1083,6 +1103,11 @@ fn Walk.write(mut self, p: Place, v: i64) !alloc {
             self.write(q, new)
         }
         .entry(q, k, _, _) => {
+            let new = self.t.unknown("…", .other)
+            self.write(q, new)
+            self.fact(self.has(new, k))
+        }
+        .made(q, k, _) => {
             let new = self.t.unknown("…", .other)
             self.write(q, new)
             self.fact(self.has(new, k))
@@ -1498,6 +1523,10 @@ fn spot(n: tir.Node) !alloc -> Option(Spot) {
             .some(s)
         }
         .index(x, _) => {
+            let s = spot(x)?
+            .some(s)
+        }
+        .entry(x, _, _) => {
             let s = spot(x)?
             .some(s)
         }
@@ -2186,6 +2215,12 @@ fn Walk.known_call(mut self, n: tir.Node, info: sema.Fn, args: Vec(tir.Arg), val
             let _ = self.gives(places, v)
             self.fact(self.has(v, vals[1]))
             return self.nothing(types.UNIT)
+        }
+        "HashMap.entry" => {
+            let v = self.t.unknown("…", .other)
+            let _ = self.gives(places, v)
+            self.fact(self.has(v, vals[1]))
+            return self.nothing(n.ty)
         }
         "panic" | "panic_above" => {
             self.panics(n.span)

@@ -1,0 +1,37 @@
+{"a": 3, "b": 2, "c": 1}
+{"red": Team { members: ["ann"], scores: {"ann": [3, 5], "bob": [1]} }, "blue": Team { members: [], scores: {"ann": [4]} }}
+45 {0: Bucket { tokens: 1, last: 18 }, 1: Bucket { tokens: 1, last: 19 }, 2: Bucket { tokens: 1, last: 17 }, 7: Bucket { tokens: 16, last: 0 }}
+100 1 5 Bucket { tokens: 3, last: 0 }
+{1: "one!", 2: "zwei", 3: "three 2 not yet"}
+10
+21
+29
+{"x": 20, "y": 21, "z": 29, "w": 3}
+8 6 12 {"x": 20, "y": 21, "z": 29, "w": 3, "u": 7, "v": 8, "t": 5}
+{"t": 5, "y": 21, "z": 29, "w": 3, "u": 7, "v": 8, "x": 101, "new": 2, "same": 6}
+2 1
+1
+3
+4
+{"a": [0, 2, 1, 3, 0, 2, 1, 3, 3], "b": [7, 1, 1], "c": [0, 2, 1, 3, 3]}
+[1, 2, 3] [1, 2, 3, 4, 5] [1, 2, 3] [2, 4, 6, 3, 5, 7] .some([8, 9])
+6 9 false 7 10 [-2]
+["a", "b", "c", "d", "e", "f", "g", "aa", "bb", "cc", "dd", "ee", "ff", "gg"] {"low": 18, "high": 15}
+{"low": 18, "high": 15, "sum": 0}
+{"x": 2, "y": 1}
+3 -1 false
+[6, 6, 6]
+8 wwww 1 wwwww 9
+{Point { x: 0, y: 0 }: ["0", "4"], Point { x: 1, y: 0 }: ["1", "3"], Point { x: 0, y: 1 }: ["2"], Point { x: 1, y: 1 }: ["5"]}
+{"a": "b", "b": "1", "1": "2", "2": "3", "z": "y", "y": "ww"}
+Tree { name: "root", kids: {"a": Tree { name: "first", kids: {"d": Tree { name: "leaf?", kids: {} }} }, "b": Tree { name: "root", kids: {"a": Tree { name: "first", kids: {} }, "c": Tree { name: "root!", kids: {"a": Tree { name: "first", kids: {} }} }} }} }
+Book { counts: {"to": 2, "be": 2, "or": 1, "not": 1}, shelves: [{2: ["to", "or", "to"]}, {2: ["be", "be"], 3: ["not"]}] }
+{0: 2, 1: 3, 4: 3, 2: 2} 4
+.err("2 is even") .err("2 is even") .err("6 is even") {"p": [0, 1], "r": [0, 5]}
+11 -1 21 {"in": 21}
+1009 6302295 [153, 95, 703, 859] [994, 996, 998] 0 11311
+.none
+102
+tests/run/map_entry.sq:239:11: trap: the key is not in the map: "missing"
+  in main
+exit 134

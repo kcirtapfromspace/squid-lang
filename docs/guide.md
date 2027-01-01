@@ -250,9 +250,13 @@ xs.find(f) xs.sort() xs.sort_by_key(|x| x.n) xs.sort_by(|a, b| a.n > b.n) xs.rev
 Vec.filled(n, 0)
 let m: HashMap(str, i64) = HashMap.new()
 m[k] = v    m.get(k) ?? 0    m[k] += 1 (k must be there)    m.contains(k)    m.remove(k)    m.keys()
+m.entry(k, 0) += 1    m.entry(k, []).push(x)    m.entry(team, Team {}).members.push(who)
 ```
 
 `map`, `filter` and `join` give new values; `sort`, `push` and the like change the variable.
+`m.entry(k, start)` is `m[k]` for a key that may be missing: the key gets `start` first, and the key is looked for
+once. It may grow the map, so it says `!alloc`. Read as a value it gives a copy and still makes the entry;
+`m.get(k) ?? start` does not.
 
 ## Files and packages
 

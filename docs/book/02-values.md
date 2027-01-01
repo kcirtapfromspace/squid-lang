@@ -106,24 +106,34 @@ returns an `Option`. A list slice `xs[a..b]` copies that subrange into a new `Ve
 `m[k] = v` inserts or replaces, `m.get(k)` returns an `Option`, and `m[k]` or `m[k] += 1` traps if `k` is missing. A
 map keeps keys in insertion order until `m.remove(k)` removes one, moving the last key into that slot.
 
+Often the key may or may not be there yet: a word is counted for the first time, a list gets its first element.
+`m.entry(k, start)` is `m[k]` for that case. A missing key is put into the map with `start`, and then the entry is
+changed like any other place. The key is looked for once.
+
 ```squid
 fn main() !io !alloc {
     let log = "WARN ERROR WARN INFO ERROR WARN"
     let counts: HashMap(str, i64) = HashMap.new()
-    for word in log.words() {
-        counts[word] = (counts.get(word) ?? 0) + 1
+    let lines: HashMap(str, Vec(i64)) = HashMap.new()
+    for i, word in log.words() {
+        counts.entry(word, 0) += 1
+        lines.entry(word, []).push(i + 1)
     }
     for level, n in counts {
-        print("${level}: ${n}")
+        print("${level}: ${n} ${lines[level]}")
     }
 }
 ```
 
 ```output
-WARN: 3
-ERROR: 2
-INFO: 1
+WARN: 3 [1, 3, 6]
+ERROR: 2 [2, 5]
+INFO: 1 [4]
 ```
+
+`start` is worked out whether the key is there or not. Read as a value, `m.entry(k, start)` gives a copy of what
+is there and still makes the entry, so the map must be one that you may change. To look without changing the map,
+write `m.get(k) ?? start`.
 
 ## Copies and why there are no references
 

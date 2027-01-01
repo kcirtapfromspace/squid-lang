@@ -1,0 +1,240 @@
+// `m.entry(key, start)` is `m[key]` that makes the entry where `m[key]` would stop the program.
+// Where it is changed it is a place: the key and `start` are worked out in reading order, and the entry is made when
+// the address is taken, after the right side and the other arguments. Read as a value it makes the entry at once.
+struct Team { members: Vec(str) = [], scores: HashMap(str, Vec(i64)) = HashMap.new() }
+struct Bucket { tokens: i64, last: i64 }
+struct Wide { a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64, i: i64, name: str }
+struct Point { x: i64, y: i64 }
+struct Tree { name: str, kids: HashMap(str, Tree) = HashMap.new() }
+struct Book { counts: HashMap(str, i64) = HashMap.new(), shelves: Vec(HashMap(i64, Vec(str))) = [] }
+
+fn spend(mut b: Bucket, now: i64, cost: i64) -> i64 {
+    b.tokens += (now - b.last) / 8
+    b.last = now
+    if b.tokens < cost { return 0 }
+    b.tokens -= cost
+    cost
+}
+
+fn Bucket.refill(mut self: Bucket) { self.tokens = 16 }
+
+fn add(mut n: i64, by: i64) -> i64 {
+    n += by
+    n
+}
+
+fn add_after(by: i64, mut n: i64) -> i64 {
+    n += by
+    n
+}
+
+fn grow(mut xs: Vec(i64), seen: HashMap(str, Vec(i64))) !alloc -> i64 {
+    xs.push(seen.len())
+    for _, v in seen { xs.push(v.len()) }
+    xs.len()
+}
+
+fn widen(mut w: Wide, other: Wide, n: i64) !alloc {
+    w.a += other.a + n
+    w.name += other.name
+}
+
+fn swap(mut a: i64, mut b: i64) {
+    let t = a
+    a = b
+    b = t
+}
+
+fn bump<K: Hash>(mut m: HashMap(K, i64), k: K) !alloc { m.entry(k, 0) += 1 }
+
+fn Book.note(mut self, word: str, shelf: i64) !alloc {
+    self.counts.entry(word, 0) += 1
+    while self.shelves.len() <= shelf { self.shelves.push(HashMap.new()) }
+    self.shelves[shelf].entry(word.len(), []).push(word)
+}
+
+fn odd(n: i64) !alloc -> Result(i64, str) { if n % 2 == 1 { .ok(n) } else { .err("${n} is even") } }
+
+fn careful(mut m: HashMap(str, Vec(i64)), k: str, n: i64) !alloc -> Result(i64, str) {
+    m.entry(k, [0]).push(odd(n)?)
+    m.entry("${k}!", [n]) = [odd(n + 2)?, odd(n + 1)?]
+    .ok(m.len())
+}
+
+fn leave(mut m: HashMap(str, i64), k: str) !alloc -> i64 {
+    m.entry(k, 1) += {
+        if k == "out" { return -1 }
+        10
+    }
+    m[k]
+}
+
+fn main() !io !alloc {
+    // A counter.
+    let counts: HashMap(str, i64) = HashMap.new()
+    for w in "a b a c b a".split(" ") { counts.entry(w, 0) += 1 }
+    print(counts)
+
+    // A place in what may be new.
+    let teams: HashMap(str, Team) = HashMap.new()
+    let who = "ann"
+    teams.entry("red", Team {}).members.push(who)
+    teams.entry("red", Team {}).scores.entry(who, []).push(3)
+    teams.entry("blue", Team {}).scores.entry(who, []).push(4)
+    teams.entry("red", Team {}).scores.entry(who, []).push(5)
+    teams.entry("red", Team {}).scores["bob"] = [1]
+    print(teams)
+
+    // A value that is read, changed and left where it is.
+    let clients: HashMap(i64, Bucket) = HashMap.new()
+    let total = 0
+    for now in 0..20 { total += spend(mut clients.entry(now % 3, Bucket { tokens: 16, last: now }), now, 5) }
+    clients.entry(7, Bucket { tokens: 0, last: 0 }).refill()
+    print("${total} ${clients}")
+
+    // Read as a value: a copy, and the entry is there.
+    let copy = clients.entry(9, Bucket { tokens: 1, last: 2 })
+    copy.tokens = 100
+    print("${copy.tokens} ${clients.entry(9, Bucket { tokens: 0, last: 0 }).tokens} ${clients.len()} ${clients.entry(11, Bucket { tokens: 3, last: 0 })}")
+
+    // Text, and plain `=`.
+    let names: HashMap(i64, str) = HashMap.new()
+    names.entry(1, "") += "one"
+    names.entry(1, "") += "!"
+    names.entry(2, "two") = "zwei"
+    names.entry(3, "three") += " ${names.len()} ${names.get(3) ?? "not yet"}"
+    print(names)
+
+    // Next to a read of the same map, on either side: the other arguments see the map as it was, the right side too.
+    let m: HashMap(str, i64) = HashMap.new()
+    print(add(mut m.entry("x", 10), m.len()))
+    print(add_after(m.len(), mut m.entry("y", 20)))
+    print(add(mut m.entry("z", 30), m.get("z") ?? -1))
+    m.entry("w", 0) += m.len()
+    m.entry("x", 0) += m["x"]
+    print(m)
+    // A value read makes the entry where it stands.
+    print("${add(mut m.entry("v", 1), m.entry("u", 7))} ${m.len()} ${m.entry("t", 5) + m.len()} ${m}")
+    // The right side may take the key away or put it there.
+    m.entry("x", 100) += {
+        let _ = m.remove("x")
+        1
+    }
+    m.entry("new", 100) += {
+        m["new"] = 1
+        1
+    }
+    m.entry("same", 0) = m.entry("same", 5) + 1
+    print(m)
+    swap(mut m.entry("left", 1), mut counts.entry("right", 2))
+    print("${m["left"]} ${counts["right"]}")
+
+    // A list as the value, with the whole map given by value beside it: the map is copied before it is written.
+    let lists: HashMap(str, Vec(i64)) = HashMap.new()
+    print(grow(mut lists.entry("a", []), lists))
+    print(grow(mut lists.entry("b", [7]), lists))
+    print(grow(mut lists.entry("a", [9]), lists))
+    lists.entry("c", lists["a"]).push(lists["b"].len())
+    lists.entry("a", []).extend(lists["c"])
+    print(lists)
+    let shared = [1, 2, 3]
+    lists.entry("d", shared).push(4)
+    lists.entry("d", shared).push(5)
+    for x in lists.entry("e", shared) { lists.entry("f", []).push(x * 2) }
+    // The loop goes over the list as it was, and so does `match`.
+    for x in lists.entry("f", []) { lists.entry("f", []).push(x + 1) }
+    match lists.entry("h", [8]) {
+        [x] => lists.entry("h", []).push(x + lists["h"].len())
+        _ => {}
+    }
+    print("${shared} ${lists["d"]} ${lists["e"]} ${lists["f"]} ${lists.remove("h")}")
+
+    // Another holder of the map sees none of it.
+    let before = lists
+    lists.entry("a", []).push(-1)
+    lists.entry("g", []).push(-2)
+    print("${before.len()} ${before["a"].len()} ${before.contains("g")} ${lists.len()} ${lists["a"].len()} ${lists["g"]}")
+
+    // In a loop over the map: the loop goes over the map as it was.
+    let sizes: HashMap(str, i64) = HashMap.new()
+    for k, v in lists {
+        lists.entry("${k}${k}", []).push(v.len())
+        sizes.entry(if k < "d" { "low" } else { "high" }, 0) += v.len()
+    }
+    print("${lists.keys()} ${sizes}")
+    for k in sizes.keys() { sizes.entry(k, 0) += sizes.entry("sum", 0) }
+    print(sizes)
+
+    // In closures: a map of their own, and one that they are lent.
+    let tally = |words: Vec(str)| {
+        let seen: HashMap(str, i64) = HashMap.new()
+        for w in words { seen.entry(w, 0) += 1 }
+        seen
+    }
+    print(tally(["x", "y", "x"]))
+    let lend = |mut into: HashMap(str, i64), w: str| { into.entry(w, 0) += counts.get(w) ?? -1 }
+    lend(mut m, "a")
+    lend(mut m, "nobody")
+    print("${m["a"]} ${m["nobody"]} ${counts.contains("nobody")}")
+    print(["p", "q", "p"].map(|w| {
+        let mine = counts
+        mine.entry(w, 0) += 1
+        mine.entry(w, 0) + mine.len()
+    }))
+
+    // Wide values, by address and as a copy.
+    let wides: HashMap(i64, Wide) = HashMap.new()
+    let w0 = Wide { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, i: 9, name: "w" }
+    widen(mut wides.entry(1, w0), wides.entry(2, w0), wides.len())
+    widen(mut wides.entry(1, w0), wides[1], wides.len())
+    wides.entry(3, w0).name += wides.entry(1, w0).name
+    print("${wides[1].a} ${wides[1].name} ${wides[2].a} ${wides[3].name} ${wides.entry(4, w0).i}")
+
+    // Keys: a struct, text that is made on the way, one that is read from the map itself.
+    let grid: HashMap(Point, Vec(str)) = HashMap.new()
+    for i in 0..6 { grid.entry(Point { x: i % 2, y: i % 3 / 2 }, []).push("${i}") }
+    print(grid)
+    let chain: HashMap(str, str) = HashMap.new()
+    chain["a"] = "b"
+    for _ in 0..3 { chain.entry(chain[chain.keys().last() ?? "a"], "") += "${chain.len()}" }
+    chain.entry(chain.entry("z", "y"), "x") += chain.entry("y", "w")
+    print(chain)
+
+    // `start` may hold the map.
+    let tree = Tree { name: "root" }
+    tree.kids.entry("a", tree).name = "first"
+    tree.kids.entry("b", tree).kids.entry("c", tree).name += "!"
+    tree.kids.entry("a", tree).kids.entry("d", Tree { name: "leaf" }).name += "?"
+    print(tree)
+
+    // Through `self`, in a list, in a function that can be anything.
+    let book = Book {}
+    for i, w in "to be or not to be".split(" ") { book.note(w, i % 2) }
+    print(book)
+    let ids: HashMap(i64, i64) = HashMap.new()
+    for i in 0..10 { bump(mut ids, i * i % 7) }
+    bump(mut counts, "a")
+    print("${ids} ${counts["a"]}")
+
+    // It leaves before the entry is made: then there is none.
+    let kept: HashMap(str, Vec(i64)) = HashMap.new()
+    print("${careful(mut kept, "p", 1)} ${careful(mut kept, "q", 2)} ${careful(mut kept, "r", 5)} ${kept}")
+    let outs: HashMap(str, i64) = HashMap.new()
+    print("${leave(mut outs, "in")} ${leave(mut outs, "out")} ${leave(mut outs, "in")} ${outs}")
+
+    // Many: the order is that of arrival, also after some are taken out.
+    let many: HashMap(i64, i64) = HashMap.new()
+    for i in 0..5000 { many.entry(i * 7919 % 1009, 0) += i }
+    for i in 0..500 { let _ = many.remove(i * 2) }
+    for i in 0..1009 { many.entry(i, -1) += 1 }
+    let sum = 0
+    for _, v in many { sum += v }
+    let keys = many.keys()
+    print("${many.len()} ${sum} ${keys[..4]} ${keys[keys.len() - 3..]} ${many[0]} ${many[1]}")
+
+    // What was there before says what it said.
+    print(m.get("missing"))
+    m["x"] += 1
+    print(m["x"])
+    print(m["missing"])
+}

@@ -1713,6 +1713,42 @@ void sq_map_insert(SqMap **mp, void *key, void *value, const SqType *k, const Sq
     sq_move(sq_map_value(m, m->len), value, v->size);
     m->index[s] = (uint64_t)h << 32 | (uint64_t)++m->len;
 }
+/// Where the value of `key` lies. A missing key is added with `start`; a key that is there drops it. The key is lent.
+/// To `write`, the map gets one holder; a copy of the same size keeps the numbers of its entries.
+static inline void *sq_map_find_or(SqMap **mp, const void *key, void *start, const SqType *k, const SqType *v, bool write) {
+    if (!*mp) *mp = sq_map_with(8, k, v, NULL);
+    SqMap *m = *mp;
+    uint32_t h = sq_map_hash(key, k);
+    int64_t s = sq_map_place(m, key, h, k), i = sq_map_entry(m, s);
+    if (i >= 0) {
+        // First, as `start` may hold the other copy of this map.
+        sq_drop_as(v, start);
+        if (write && SQ_UNLIKELY(!sq_unique(&m->h))) sq_map_room(mp, m->cap, k, v);
+        return sq_map_value(*mp, i);
+    }
+    if (m->len == m->cap || !sq_unique(&m->h)) {
+        sq_map_room(mp, m->len == m->cap ? m->cap * 2 : m->cap, k, v);
+        m = *mp;
+        s = h & m->mask;
+        while (m->index[s]) s = (s + 1) & m->mask;
+    }
+    i = m->len++;
+    sq_retain_as(k, key);
+    sq_move(sq_map_key(m, i), key, k->size);
+    sq_move(sq_map_value(m, i), start, v->size);
+    m->index[s] = (uint64_t)h << 32 | (uint64_t)m->len;
+    return sq_map_value(m, i);
+}
+/// `m.entry(key, start)` as a place: the address is good until the map changes again.
+void *sq_map_mut_or(SqMap **m, const void *key, void *start, const SqType *k, const SqType *v) {
+    return sq_map_find_or(m, key, start, k, v, true);
+}
+/// The same read as a value: a copy. Takes over the key too.
+static void sqx_HashMap_entry(void *out, SqMap **m, void *key, void *start, const SqType *k, const SqType *v) {
+    sq_move(out, sq_map_find_or(m, key, start, k, v, false), v->size);
+    sq_retain_as(v, out);
+    sq_drop_as(k, key);
+}
 // Only core uses slots, immediately after lookup. A same-capacity copy preserves the index.
 static inline int64_t sqx_HashMap__slot(SqMap *m, const void *key, const SqType *k, const SqType *v SQ_UNUSED) {
     int64_t s = sq_map_lookup(m, key, k);
