@@ -36,8 +36,16 @@ shown, and not of Squid.
 
 ## The guarantee
 
-With every release goes `GUARANTEE.json`: for the exact files of that release, by their SHA-256, which claims were tried on them, with cases, age, proof, everything that broke, and everything that is missing. GitHub signs it together with the files
-([attestation](https://docs.github.com/en/actions/concepts/security/artifact-attestations)), so `gh attestation verify` shows that this repository's workflow made it, from which commit, and when.
+From 0.0.3 on, `GUARANTEE.json` goes out with every release: for the exact files of that release, by their SHA-256, which claims were tried on them, with cases, age, proof, everything that broke, the faults that the checks miss, the files that a claim was not tried on, and what
+we say elsewhere without a check. GitHub signs it together with the files ([attestation](https://docs.github.com/en/actions/concepts/security/artifact-attestations)). To look for yourself:
+
+    gh release download v0.0.3 --repo kcirtapfromspace/squid-lang
+    gh attestation verify squidc-aarch64-macos.tar.gz --repo kcirtapfromspace/squid-lang     # who made it, from which commit
+    gh attestation verify GUARANTEE.json --repo kcirtapfromspace/squid-lang
+    shasum -a 256 squidc-aarch64-macos.tar.gz                                                # and look for it in GUARANTEE.json
+
+A tag makes a draft only after every test, both claims on the packed files themselves, and the proofs (`.github/workflows/release.yml`). `claims.py guarantee` refuses to write the file when a claim did not hold, when it was tried on a compiler that is not among the files,
+when a system is missing, or when a record comes from another commit. The same is done with every change, without signature and proofs, so that it cannot fail on the day of a release.
 
 The signature shows where the paper comes from. It does not show that the checks are good, which is what the proof is for, nor that we have told of every break that somebody reported to us. That remains our word.
 
