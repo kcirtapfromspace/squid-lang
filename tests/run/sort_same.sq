@@ -146,6 +146,44 @@ fn floats(ks: Vec(i64), n: i64, kind: i64) !alloc !panic -> u64 {
     h
 }
 
+/// Lists of f64 whose keys differ in one byte, in three, or in none: one pass leaves the result in the other room, and
+/// without a pass nothing may move. The two zeros alone, NaN alone, and NaN of every kind among numbers, each with bits
+/// of its own.
+fn close() !alloc !panic !io {
+    let h: u64 = 0
+    for n in [2, 3, 127, 128, 129, 130, 300, 1001] {
+        for way in 0..7 {
+            let xs: Vec(f64) = []
+            for i in 0..n {
+                let j = (i * 7 + i / 3) % 5
+                let bits: u64 = if way == 0 { 0x3ff0000000000000 + word(j % 2) }
+                    else if way == 1 { if j % 2 == 0 { 0 } else { 0x8000000000000000 } }
+                    else if way == 2 { (if i % 2 == 0 { 0x7ff8000000000001 } else { 0xfff8000000000001 }) + word(i) }
+                    else if way == 3 { 0x3ff0000000000000 + word(j) * 256 }
+                    else if way == 4 { 0x4000000000000000 + word(j) * 0x010101 }
+                    else if way == 5 { 0xbff0000000000000 + word(j) * 0x0100 + word(i % 2) }
+                    // NaN that signals and NaN that does not, of either sign, among numbers.
+                    else {
+                        (if j == 0 { 0x7ff0000000000001 } else if j == 1 { 0xfff0000000000001 } else if j == 2 { 0x7ff8000000000000 }
+                            else if j == 3 { 0xfff8000000000000 } else { 0x4008000000000000 }) + word(i)
+                    }
+                xs.push(f64.from_bits(bits))
+            }
+            let ys = xs
+            ys.sort()
+            for i, y in ys {
+                if i > 0 { must(!under(y, ys[i - 1]), "sort f64, close", n, way) }
+                h = mix(h, y.to_bits())
+            }
+            must(xs.fold(0.to_u64(), |s, x| bag(s, x.to_bits())) == ys.fold(0.to_u64(), |s, x| bag(s, x.to_bits())), "sort f64, close, lost something", n, way)
+            let sorted = xs.map(|x| x.to_bits())
+            sorted.sort_by_key(|b| f64.from_bits(b))
+            must(sorted == ys.map(|y| y.to_bits()), "sort_by_key f64, close", n, way)
+        }
+    }
+    print("sort f64 close ${h.to_hex()}")
+}
+
 fn rows(n: i64, kind: i64) !alloc -> Vec(Row) {
     let out: Vec(Row) = []
     for i, k in keys(n, kind) { out.push(Row { id: i, k, name: name(k) }) }
@@ -467,6 +505,7 @@ fn heaps() !alloc !panic !io {
 
 fn main() !alloc !panic !io !thread {
     numbers()
+    close()
     by_key()
     alike()
     by_question()

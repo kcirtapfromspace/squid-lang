@@ -8,6 +8,7 @@ sort i32 31935d906524aaa3
 sort u32 be4b35a2885310c2
 sort str 11cb4c5f49d2bf14
 sort f64 ec3984bcda2144fb
+sort f64 close 81dd16eac6ea37c0
 sort_by_key i64 cbe477a3c6151abc
 sort_by_key str 59d8cd6583f41fda
 sort_by_key f64 d320b3b3d476ce57
