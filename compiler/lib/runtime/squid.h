@@ -908,7 +908,9 @@ enum { SQ_LIMITED = 1 << 20, SQ_LIMITS_ROOM = 8192 };
 /// The bits of `sq_may`.
 enum { SQ_MAY_FILES = 1, SQ_MAY_NET = 2, SQ_MAY_PROGRAMS = 4, SQ_MAY_LOCAL = 8, SQ_MAY_SIGNAL = 16, SQ_HAS_C = 32,
     // `[limits]` in squid.toml says something about files, about the network; and `std/limits` can do that later.
-    SQ_LIMIT_FILES = 64, SQ_LIMIT_NET = 128, SQ_NARROW_FILES = 256, SQ_NARROW_NET = 512 };
+    SQ_LIMIT_FILES = 64, SQ_LIMIT_NET = 128, SQ_NARROW_FILES = 256, SQ_NARROW_NET = 512,
+    // And that the graphics card may be used, which is refused otherwise.
+    SQ_MAY_GRAPHICS = 1024 };
 int sq_finish(int code);
 typedef struct {
     const char *name;

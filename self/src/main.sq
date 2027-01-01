@@ -42,7 +42,8 @@ const USAGE = """
       squidc build [PATH] [-o OUT]  an optimised program       in build/ without -o; --emit-c; --target wasm|web
                                       --confined: stop where the system cannot hold it to what `main` says; --unconfined
         run, test, build              --sanitize (address, undefined, leaks) or --sanitize=thread (native)
-      squidc profile [PATH] [-- ARGS]  where the time goes     --folded FILE for a flame graph viewer; --json
+      squidc profile [PATH] [-- ARGS]  where the time goes     --json, --folded FILE for a flame graph viewer
+                                      --exact-copies counts every copy on write
       squidc debug [PATH] [-- ARGS]  hold it, step, look inside  --dap for editors
       squidc fmt [PATHS]            lay the code out           --check only says which files differ
       squidc fix [PATH]             apply the fixes that `check` suggests
@@ -70,6 +71,7 @@ struct App {
     all: bool = false
     dap: bool = false
     folded: Option(str) = .none
+    exact_copies: bool = false
     names: HashMap(str, codegen.Name) = HashMap.new()
     thread_sanitize: bool = false
     sanitize: bool = false
@@ -434,6 +436,7 @@ fn App.by_c(mut self, f: Program, out: codegen.Output, options: codegen.Options)
         if self.sanitize { flags.extend(["-g1", "-DSQ_LEAKS", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"]) }
         if options.debug { flags.push("-DSQ_DEBUG") }
         if options.lines { flags.extend(["-g", "-DSQ_PROFILE", "-fno-optimize-sibling-calls"]) }
+        if options.lines && self.exact_copies { flags.push("-DSQ_EXACT_COPIES") }
         // The sanitizers and the profiler open files and start programs themselves.
         if self.unconfined || options.lines || self.sanitize || self.thread_sanitize { flags.push("-DSQ_UNCONFINED") }
         if self.confined { flags.push("-DSQ_CONFINED") }
@@ -643,7 +646,7 @@ fn App.cmd_profile(mut self) !alloc !env !fs !io !panic !proc {
     let f = self.front(false)
     if f.s.main.is_none() { fatal("there is no `main` in ${f.s.modules[f.s.root].name}") }
     let bin = self.compile(mut f, codegen.Options { lines: true })
-    profile.run(bin, self.rest, self.names, self.folded, self.json, f.p.cwd, f.s.diags.files)
+    profile.run(bin, self.rest, self.names, self.folded, self.json, self.exact_copies, f.p.cwd, f.s.diags.files)
 }
 
 fn App.cmd_test(mut self) !alloc !env !fs !io !panic !proc !thread {
@@ -1015,6 +1018,7 @@ fn App.flags(mut self, cmd: str, args: Vec(str)) !alloc !io !proc {
             "--git" => { self.dep_git = .some(next_value(args, mut i)) }
             "--rev" => { self.dep_rev = .some(next_value(args, mut i)) }
             "--folded" => { self.folded = .some(next_value(args, mut i)) }
+            "--exact-copies" => { self.exact_copies = true }
             "--seed" | "--samples" => {
                 self.sampling.push(x)
                 self.sampling.push(next_value(args, mut i))
@@ -1039,6 +1043,7 @@ fn main() !alloc !env !fs !io !panic !proc !thread {
     }
     let app = App {}
     app.flags(cmd, args[1..])
+    if app.exact_copies && cmd != "profile" { fatal("--exact-copies requires `squidc profile`") }
     if app.thread_sanitize && app.target.is_wasm() { fatal("--sanitize=thread requires a native target (no threads in WebAssembly)") }
     if app.thread_sanitize && app.sanitize { fatal("choose either --sanitize or --sanitize=thread") }
     if app.confined && (app.unconfined || app.thread_sanitize || app.sanitize) { fatal("--confined does not go with --unconfined or --sanitize") }

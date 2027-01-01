@@ -1,10 +1,11 @@
 """The kernel holds a program to what `main` says (docs/confinement.md). A library in C tries everything it should not be able to do,
 once before `main` and once after. Each attempt is also made by a program whose `main` allows it: if it fails there too, the test says nothing.
-Then the same for the limits: what `[limits]` in squid.toml and `std/limits` leave of `!fs` and `!net`."""
+Then the same for the limits: what `[limits]` in squid.toml and `std/limits` leave of `!fs` and `!net`, and the graphics card, which it opens."""
 import ctypes
 import fcntl
 import http.server
 import os
+import platform
 import pty
 import signal
 import socket
@@ -412,6 +413,44 @@ def wires(d, landlock):
     held(tried(f'connect = ["localhost:{a}", "localhost:{b}"]', call=narrow), "0011000000", 1, "[limits] and then a narrower call", possible)
 
 
+def graphics(d, env, possible):
+    """`graphics = true` opens the way to the card, and to nothing else."""
+    cc(d, "card", "-framework", "Metal", "-framework", "Foundation")
+    p = d / "drawing"
+    (p / "src").mkdir(parents=True)
+    source = SOURCE % ("", "")
+    (p / "src/main.sq").write_text(source.replace("fn main", 'extern fn card() !ffi -> i32 from "card"\n\nfn main').replace("    for", '    print("${card()}")\n    for', 1))
+
+    def tried(setting, *flags):
+        (p / "squid.toml").write_text(f'[package]\nname = "p"\n\n[limits]\n{setting}\n')
+        built = run([SQUIDC, "build", p, "-o", p / "p", *flags], env=env)
+        if built.returncode:
+            raise SystemExit(built.stdout + built.stderr)
+        r = in_terminal([p / "p"], env)
+        if r.returncode or not r.stdout:
+            raise SystemExit(f"[limits] {setting}: it ended with {r.returncode}: {r.stdout}{r.stderr}")
+        first, *rows = r.stdout.splitlines()
+        return first, {int(n): int(now) for n, now, _ in (x.split() for x in rows)}, next(iter(r.stderr.splitlines()), "")
+
+    # What the card can do without any limits: 1 is no card, and everything but that and 0 is a fault of this test.
+    free = tried("graphics = true", "--unconfined")[0]
+    if free == "1":
+        print("  this computer has no graphics card that Metal can use")
+        return
+    check(free == "0", f"unconfined, a shader is compiled and runs: {free}")
+    for setting in ("", "graphics = false"):
+        first, _, said = tried(setting)
+        check(first == "1" and "graphics" not in said, f"[limits] {setting or 'without it'}: no graphics card: {first}; {said}")
+    first, rows, said = tried("graphics = true")
+    # Cards beside an Intel chip have other names, and nothing is promised of them.
+    check(first in ("0" if platform.machine() == "arm64" else "012") and said == "confined: no other programs; no network; no files; the graphics card", f"[limits] graphics = true: a shader is compiled and runs: {first}; {said}")
+    could = sorted(n for n in possible if rows.get(n, 0) == 0)
+    check(not could, f"and {len(possible)} attempts are refused as before" + "".join(f"; it could {NAMES[n]}" for n in could))
+    # Inside another sandbox nobody can hold it, so it does not run.
+    r = run(["sandbox-exec", "-p", "(version 1)(allow default)", p / "p"], env=env, stdin=subprocess.DEVNULL)
+    check(r.returncode == 1 and "cannot be held to the limits" in r.stderr and not r.stdout, f"where it cannot be held, it does not start: {r.stderr.strip()[-60:]}")
+
+
 def main():
     with tempfile.TemporaryDirectory(dir=Path.home() if MAC else None) as d:
         d = Path(d).resolve()
@@ -489,6 +528,8 @@ def main():
             r = run([d / "p"], env=env, stdin=subprocess.DEVNULL)
             check(r.returncode == 1 and "cannot be: it may start other programs" in r.stderr and not r.stdout, f"--confined, `main !proc`: it does not start: {r.returncode} {r.stdout!r} {r.stderr.strip()}")
             check(PROGRAMS & possible <= {n for n in range(18) if rows[n][0] == 0}, "`main !proc`: it can start them")
+            if MAC:
+                graphics(d, env, possible)
             folders(d, landlock)
             wires(d, landlock)
         finally:

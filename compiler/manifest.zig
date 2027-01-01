@@ -14,7 +14,8 @@ pub const Dep = struct {
 };
 
 /// What is left of `!fs` and `!net` to the finished program. `runtime/confine.c` reads the text: a line for each, `r`, `w`, `l` or `c` first.
-pub const Limits = struct { files: bool = false, network: bool = false, text: []const u8 = "" };
+/// `graphics` is the other way round: the card is refused to every program that does not ask for it here.
+pub const Limits = struct { files: bool = false, network: bool = false, graphics: bool = false, text: []const u8 = "" };
 
 pub const Manifest = struct {
     name: []const u8 = "",
@@ -264,8 +265,13 @@ pub fn parse(a: Allocator, src: []const u8, failure: *Failure) Reader.Error!Mani
         switch (table) {
             .none => return r.fail("`{s}` must be under `[package]`, `[dependencies]` or `[limits]`", .{k}),
             .limits => {
+                if (std.mem.eql(u8, k, "graphics")) {
+                    if (v != .bool_) return r.fail("`graphics` is `true` or `false`", .{});
+                    m.limits.graphics = v.bool_;
+                    continue;
+                }
                 const files = std.mem.eql(u8, k, "read") or std.mem.eql(u8, k, "write");
-                if (!files and !std.mem.eql(u8, k, "listen") and !std.mem.eql(u8, k, "connect")) return r.fail("`[limits]` has no setting `{s}`; there are read, write, listen and connect", .{k});
+                if (!files and !std.mem.eql(u8, k, "listen") and !std.mem.eql(u8, k, "connect")) return r.fail("`[limits]` has no setting `{s}`; there are read, write, listen, connect and graphics", .{k});
                 try r.limit(&limits, k, v);
                 if (files) m.limits.files = true else m.limits.network = true;
             },
@@ -324,9 +330,11 @@ test parse {
     try std.testing.expectError(error.Manifest, parse(arena.allocator(), "[package]\nnaem = \"x\"\n", &f));
     try std.testing.expectEqual(2, f.line);
     const l = (try parse(arena.allocator(), "[limits]\nread = [\"data\", \"/etc/x\"]\nlisten = [8080, 0]\nconnect = [\"a.example:443\", \"[::1]:80\", \"*:25\", \"*\"]\n", &f)).limits;
-    try std.testing.expect(l.files and l.network);
+    try std.testing.expect(l.files and l.network and !l.graphics);
+    try std.testing.expect((try parse(arena.allocator(), "[limits]\ngraphics = true\n", &f)).limits.graphics);
+    try std.testing.expect(!(try parse(arena.allocator(), "[limits]\ngraphics = false\n", &f)).limits.graphics);
     try std.testing.expectEqualStrings("rdata\nr/etc/x\nl8080\nl0\nca.example:443\nc[::1]:80\nc*:25\nc*\n", l.text);
-    for ([_][]const u8{ "read = \"data\"", "read = [\"\"]", "listen = [65536]", "listen = [\"x\"]", "connect = [\"a.example\"]", "connect = [\"a.example:0\"]", "connect = [\"a b:1\"]", "connect = [\"https://a.example:443\"]", "connect = [\":80\"]", "run = []", "read = [123]", "connect = [443]" }) |x| {
+    for ([_][]const u8{ "graphics = 1", "graphics = \"true\"", "graphics = []", "read = \"data\"", "read = [\"\"]", "listen = [65536]", "listen = [\"x\"]", "connect = [\"a.example\"]", "connect = [\"a.example:0\"]", "connect = [\"a b:1\"]", "connect = [\"https://a.example:443\"]", "connect = [\":80\"]", "run = []", "read = [123]", "connect = [443]" }) |x| {
         try std.testing.expectError(error.Manifest, parse(arena.allocator(), try std.fmt.allocPrint(arena.allocator(), "[limits]\n{s}\n", .{x}), &f));
     }
     for ([_][]const u8{ "[abc]", "[1::2::3]", "[1:2:3:4:5:6:7]", "[1:2:3:4:5:6:7:8:]", "300.1.1.1", "127.1", "[::1.2.3]" }) |x| {

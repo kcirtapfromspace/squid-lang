@@ -30,7 +30,8 @@ const usage =
     \\  squidc build [PATH] [-o OUT]  an optimised program       in build/ without -o; --emit-c; --target wasm|web
     \\                                  --confined: stop where the system cannot hold it to what `main` says; --unconfined
     \\    run, test, build              --sanitize (address, undefined, leaks) or --sanitize=thread (native)
-    \\  squidc profile [PATH] [-- ARGS]  where the time goes     --folded FILE for a flame graph viewer; --json
+    \\  squidc profile [PATH] [-- ARGS]  where the time goes     --json, --folded FILE for a flame graph viewer
+    \\                                  --exact-copies counts every copy on write
     \\  squidc debug [PATH] [-- ARGS]  hold it, step, look inside  --dap for editors
     \\  squidc fmt [PATHS]            lay the code out           --check only says which files differ
     \\  squidc fix [PATH]             apply the fixes that `check` suggests
@@ -59,6 +60,7 @@ const App = struct {
     out: ?[]const u8 = null,
     filter: ?[]const u8 = null,
     folded: ?[]const u8 = null,
+    exact_copies: bool = false,
     names: std.StringHashMapUnmanaged(codegen.Name) = .empty,
     thread_sanitize: bool = false,
     sanitize: bool = false,
@@ -319,6 +321,7 @@ const App = struct {
             if (app.thread_sanitize) try argv.appendSlice(app.a, &.{ "-g1", "-DSQ_TSAN", "-fsanitize=thread" });
             if (app.sanitize) try argv.appendSlice(app.a, &.{ "-g1", "-DSQ_LEAKS", "-fsanitize=address,undefined", "-fno-sanitize-recover=all" });
             if (options.lines) try argv.appendSlice(app.a, &.{ "-g", "-DSQ_PROFILE", "-fno-optimize-sibling-calls" });
+            if (options.lines and app.exact_copies) try argv.append(app.a, "-DSQ_EXACT_COPIES");
             // The sanitizers and the profiler open files and start programs themselves.
             if (app.unconfined or options.lines or app.sanitize or app.thread_sanitize) try argv.append(app.a, "-DSQ_UNCONFINED");
             if (app.confined) try argv.append(app.a, "-DSQ_CONFINED");
@@ -658,7 +661,14 @@ const App = struct {
         const used: usize = if (n == 16) @intCast(@max(0, @min(1 << 28, std.mem.bytesToValue(i64, head[8..16])))) else 0;
         const data = try app.a.alignedAlloc(u8, .@"8", used);
         _ = d.readPositionalAll(app.io, data, 0) catch 0;
-        var p: profile.Profile = .{ .a = app.a, .io = app.io, .names = &app.names, .header = @intCast(std.mem.count(u8, project.runtime_h, "\n")), .want_folded = app.folded != null };
+        var p: profile.Profile = .{
+            .a = app.a,
+            .io = app.io,
+            .names = &app.names,
+            .header = @intCast(std.mem.count(u8, project.runtime_h, "\n")),
+            .want_folded = app.folded != null,
+            .exact_copies = app.exact_copies,
+        };
         const read = p.read(data, bin, addresses);
         app.remove(addresses);
         read catch |e| switch (e) {
@@ -1089,6 +1099,7 @@ const App = struct {
             else if (std.mem.eql(u8, x, "--git")) app.dep_git = next.get(args, &i) //
             else if (std.mem.eql(u8, x, "--rev")) app.dep_rev = next.get(args, &i) //
             else if (std.mem.eql(u8, x, "--folded")) app.folded = next.get(args, &i) //
+            else if (std.mem.eql(u8, x, "--exact-copies")) app.exact_copies = true //
             else if (std.mem.eql(u8, x, "--seed") or std.mem.eql(u8, x, "--samples")) {
                 app.sampling.append(app.a, x) catch unreachable;
                 app.sampling.append(app.a, next.get(args, &i)) catch unreachable;
@@ -1128,6 +1139,7 @@ fn run(init: std.process.Init) !void {
     }
     const cmd = args[1];
     app.flags(@ptrCast(args[2..]));
+    if (app.exact_copies and !std.mem.eql(u8, cmd, "profile")) App.fatal("--exact-copies requires `squidc profile`", .{});
     if (app.thread_sanitize and app.target.isWasm()) App.fatal("--sanitize=thread requires a native target (no threads in WebAssembly)", .{});
     if (app.thread_sanitize and app.sanitize) App.fatal("choose either --sanitize or --sanitize=thread", .{});
     if (app.confined and (app.unconfined or app.thread_sanitize or app.sanitize)) App.fatal("--confined does not go with --unconfined or --sanitize", .{});
@@ -1163,4 +1175,5 @@ test {
     _ = @import("manifest.zig");
     _ = @import("format.zig");
     _ = @import("lsp.zig");
+    _ = @import("profile.zig");
 }

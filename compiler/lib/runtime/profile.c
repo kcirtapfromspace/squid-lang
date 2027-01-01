@@ -110,14 +110,42 @@ static int sq_p_walk(uint64_t *at, int n, uintptr_t fp, uintptr_t low, uintptr_t
     memcpy(at + inner, outer, sizeof outer);
     return SQ_P_FRAMES;
 }
-static void sq_p_put(int kind, uint32_t thread, int64_t weight, uint32_t count, const uint64_t *at, int n) {
+static SqPRecord *sq_p_put(int kind, uint32_t thread, int64_t weight, uint32_t count, const uint64_t *at, int n) {
     SqPRecord *r = sq_p_record(kind, thread, n);
-    if (!r) return;
+    if (!r) return 0;
     memcpy(r->at, at, (size_t)n * 8);
     r->weight = weight;
     r->count = count;
     r->n = (uint16_t)n;
+    return r;
 }
+#ifdef SQ_EXACT_COPIES
+// A loop that detaches a small buffer millions of times would fill the file in a moment.
+// Reuse the record for the same stack. The stack stays immutable for the sampler. Only this
+// thread updates its counts, which squidc reads after the program ends.
+static void sq_p_copy(int64_t weight, const uint64_t *at, int n) {
+    static _Thread_local SqPRecord *cache[16][4];
+    uint64_t key = 0;
+    for (int i = 0; i < n; i++) key = key * 33 + at[i];
+    SqPRecord **set = cache[(key * 0x9E3779B97F4A7C15ULL) >> 60];
+    int replace = 0;
+    for (int i = 0; i < 4; i++) {
+        SqPRecord *r = set[i];
+        if (!r) {
+            replace = i;
+            break;
+        }
+        if (r->n == n && r->count < UINT32_MAX && r->weight <= INT64_MAX - weight &&
+            !memcmp(r->at, at, (size_t)n * 8)) {
+            r->count++;
+            r->weight += weight;
+            return;
+        }
+        if (r->count < set[replace]->count) replace = i;
+    }
+    set[replace] = sq_p_put(SQ_P_COPY, sq_p_me.id, weight, 1, at, n);
+}
+#endif
 #ifdef __APPLE__
 // The timers of a Mac look at the time only when a thread enters the system, so they would see nothing
 // but system calls. Here a thread of our own stops each one that is running, looks, and lets it go on.
@@ -190,6 +218,9 @@ static int64_t sq_p_random(int64_t below) {
 /// stretch of `every` stands for all of it. As that is a random one, threads that end early count as they should.
 __attribute__((noinline)) void sq_profile_note(int kind, int64_t weight, int64_t every) {
     if (!sq_p_me.top) return;
+#ifdef SQ_EXACT_COPIES
+    if (kind == SQ_P_COPY) every = 0;
+#endif
     int64_t count = 1;
     if (weight < every) {
         int64_t *left = &sq_p_me.sum[kind].left, *rest = &sq_p_me.sum[kind].rest;
@@ -210,7 +241,14 @@ __attribute__((noinline)) void sq_profile_note(int kind, int64_t weight, int64_t
     }
     uint64_t at[SQ_P_FRAMES] = {(uint64_t)__builtin_return_address(0), 0};
     uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
-    sq_p_put(kind, sq_p_me.id, weight, (uint32_t)count, at, sq_p_walk(at, 2, fp, fp - 1, sq_p_me.top));
+    int n = sq_p_walk(at, 2, fp, fp - 1, sq_p_me.top);
+#ifdef SQ_EXACT_COPIES
+    if (kind == SQ_P_COPY) {
+        sq_p_copy(weight, at, n);
+        return;
+    }
+#endif
+    sq_p_put(kind, sq_p_me.id, weight, (uint32_t)count, at, n);
 }
 
 void sq_profile_thread(void) {

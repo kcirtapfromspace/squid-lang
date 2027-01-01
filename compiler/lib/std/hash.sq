@@ -11,6 +11,11 @@ pub extern fn sha1(data: Vec(u8)) !alloc -> Vec(u8) from "squid"
 /// Compares all bytes when lengths agree. Lengths are public.
 pub extern fn constant_time_eq(a: Vec(u8), b: Vec(u8)) -> bool from "squid"
 
+/// `x`, without the C compiler knowing anything of it. Who chooses between two numbers with a mask made of a secret hides the mask, or the C compiler may
+/// make a jump of it that takes longer for one secret than for another: `let keep = hash.hidden(0.to_u64().wrapping_sub(bit))`. It promises nothing of
+/// what comes after the C compiler: in WebAssembly nothing is left of it, and whoever optimizes or runs that may see through the mask again.
+pub extern fn hidden(x: u64) -> u64 from "squid"
+
 /// Text or bytes to hash.
 pub trait Input { fn hash_bytes(self) !alloc -> Vec(u8) }
 impl Input for str { fn hash_bytes(self) !alloc -> Vec(u8) { self.bytes() } }

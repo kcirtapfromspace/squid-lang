@@ -989,6 +989,7 @@ fn Gen.may(self, tests: bool) !alloc !panic -> i64 {
     let limits = self.s.packages[1].limits
     let out = self.narrows
     for bit, on in [has("fs") || has("db"), net, started && self.spawns, local, started, c, limits.files, limits.network] { if on { out += 1 << bit } }
+    if limits.graphics { out += 1 << 10 }
     out
 }
 

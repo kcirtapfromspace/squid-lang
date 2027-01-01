@@ -267,7 +267,7 @@ certain effects: `csv = { path = "../csv", effects = ["alloc"] }`; `squidc add` 
 `extern fn abs(n: i32) !ffi -> i32 from "c"` calls C: numbers, `bool`, `ptr`, structs of these, and `str` and `Vec`s of numbers as pointer and length. `as "name"` after it when C calls it something else.
 A finished program can do only what its `main` says, C code included: the kernel refuses the rest (`SQUID_CONFINED=1` shows it).
 `[limits]` in its `squid.toml` leaves less of `!fs` and `!net`: `read = ["data"]`, `write = ["out"]`, `listen = [8080]`, `connect = ["example.com:443"]`. So do
-`limits.files(read, write)` and `limits.network(listen, connect)` in `std/limits`, once they are called.
+`limits.files(read, write)` and `limits.network(listen, connect)` in `std/limits`, once they are called. On a Mac, `graphics = true` there lets C code use the graphics card, which is refused otherwise.
 
 ## The library
 
@@ -286,7 +286,7 @@ A finished program can do only what its `main` says, C code included: the kernel
 | `gzip` `zip` `tar` `png` | compression, archives with limits against bombs and `../`, pictures |
 | `task` `metrics` `lru` | `group`, `group_within`, `spawn`, `join`, `Mutex`, `Channel`, `Event`, `map` over many threads; Prometheus metrics; a cache with a limit |
 | `regex` `diff` `semver` | `regex.compile("(\\d+)-(\\d+)")?`, then `find`, `find_all`, `replace`, `split`, in time that grows with the text only; edits and patches; versions and ranges |
-| `math` `decimal` `hash` `jwt` | functions and constants, amounts of money, SHA-256, HMAC and others, signed tokens |
+| `math` `decimal` `hash` `jwt` | functions and constants, amounts of money, SHA-256, HMAC and others (`hash.hidden` keeps the C compiler from making a jump of a mask over a secret), signed tokens |
 | `explore` | goes through every order of events: broken rules, deadlocks, states with no way to a goal |
 | `--target wasm`, `--target web` | WASI command, or ES module (`app.wasm`, `app.js`, `app.d.ts`) exporting the main file's `pub fn`s |
 

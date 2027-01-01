@@ -950,7 +950,7 @@ const Gen = struct {
         const limits = g.s.packages[1].limits;
         return @as(u32, @intFromBool(has(e, "fs") or has(e, "db"))) | @as(u32, @intFromBool(net)) << 1 | @as(u32, @intFromBool(proc and g.spawns)) << 2 |
             @as(u32, @intFromBool(local)) << 3 | @as(u32, @intFromBool(proc)) << 4 | @as(u32, @intFromBool(c)) << 5 |
-            @as(u32, @intFromBool(limits.files)) << 6 | @as(u32, @intFromBool(limits.network)) << 7 | g.narrows;
+            @as(u32, @intFromBool(limits.files)) << 6 | @as(u32, @intFromBool(limits.network)) << 7 | @as(u32, @intFromBool(limits.graphics)) << 10 | g.narrows;
     }
 
     fn uses(g: *Gen, names: []const []const u8) bool {

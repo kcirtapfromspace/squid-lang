@@ -24,7 +24,7 @@ FAULTS = [
     ("closed", "the system refuses, and it counts as held", BOTH, [(RUNTIME, '{ sq_confine_why = "it already runs inside a sandbox"; return; }', "{ sq_confined = 2; return; }"), (RUNTIME, "sq_confined = folders ? 1 : 2;", "sq_confined = 2;")]),
     ("closed", "limits.files says yes when nothing holds", BOTH, [(RUNTIME, "    if (!(sq_may & SQ_NARROW_FILES)) return NULL;\n    if (sq_confined < 2) return sq_confine_why;", "    if (!(sq_may & SQ_NARROW_FILES) || sq_confined < 2) return NULL;")]),
     ("closed", "--confined and --sanitize go together", BOTH, [(MAIN, "if (app.confined and (app.unconfined or app.thread_sanitize or app.sanitize))", "if (app.confined and app.unconfined)")]),
-    ("closed", "a limit with a slip in its name is passed over", BOTH, [("compiler/manifest.zig", 'return r.fail("`[limits]` has no setting `{s}`; there are read, write, listen and connect", .{k});', "continue;")]),
+    ("closed", "a limit with a slip in its name is passed over", BOTH, [("compiler/manifest.zig", 'return r.fail("`[limits]` has no setting `{s}`; there are read, write, listen, connect and graphics", .{k});', "continue;")]),
 
     # A program that compiled does not any more, or does something else.
     ("kept", "a function has another name", BOTH, [(STD + "stats.sq", "pub fn min_max(", "pub fn extremes("), (STD + "stats.sq", "assert_eq(min_max(xs)?", "assert_eq(extremes(xs)?"), (STD + "stats.sq", "= min_max([])", "= extremes([])")]),

@@ -3,6 +3,8 @@
 #include <arpa/inet.h>
 #include <poll.h>
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 
@@ -73,11 +75,15 @@ static int net_wait(int fd, short events, int ms) {
     return r > 0 ? 0 : r == 0 ? ETIMEDOUT : errno;
 }
 static int net_accept(int fd) {
+    const int now = 1; // As in `sq_dial_here`.
 #ifdef __linux__
-    return accept4(fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+    int c = accept4(fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+    if (c >= 0) setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &now, sizeof now);
+    return c;
 #else
     int c = accept(fd, NULL, NULL);
     if (c >= 0) {
+        setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &now, sizeof now);
         int e = net_flags(c);
         if (e) {
             close(c);

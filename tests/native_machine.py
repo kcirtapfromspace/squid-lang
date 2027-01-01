@@ -125,7 +125,7 @@ def execute():
     assert subprocess.run([runner, plain], capture_output=True).returncode == 126
     assert launch(runner, plain, policy=b"").returncode == 126
     full = struct.pack("<QQ", 0x31594c4f505153, 63)
-    for malformed in (full[:-1], full + b"x", bytes(16), full[:8] + bytes([0, 4]) + bytes(6), full[:8] + bytes([64]) + bytes(7) + b"r" * 9000):
+    for malformed in (full[:-1], full + b"x", bytes(16), full[:8] + bytes([0, 8]) + bytes(6), full[:8] + bytes([0, 4]) + bytes(6) + b"r/", full[:8] + bytes([64]) + bytes(7) + b"r" * 9000):
         assert launch(runner, plain, policy=malformed).returncode == 126
     assert launch(runner, plain, closed=True).returncode == 126
     p = launch(runner, plain)
