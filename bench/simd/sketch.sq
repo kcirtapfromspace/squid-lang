@@ -1,0 +1,15 @@
+import "std/env"
+import "std/sketch"
+
+fn main() !alloc !panic !env !io {
+    let rounds = env.args()[0].to_i64().unwrap()
+    let counter = sketch.Distinct.new(42)
+    for i in 0..50000 { counter.add(i) }
+    let data = counter.save()
+    let total = 0
+    for _ in 0..rounds {
+        let restored = sketch.Distinct.load(data).unwrap()
+        total += restored.save().len()
+    }
+    print(total)
+}

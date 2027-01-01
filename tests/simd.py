@@ -13,8 +13,33 @@ def run(path, cache, n, seed):
     return p.returncode, p.stdout, p.stderr
 
 
+def scans(paths, root):
+    def check(args, error=None):
+        results = []
+        for i, path in enumerate(paths):
+            cache = str(Path(root, str(i)).resolve())
+            p = subprocess.run([path, "run", "tests/simd_scan.sq", "--", *args],
+                               env=dict(os.environ, SQUID_NATIVE="only", SQUID_CACHE=cache),
+                               text=True, capture_output=True, timeout=60)
+            results.append((p.returncode, p.stdout, p.stderr))
+        assert results[0] == results[1], (args, results)
+        code, out, err = results[1]
+        if error:
+            assert code and error in err, results
+        else:
+            assert not code and not err and out.strip() == "scans passed", results
+
+    check([])
+    for i in (0, 1, 15, 16, 17, 31, 32, 47, 48, 63, 64):
+        check([str(i), "56"], "integer overflow")
+        check([str(i), "255"], "index")
+    print("82 scan lengths, all first-hit positions and 22 trap cases matched")
+
+
 def main(base, candidate):
     with tempfile.TemporaryDirectory(dir="tmp") as root:
+        scans((base, candidate), root)
+
         def check(n, seed, error=None):
             ref, got = [run(path, str(Path(root, str(i)).resolve()), n, seed)
                         for i, path in enumerate((base, candidate))]

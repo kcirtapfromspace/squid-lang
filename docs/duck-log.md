@@ -21768,3 +21768,11 @@ Five alternating pairs with two workers on the M5 Max reduced the median self fa
 Profiling the site's SVG renderer found a copy at picture.sq line 318 for every step of the ink simulation. Iterating over a vector normally keeps the old vector alive. When the body consists of one assignment to the current index and its right side never refers to the vector, each element has its last read before its only possible write. Both emitters now borrow the vector for this case. They load its data inside the loop because a live owner can still cause the first write to detach. The ordinary mutation check stays in place.
 
 Local review covered error exits, captured values, assignments through other indices and mutation during the right side. The rule accepts only direct local vectors of unmanaged elements, with a read-only index, no invariant and no debugger watching. It uses one resolved-ID walk of the right side. The Python model checks lengths 0 through 40 and counts all 80 required copies for live containers and writes to a different index. Four calls of pictures.hero avoided 42,076 copies of 624 bytes each, with identical SVG output.
+
+## squid-r3-simd · 2027-01-01
+
+### Codex design and checks
+
+Distinct.load in std/sketch rejects a snapshot if any rank exceeds 55. Match the vector length, data pointer and zero-based loop together. Read sixteen bytes only when more than sixteen remain. A maximum below or at 55 proves that the whole group passes. The same reasoning with a minimum handles lower bounds. When the test might succeed, leave the index at the start of the group for scalar execution.
+
+The ordinary loop still chooses the first match, including its side effects or trap. A second index operation can introduce another data pointer before the loop and prevent a match. Keep that fallback. tests/simd.py compares each first-hit position for lengths 0 through 81, competing traps, a running sum and the previous reduction cases. bench/simd/disassemble.py --verify checks actual instructions including the rejected scan. bench/simd/time_scan.py separates runner time from compiler overhead. Independent review remains for integration.

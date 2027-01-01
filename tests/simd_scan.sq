@@ -1,0 +1,65 @@
+import "std/env"
+
+fn high(xs: Vec(u8)) -> i64 {
+    for x in xs { if x > 55 { return x.to_i64() } }
+    -1
+}
+
+fn low(xs: Vec(u8)) -> i64 {
+    for x in xs { if x <= 53 { return x.to_i64() } }
+    -1
+}
+
+fn below(xs: Vec(u8)) -> i64 {
+    for x in xs { if x < 54 { return x.to_i64() } }
+    -1
+}
+
+fn rejected_scan(xs: Vec(u8)) -> i64 {
+    let sum = 0
+    for x in xs {
+        sum += x.to_i64()
+        if x > 55 { return sum }
+    }
+    sum
+}
+
+fn at_byte(xs: Vec(u8), x: u8) -> i64 { xs[x.to_i64()].to_i64() }
+
+
+fn first_trap(xs: Vec(u8), seed: i64) -> i64 {
+    for x in xs {
+        if x >= 56 {
+            if x == 56 { return seed + 1 }
+            return at_byte(xs, x)
+        }
+    }
+    -1
+}
+
+fn main() !env !alloc !panic !io {
+    let args = env.args()
+    if !args.is_empty() {
+        let i = args[0].to_i64().unwrap()
+        let xs = Vec.filled(66, 55.to_u8())
+        xs[i] = args[1].to_i64().unwrap().to_u8()
+        xs[i + 1] = (if xs[i] == 56 { 255 } else { 56 }).to_u8()
+        print(first_trap(xs, 9223372036854775807))
+        return
+    }
+    for n in 0..82 {
+        let xs = Vec.filled(n, 55.to_u8())
+        assert(high(xs) == -1 && low(xs) == -1)
+        for i in 0..n {
+            xs[i] = 56
+            if i + 1 < n { xs[i + 1] = 255 }
+            assert(high(xs) == 56 && rejected_scan(xs) == 55 * i + 56)
+            xs[i] = 53
+            if i + 1 < n { xs[i + 1] = 0 }
+            assert(low(xs) == 53 && below(xs) == 53)
+            xs[i] = 55
+            if i + 1 < n { xs[i + 1] = 55 }
+        }
+    }
+    print("scans passed")
+}

@@ -1,0 +1,18 @@
+import "std/env"
+
+fn first_high(xs: Vec(u8)) -> i64 {
+    for x in xs { if x > 127 { return x.to_i64() } }
+    -1
+}
+
+fn main() !env !panic !alloc !io {
+    let args = env.args()
+    let rounds = args[0].to_i64().unwrap()
+    let n = args[1].to_i64().unwrap()
+    let xs: Vec(u8) = []
+    for i in 0..n { xs.push((i % 128).to_u8()) }
+    if n > 0 { xs[n - 1] = 201 }
+    let total = 0
+    for _ in 0..rounds { total += first_high(xs) }
+    print(total)
+}
