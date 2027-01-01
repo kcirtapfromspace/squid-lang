@@ -21730,3 +21730,11 @@ The held-out filter loop shifted each index, added it to a base, then loaded a w
 A checked result can go straight to its register because it is undefined on the failing edge. Multiply must compute the high half before overwriting either operand. The machine test now exercises overlapping operands, a reused address and a stride differing from the access width. Explicit SQUIDC_SELF takes precedence over the sibling worktree.
 
 On Apple M5 Max, five paired forced-native samples after subtracting zero-work runs gave 21.2% fewer instructions for filter and 19.6% fewer for heat. The four other loops also improved. See bench/native_loops/run.py. These are instruction counts on one Mac.
+
+## squid-r2-simd · ARM64 reductions · 2027-01-01
+
+Match a zero-based counted loop in the native IR before emitting its entry branch. Accept a single contiguous read with a bitwise fold of 64-bit words or a checked sum of unsigned bytes into i64. Reject writes, calls, extra branches, floating point and overlapping register roles. Keep at least one scalar iteration for nonempty inputs so the original code leaves all loop temporaries in their final state.
+
+Implementation review focused on overflow and liveness. Sixteen bytes sum to at most 4080. If adding that to the running total overflows, the prefix commits neither the new sum nor its index. The scalar body replays the chunk, preserving the trap site. The step literal must have no other uses because replay can trap before the step. The vector loop uses only reserved scratch registers.
+
+On Apple M5 Max five alternating pairs with SQUID_NATIVE=only gave 90.6% fewer retired instructions for brightness and 50.0% fewer for flags after subtracting zero rounds. The runner images show uaddlv.16b and orr.16b respectively. tests/simd.py matched results and diagnostics across 46 lengths and 11 trap cases. Independent review remains for integration.

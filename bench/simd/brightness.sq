@@ -1,0 +1,16 @@
+import "std/env"
+
+fn brightness(pixels: Vec(u8)) -> i64 {
+    let total = 0
+    for pixel in pixels { total += pixel.to_i64() }
+    total
+}
+
+fn main() !env !alloc !panic !io {
+    let rounds = env.args()[0].to_i64().unwrap()
+    let pixels: Vec(u8) = []
+    for i in 0..65537 { pixels.push((i % 256).to_u8()) }
+    let total = 0
+    for _ in 0..rounds { total += brightness(pixels) }
+    print(total)
+}

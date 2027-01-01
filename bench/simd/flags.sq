@@ -1,0 +1,16 @@
+import "std/env"
+
+fn flags(words: Vec(i64)) -> i64 {
+    let mask = 0
+    for word in words { mask = mask | word }
+    mask
+}
+
+fn main() !env !alloc !panic !io {
+    let rounds = env.args()[0].to_i64().unwrap()
+    let words: Vec(i64) = []
+    for i in 0..65537 { words.push(1 << (i % 49)) }
+    let total = 0
+    for _ in 0..rounds { total += flags(words) }
+    print(total)
+}
