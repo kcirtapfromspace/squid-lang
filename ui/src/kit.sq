@@ -25,7 +25,7 @@ pub struct View(M) {
     stack: Vec(i64) = []
     unmatched: bool = false
 }
-pub struct Event(M) { message: M, order: collection.Order = collection.Order {}, text: str = "", value: f64 = 0.0 }
+pub struct Event(M) { message: M, keys: Vec(str) = [], order: collection.Order = collection.Order {}, text: str = "", value: f64 = 0.0 }
 
 pub fn Item.group(self) -> bool { self.role == .row || self.role == .column || self.role == .grid }
 pub fn Item.interactive(self) -> bool {
@@ -80,6 +80,23 @@ pub fn View.event<M>(self: View(M), key: str, value: f64, text: str) -> Option(E
         return .some(Event { message, value, text: data.key_at(value.to_i64()) })
     }
     .some(Event { message, value, text })
+}
+
+/// Native selection indexes arrive in display order. The primary index is
+/// the row last selected by AppKit, even when it is not the first in the set.
+pub fn View.selection<M>(self: View(M), key: str, primary: i64, indices: Vec(i64)) !alloc -> Option(Event(M)) {
+    let .some(data) = self.tables.get(key) else { return .none }
+    if indices.len() > 1 && !data.multiple { return .none }
+    if indices.is_empty() && primary != -1 { return .none }
+    if !indices.is_empty() && !indices.contains(primary) { return .none }
+    let .some(event) = self.event(key, primary.to_f64(), "") else { return .none }
+    let previous = -1
+    for i in indices {
+        if i <= previous || i >= data.rows.len() { return .none }
+        event.keys.push(data.rows[i].key)
+        previous = i
+    }
+    .some(event)
 }
 
 fn preferred(item: Item) -> f64 {
@@ -309,4 +326,19 @@ test "non-finite measurements never reach native frames or controls" {
         assert(v.layout(box, 1.0).is_err())
         v.items[0].padding = 0.0
     }
+}
+
+test "multi-selection requires valid distinct visible rows and a selected primary" {
+    let t = collection.list("Names", [collection.Row { key: "x", cells: ["A"] }, collection.Row { key: "y", cells: ["B"] }], "")
+    let v: View(i64) = View {}
+    v.table("t", "Names", t, 1)
+    assert(v.selection("t", 1, [0, 1]).is_none())
+    v.tables["t"].multiple = true
+    let e = v.selection("t", 1, [0, 1]).unwrap()
+    assert_eq(e.keys, ["x", "y"])
+    assert_eq(e.text, "y")
+    assert(v.selection("t", 0, [1]).is_none())
+    assert(v.selection("t", 1, [1, 1]).is_none())
+    assert(v.selection("t", 1, [1, 2]).is_none())
+    assert(v.selection("t", -1, []).unwrap().keys.is_empty())
 }

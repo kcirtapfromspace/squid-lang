@@ -20374,3 +20374,13 @@ Rows have keys independent of position and display text. A header click requests
 Centering frames left some text baselines 1 to 1.5 pt apart. Rows can now name a control to align labels against. AppKit supplies the offsets and the host rounds the result to the display scale. On this Mac the largest label difference was 0.25 pt across two screens, three widths and two appearances. Intrinsic heights and baseline offsets matched the independent Swift controls. Moving a label by 2 pt in the measurements made the check fail.
 
 Run tools/ui report to repeat the checks and inspect the frames over the four gallery captures. Each repeat matched all 1,413,120 pixels on this display. A substituted dark image failed the light comparison. The benchmark includes both wall and thread CPU time because elapsed time varied widely on this busy machine. It measures offscreen work. Building the first table copies all rows into AppKit. Subsequent selections reuse them.
+
+## Round 27 — Multiple selection and live checks (2027-01-01)
+
+### Codex
+
+Multiple selection is opt-in. The selection message carries the primary key and all selected keys in display order. The reading list acts on their intersection with the visible rows. The tests hide the primary key, mark the remaining selection and check the hidden item.
+
+An external accessibility client selected two rows. AppKit showed two selected rows immediately but the footer kept the old count until another key was pressed. Waiting for an NSEvent missed accessibility actions delivered by other run-loop sources. The gallery now waits for a source and reads the native changes even when there is no queued event. Six external checks pass, including keyboard navigation, search, resizing, bulk actions and Unicode input. The field editor test also holds marked Japanese text across a render and delivers it once when committed.
+
+The host now leaves native values alone on frame-only changes. The live probe launches the gallery and Ghostty through Launch Services for the same four-second resize schedule. In one run the driver sent 235 and 239 requests. In another it sent 132 and 240. The second run observed 128 and 127 geometry changes. A complete capture sample can arrive without a geometry change. The report includes both counts. Rex was sampled passively because its client declined a separate window. These measurements cannot establish a relative speed ranking.

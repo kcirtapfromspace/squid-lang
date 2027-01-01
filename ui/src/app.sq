@@ -81,19 +81,23 @@ pub fn run<S, M>(options: Options, initial: S, draw: fn(S, mut kit.View(M)) !all
     let _ = objc.send(application, "finishLaunching")
     let _ = objc.send_int(application, "activateIgnoringOtherApps:", 1)
     let mode = objc.text("kCFRunLoopDefaultMode")
-    let forever = objc.send(objc.class("NSDate"), "distantFuture")
+    let poll = objc.send(objc.class("NSDate"), "distantPast")
     while objc.ask_bool(w, "isVisible") || objc.ask_bool(w, "isMiniaturized") {
         let iteration = objc.push()
         defer objc.pop(iteration)
         let size = objc.ask_rect(host.parent, "bounds").size
         let scale = objc.ask_float(w, "backingScaleFactor")
-        let e = objc.next_event(application, forever, mode)
+        let e = objc.next_event(application, poll, mode)
+        if objc.ask_int(e, "type") == 0 {
+            objc.wait_source(mode)
+            e = objc.next_event(application, poll, mode)
+        }
         // Command-F is opt-in and falls through to the normal responder chain.
         if !options.find_key.is_empty() && objc.ask_int(e, "type") == 10
             && (objc.ask_int(e, "modifierFlags") & 0x1e0000) == 0x100000
             && objc.string(objc.send(e, "charactersIgnoringModifiers")) == "f"
             && host.focus(options.find_key, true) { continue }
-        let _ = objc.send_ptr(application, "sendEvent:", e)
+        if objc.ask_int(e, "type") != 0 { let _ = objc.send_ptr(application, "sendEvent:", e) }
         let changed = false
         for event in host.edits(view) {
             update(mut state, event)

@@ -1,11 +1,11 @@
-/// Native, single-selection tables. AppKit supplies row rendering, keyboard
+/// Native, key-based tables. AppKit supplies row rendering, keyboard
 /// navigation, accessibility, column resizing and scrolling. Squid owns order.
 import "./collection"
 import "./objc"
 
 pub struct Native {
     table: ptr, controller: ptr, columns: Vec(ptr)
-    data: collection.Table, index: i64, sortable: bool, order: collection.Order
+    data: collection.Table, indices: Vec(i64), sortable: bool, order: collection.Order
 }
 
 // Binding paths must depend only on column numbers. Display text stays data.
@@ -29,7 +29,7 @@ pub fn mount(scroll: ptr, data: collection.Table, key: str, sortable: bool) !all
     let _ = objc.send_ptr(table, "setIdentifier:", objc.text(key))
     let _ = objc.send_int(table, "setStyle:", 2)
     let _ = objc.send_int(table, "setAllowsColumnReordering:", 0)
-    let _ = objc.send_int(table, "setAllowsMultipleSelection:", 0)
+    let _ = objc.send_int(table, "setAllowsMultipleSelection:", if data.multiple { 1 } else { 0 })
     let _ = objc.send_int(table, "setAllowsEmptySelection:", 1)
     let _ = objc.send_int(table, "setUsesAlternatingRowBackgroundColors:", if data.alternating { 1 } else { 0 })
     let _ = objc.send_float(table, "setRowHeight:", 18.0)
@@ -66,9 +66,9 @@ pub fn mount(scroll: ptr, data: collection.Table, key: str, sortable: bool) !all
     if sortable { show_order(table, data.order) }
     let _ = objc.send_ptr(scroll, "setDocumentView:", table)
     let _ = objc.send(table, "sizeToFit")
-    let index = data.index()
-    objc.select_row(table, index)
-    Native { table, controller, columns, data, index, sortable, order: data.order }
+    let indices = data.indices()
+    objc.select_rows(table, indices, data.index())
+    Native { table, controller, columns, data, indices, sortable, order: data.order }
 }
 
 fn show_order(table: ptr, order: collection.Order) !alloc !ffi {
@@ -94,7 +94,7 @@ pub fn Native.request(mut self) !alloc !ffi -> Option(collection.Order) {
 }
 
 pub fn Native.compatible(self, data: collection.Table, sortable: bool) -> bool {
-    sortable == self.sortable && self.data.columns == data.columns && self.data.header == data.header && self.data.alternating == data.alternating
+    sortable == self.sortable && self.data.multiple == data.multiple && self.data.columns == data.columns && self.data.header == data.header && self.data.alternating == data.alternating
 }
 
 pub fn Native.update(mut self, data: collection.Table) !alloc !ffi {
@@ -106,10 +106,10 @@ pub fn Native.update(mut self, data: collection.Table) !alloc !ffi {
     }
     // An application can decline a native selection. Restore its declared key
     // on the next render even when the model itself did not change.
-    let index = data.index()
-    if reload || self.index != index {
-        self.index = index
-        objc.select_row(self.table, index)
+    let indices = data.indices()
+    if reload || self.indices != indices {
+        self.indices = indices
+        objc.select_rows(self.table, indices, data.index())
     }
     self.data = data
 }

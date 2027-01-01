@@ -8,6 +8,8 @@ pub struct Table {
     columns: Vec(Column) = []
     rows: Vec(Row) = []
     selected: str = ""
+    multiple: bool = false
+    additional: Vec(str) = []
     header: bool = true
     alternating: bool = true
 }
@@ -25,6 +27,15 @@ pub fn Table.validate(self) !alloc -> Result(unit) {
             return .err(error("invalid table column"))
         }
     }
+    if !self.additional.is_empty() {
+        if !self.multiple || self.selected.is_empty() { return .err(error("expected a primary selection and multiple mode")) }
+        let unique: HashSet(str) = HashSet.new()
+        let _ = unique.insert(self.selected)
+        for key in self.additional {
+            if key.is_empty() || unique.contains(key) { return .err(error("invalid additional selection")) }
+            let _ = unique.insert(key)
+        }
+    }
     let seen: HashSet(str) = HashSet.new()
     for r in self.rows {
         if r.key.is_empty() || seen.contains(r.key) { return .err(error("missing or duplicate row key")) }
@@ -39,6 +50,25 @@ pub fn Table.index(self) -> i64 {
         for i, row in self.rows { if row.key == self.selected { return i } }
     }
     -1
+}
+
+/// Only visible selections can participate in a bulk action.
+pub fn Table.indices(self) !alloc -> Vec(i64) {
+    let result: Vec(i64) = []
+    if self.additional.is_empty() {
+        let i = self.index()
+        if i >= 0 { result.push(i) }
+        return result
+    }
+    let keys: HashSet(str) = HashSet.new()
+    let _ = keys.insert(self.selected)
+    for key in self.additional { let _ = keys.insert(key) }
+    for i, row in self.rows { if keys.contains(row.key) { result.push(i) } }
+    result
+}
+
+pub fn Table.selected_keys(self) !alloc -> Vec(str) {
+    self.indices().map(|i| self.rows[i].key)
 }
 
 pub fn Table.key_at(self, index: i64) -> str {
@@ -85,5 +115,20 @@ test "reject malformed tables before mounting" {
     assert(t.validate().is_err())
     t.rows = []
     t.columns[0].minimum = 180.0
+    assert(t.validate().is_err())
+}
+
+test "selection follows the displayed order and excludes hidden keys" {
+    let t = list("Title", [Row { key: "a", cells: ["Two"] }, Row { key: "b", cells: ["One"] }], "a")
+    t.additional = ["b"]
+    assert(t.validate().is_err())
+    t.multiple = true
+    t.validate()?
+    assert_eq(t.sorted(0, false)?.selected_keys(), ["b", "a"])
+    assert_eq(t.matching("One").selected_keys(), ["b"])
+    assert_eq(t.selected_keys(), ["a", "b"])
+    t.additional = ["a"]
+    assert(t.validate().is_err())
+    t.additional = [""]
     assert(t.validate().is_err())
 }

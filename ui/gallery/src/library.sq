@@ -7,6 +7,7 @@ pub struct Shelf {
     order: collection.Order = collection.Order {}
     compact: bool = false
     selected: str = ""
+    additional: Vec(str) = []
     read: HashSet(str) = HashSet.new()
 }
 
@@ -57,21 +58,27 @@ pub fn Shelf.visible(self) !alloc -> collection.Table {
             collection.Column { title: "Title", width: 300.0, minimum: 150.0 },
             collection.Column { title: "Source", width: 140.0, minimum: 100.0 },
             collection.Column { title: "Status", width: 88.0, minimum: 72.0 }
-        ], rows, selected: self.selected
+        ], rows, selected: self.selected, multiple: true, additional: self.additional
     }.matching(self.query)
     if self.order.column >= 0 {
         full = full.sorted(self.order.column, self.order.descending) ?? full
     }
     if self.compact {
-        return collection.list("Title", full.rows.map(|r| collection.Row { key: r.key, cells: [r.cells[0]] }), self.selected)
+        let list = collection.list("Title", full.rows.map(|r| collection.Row { key: r.key, cells: [r.cells[0]] }), self.selected)
+        list.multiple = true
+        list.additional = self.additional
+        return list
     }
     full
 }
 
 pub fn Shelf.toggle(mut self) !alloc {
-    if self.visible().index() < 0 { return }
-    if self.read.contains(self.selected) { let _ = self.read.remove(self.selected) }
-    else { let _ = self.read.insert(self.selected) }
+    let keys = self.visible().selected_keys()
+    let mark = keys.any(|k| !self.read.contains(k))
+    for key in keys {
+        if mark { let _ = self.read.insert(key) }
+        else { let _ = self.read.remove(key) }
+    }
 }
 
 test "an invisible selection cannot change a hidden item" {
@@ -88,4 +95,19 @@ test "an invisible selection cannot change a hidden item" {
     shelf.filter = 2
     shelf.order.column = 0
     assert_eq(shelf.visible().key_at(shelf.visible().index()), "tide")
+}
+
+test "bulk changes ignore filtered selections including a hidden primary" {
+    let shelf = initial()
+    shelf.additional = ["type", "train"]
+    shelf.query = "letterform"
+    shelf.toggle()
+    assert(shelf.read.contains("type"))
+    assert(!shelf.read.contains("tide"))
+    shelf.query = ""
+    shelf.compact = true
+    shelf.toggle()
+    assert(shelf.read.contains("tide") && shelf.read.contains("train") && shelf.read.contains("type"))
+    shelf.toggle()
+    assert(!shelf.read.contains("tide") && !shelf.read.contains("train") && !shelf.read.contains("type"))
 }

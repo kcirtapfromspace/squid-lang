@@ -22,8 +22,8 @@ case "${1:-help}" in
         done
         "$compiler" test gallery/src/library.sq
         exit ;;
-    gallery|snapshot|compare|inspect|audit|report|bench|build) ;;
-    *) echo "usage: tools/ui {gallery|build|test [samples]|audit|report|inspect [--library] [--dark] [--narrow|--wide]|snapshot|compare DIR|bench}"; exit 2 ;;
+    gallery|snapshot|compare|inspect|audit|report|live|accessibility|bench|build) ;;
+    *) echo "usage: tools/ui {gallery|build|test [samples]|audit|report [--live]|accessibility|live|inspect [--library] [--dark] [--narrow|--wide]|snapshot|compare DIR|bench}"; exit 2 ;;
 esac
 if [ "$(uname -s)" != Darwin ]; then echo "AppKit needs macOS. Use tools/ui test for portable checks." >&2; exit 1; fi
 # v1 lacks the Objective-C FFI. Build the pinned compiler without switching branches.
@@ -65,21 +65,54 @@ capture() {
     done
 }
 
+bundle="$out/Squid UI.app"
+build_bundle() {
+    mkdir -p "$bundle/Contents/MacOS"
+    cp gallery/Info.plist "$bundle/Contents/"
+    cp "$bin" "$bundle/Contents/MacOS/gallery.new"
+    mv "$bundle/Contents/MacOS/gallery.new" "$bundle/Contents/MacOS/gallery"
+    codesign --force --sign - "$bundle"
+    codesign --verify --strict "$bundle"
+}
+
+# AX probes only ever send actions to this process, which owns in-memory fixtures.
+check_accessibility() (
+    swiftc tests/accessibility.swift -o "$out/accessibility"
+    "$bin" &
+    pid=$!
+    trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
+    sleep 0.6
+    "$out/accessibility" "$pid" > "$out/accessibility.txt"
+    cat "$out/accessibility.txt"
+)
+
+check_live() {
+    swiftc -parse-as-library tests/live.swift -o "$out/live"
+    # A passive window sample uses timestamps only and never sends Rex actions.
+    rm -f "$out/rex.json" "$out/ghostty.json" "$out/squid.json"
+    rex_pid=$(pgrep -x Rex | head -1)
+    if [ -n "$rex_pid" ]; then
+        "$out/live" Rex "$rex_pid" "$out/rex.json" || echo "Rex passive sample unavailable" >&2
+    fi
+    build_bundle
+    "$out/live" "Squid UI" "$bundle" "$out/squid.json"
+    if [ -d /Applications/Ghostty.app ]; then
+        "$out/live" Ghostty launch "$out/ghostty.json"
+    fi
+}
+
 case "$1" in
-    build)
-        bundle="$out/Squid UI.app"
-        mkdir -p "$bundle/Contents/MacOS"
-        cp gallery/Info.plist "$bundle/Contents/"
-        cp "$bin" "$bundle/Contents/MacOS/gallery.new"
-        mv "$bundle/Contents/MacOS/gallery.new" "$bundle/Contents/MacOS/gallery"
-        codesign --force --sign - "$bundle"
-        codesign --verify --strict "$bundle"
-        echo "$bundle" ;;
+    build) build_bundle; echo "$bundle" ;;
     gallery) exec "$bin" ;;
+    accessibility) check_accessibility ;;
+    live) check_live ;;
     bench) exec "$bin" --bench ;;
     inspect) shift; exec "$bin" --probe "$@" ;;
     audit|report)
-        if [ "$1" = report ]; then rm -f "$out/report.html"; fi
+        if [ "$1" = report ] && [ "${2:-}" = --live ]; then
+            check_live
+            check_accessibility
+        fi
         SQUIDC="$compiler" "$base/tools/ui" test
         swiftc tests/reference.swift -o "$out/reference"
         for mode in light dark; do
@@ -106,7 +139,7 @@ case "$1" in
                 exit 1
             fi
             cat "$out/compare.txt"
-            python3 tests/report.py "$out"
+            python3 tests/report.py "$out" "${2:-}"
         fi ;;
     snapshot|compare)
         capture "$out"

@@ -46,6 +46,30 @@ rows = "".join("<tr>" + "".join(f"<td>{escape(str(r[k]))}</td>" for k in columns
 checks_html = "".join(f"<li>{escape(check)} · {count} runs</li>" for check, count in checks.items())
 alignment = max(row["alignmentDelta"] for row in records.values())
 today = datetime.datetime.now().astimezone().strftime("%Y-%m-%d · %H:%M %Z")
+live = ""
+if "--live" in sys.argv[2:]:
+    actions = (out / "accessibility.txt").read_text().splitlines()
+    if not actions or not all(line.startswith("PASS ") for line in actions):
+        raise ValueError("Missing accessibility probe results")
+    live = "<h2>Accessibility</h2><p>These actions ran through the macOS accessibility interface.</p><ul>"
+    live += "".join(f"<li>{escape(line[5:])}</li>" for line in actions) + "</ul>"
+    live += """<h2>Live window timing</h2>
+<p>Each resize run requests a 780–1020 pt width sweep over four seconds. The driver targets 60 steps per second and skips late steps.
+Geometry changes count observed changes in the captured window rectangle. The two counts can differ.</p>
+<div class="scroll"><table><thead><tr><th>App</th><th>Activity</th><th>Seconds</th><th>Requests</th>
+<th>Geometry changes</th><th>Frames</th><th>p50 gap (ms)</th><th>p95 gap (ms)</th></tr></thead><tbody>"""
+    for name in ("squid", "ghostty", "rex"):
+        path = out / f"{name}.json"
+        if name != "squid" and not path.exists():
+            live += f'<tr><td>{name.capitalize()}</td><td colspan="7">No sample available</td></tr>'
+            continue
+        record = json.loads(path.read_text())
+        series = [record["app"] + " " + record.get("version", ""), record["workload"], f'{record["seconds"]:.2f}', record["requests"],
+                  record["geometryChanges"], record["frames"], f'{record["p50"]:.2f}', f'{record["p95"]:.2f}']
+        live += "<tr>" + "".join(f"<td>{escape(str(x))}</td>" for x in series) + "</tr>"
+    live += """</tbody></table></div>
+<p>Gaps are between complete ScreenCaptureKit samples. They include capture and scheduling effects and do not measure input latency or GPU frame rate.
+Rex is observed during ordinary use. Its workload differs from the resize tests, so these numbers cannot rank the apps.</p>"""
 html = """<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Squid UI · Native UI audit</title>
@@ -88,9 +112,11 @@ Label offset measures adjacent text against its control. Each limit is 0.5 pt. T
 <details><summary>Native interaction checks</summary><ul>{checks_html}</ul></details>
 <h2>Repeat captures</h2><p>Two captures on this display, compared in sRGB. This measures repeatability within a run.</p>
 <pre>{escape((out / "compare.txt").read_text().strip())}</pre>
+{live}
 <h2>Offscreen timing</h2><p>100 warmups before 1,000 samples per series. The first mount is a single measurement.
 Wall time includes waits and scheduling. Thread CPU counts work on the calling thread. Display latency is unmeasured.</p>
 <pre>{escape((out / "bench.txt").read_text().strip())}</pre></body></html>
 """
-(out / "report.html").write_text(html)
+(out / "report.tmp").write_text(html)
+(out / "report.tmp").replace(out / "report.html")
 print(out / "report.html")

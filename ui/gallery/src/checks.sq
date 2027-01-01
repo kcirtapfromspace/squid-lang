@@ -21,7 +21,7 @@ fn verify(host: mac.Host, v: kit.View(sample.Message)) !alloc !ffi -> Result(uni
     if objc.ask_int(native.table, "numberOfRows") != data.rows.len() || objc.ask_int(objects, "count") != data.rows.len() {
         return .err(error("wrong native row count"))
     }
-    if objc.ask_int(native.table, "selectedRow") != data.index() { return .err(error("wrong selected row")) }
+    if objc.row_indices(native.table) != data.indices() { return .err(error("wrong selected row")) }
     for i, row in data.rows {
         let record = objc.send_int(objects, "objectAtIndex:", i)
         for j, cell in row.cells {
@@ -56,6 +56,21 @@ pub fn reading(w: ptr, mut host: mac.Host, mut v: kit.View(sample.Message)) !all
         verify(host, v)?
     }
     print("PASS controlled selection and keyboard focus through window resizing")
+    objc.select_rows(table, [0, 2, 5], 5)
+    let batch = host.edits(v)
+    if batch.len() != 1 || batch[0].keys != ["tide", "type", "map"] || !host.edits(v).is_empty() {
+        return .err(error("incorrect multi-selection"))
+    }
+    sample.update(mut s, batch[0])
+    s.shelf.query = "Shoreline"
+    redraw(w, mut host, mut v, s)?
+    verify(host, v)?
+    s.shelf.toggle()
+    if !s.shelf.read.contains("tide") || s.shelf.read.contains("type") { return .err(error("bulk action crossed filter")) }
+    s.shelf = library.initial()
+    redraw(w, mut host, mut v, s)?
+    verify(host, v)?
+    print("PASS native multi-selection and filtered bulk action")
     // A native selection moves by index and must be reported once by key.
     objc.select_row(table, 5)
     let selection = host.edits(v)
@@ -117,5 +132,30 @@ pub fn reading(w: ptr, mut host: mac.Host, mut v: kit.View(sample.Message)) !all
     redraw(w, mut host, mut v, s)?
     if host.tables.len() != 0 || host.control("articles").is_some() { return .err(error("stale table after switching pages")) }
     print("PASS scroll retention and table removal")
+    .ok
+}
+
+struct Range { location: i64, length: i64 }
+extern fn _mark(editor: ptr, what: ptr, text: ptr, selection: Range, replace: Range) !ffi from "objc" as "objc_msgSend"
+
+/// Exercise the real NSTextInputClient field editor without changing keyboard sources.
+pub fn composition(mut host: mac.Host, v: kit.View(sample.Message)) !alloc !ffi !io -> Result(unit) {
+    if !host.focus("profile", true) { return .err(error("cannot focus profile")) }
+    let editor = objc.send(host.controls["profile"], "currentEditor")
+    if !objc.knows(editor, "setMarkedText:selectedRange:replacementRange:") { return .err(error("missing text client")) }
+    let mark = objc.selector("setMarkedText:selectedRange:replacementRange:")
+    _mark(editor, mark, objc.text("とうきょう"), Range { location: 5, length: 0 }, Range { location: 0, length: 8 })
+    if !objc.ask_bool(editor, "hasMarkedText") || !host.edits(v).is_empty() {
+        return .err(error("premature edit during text composition"))
+    }
+    host.render(v)
+    if !objc.ask_bool(editor, "hasMarkedText") { return .err(error("render discarded marked text")) }
+    _mark(editor, mark, objc.text("東京"), Range { location: 2, length: 0 }, Range { location: 0, length: 5 })
+    let _ = objc.send(editor, "unmarkText")
+    let edits = host.edits(v)
+    if edits.len() != 1 || edits[0].message != .name || edits[0].text != "東京" || !host.edits(v).is_empty() {
+        return .err(error("composition must deliver exactly one committed edit"))
+    }
+    print("PASS marked text retained until a single Unicode commit")
     .ok
 }

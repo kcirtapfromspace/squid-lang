@@ -150,3 +150,36 @@ extern fn _descriptor(to: ptr, what: ptr, key: ptr, ascending: bool) !ffi -> ptr
 pub fn descriptor(key: str, ascending: bool) !alloc !ffi -> ptr {
     _descriptor(class("NSSortDescriptor"), selector("sortDescriptorWithKey:ascending:"), text(key), ascending)
 }
+
+pub fn row_indices(table: ptr) !alloc !ffi -> Vec(i64) {
+    let indexes = send(table, "selectedRowIndexes")
+    let count = ask_int(indexes, "count")
+    let result: Vec(i64) = []
+    let index = ask_int(indexes, "firstIndex")
+    let next = selector("indexGreaterThanIndex:")
+    for i in 0..count {
+        result.push(index)
+        if i + 1 < count { index = _ask_int_at(indexes, next, index) }
+    }
+    result
+}
+
+pub fn select_rows(table: ptr, indices: Vec(i64), primary: i64) !alloc !ffi {
+    if indices.is_empty() {
+        select_row(table, -1)
+        return
+    }
+    if indices.len() == 1 {
+        select_row(table, indices[0])
+        return
+    }
+    let indexes = send(class("NSMutableIndexSet"), "indexSet")
+    for i in indices { let _ = send_int(indexes, "addIndex:", i) }
+    _select(table, selector("selectRowIndexes:byExtendingSelection:"), indexes, false)
+    let _ = send_int(table, "scrollRowToVisible:", if primary >= 0 { primary } else { indices[0] })
+}
+
+// AX actions, input methods and window geometry changes can run without an
+// NSEvent. Return after a run-loop source fires so the host can read edits.
+extern fn CFRunLoopRunInMode(mode: ptr, seconds: f64, once: bool) !ffi -> i32 from "CoreFoundation.framework"
+pub fn wait_source(mode: ptr) !ffi { let _ = CFRunLoopRunInMode(mode, 86400.0, true) }

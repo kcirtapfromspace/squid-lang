@@ -15,7 +15,8 @@ fn reading_list(s: library.Shelf, mut v: kit.View(Message)) !alloc {
     let data = s.visible()
     let n = data.rows.len()
     let unread = data.rows.count(|r| !s.read.contains(r.key))
-    let active = data.index() >= 0
+    let selection = data.selected_keys()
+    let active = !selection.is_empty()
     v.add(kit.Item { key: "filters", role: .row, gap: 8.0 })
     v.bind(kit.Item { key: "search", role: .search, label: "Search titles and sources", text: s.query, tip: "Find (⌘F)" }, .find)
     v.bind(kit.Item { key: "filter", role: .choice, label: "Show articles", options: ["All articles", "Unread", "Read"], width: 112.0, value: s.filter.to_f64() }, .filter)
@@ -27,8 +28,9 @@ fn reading_list(s: library.Shelf, mut v: kit.View(Message)) !alloc {
     v.add(kit.Item { key: "footer", role: .row, baseline: "mark", height: 34.0, gap: 8.0 })
     v.icon("compact", if s.compact { "Show table" } else { "Show list" }, if s.compact { "tablecells" } else { "list.bullet" }, true, .compact)
     let summary = if n == 0 { "No matching articles" } else if n == 1 { "1 article" } else { "${n} articles" }
-    v.add(kit.Item { key: "summary", role: .caption, label: if n == 0 { summary } else { "${summary}   ·   ${unread} unread" } })
-    let title = if active && s.read.contains(s.selected) { "Mark as unread" } else { "Mark as read" }
+    let detail = if selection.len() > 1 { "${selection.len()} selected" } else { "${unread} unread" }
+    v.add(kit.Item { key: "summary", role: .caption, label: if n == 0 { summary } else { "${summary}   ·   ${detail}" } })
+    let title = if active && !selection.any(|k| !s.read.contains(k)) { "Mark as unread" } else { "Mark as read" }
     v.bind(kit.Item { key: "mark", role: .button, label: title, width: 138.0, enabled: active }, .mark)
     v.end()
 }
@@ -85,7 +87,10 @@ pub fn update(mut s: State, e: kit.Event(Message)) !alloc {
     }
     if s.reading {
         match e.message {
-            .select => s.shelf.selected = e.text
+            .select => {
+                s.shelf.selected = e.text
+                s.shelf.additional = e.keys.filter(|k| k != e.text)
+            }
             .find => s.shelf.query = e.text
             .filter => s.shelf.filter = e.value.to_i64()
             .header => s.shelf.order = e.order

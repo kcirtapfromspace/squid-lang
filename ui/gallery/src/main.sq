@@ -57,6 +57,8 @@ fn probe(args: Vec(str)) !alloc !ffi !io -> Result(unit) {
         print("${key} ${r.origin.x} ${r.origin.y} ${r.size.width} ${r.size.height} ${role} ${intrinsic.height} ${objc.ask_float(p, "firstBaselineOffsetFromTop")}")
     }
     if reading { return checks.reading(w, mut host, mut v) }
+    checks.composition(mut host, v)?
+    host.render(v)
     let field = host.controls["profile"]
     let _ = objc.send_ptr(host.controls["tabs"], "performClick:", w)
     let .some(e) = host.next(v) else { return .err(error("missing native action")) }

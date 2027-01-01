@@ -163,10 +163,13 @@ pub fn Host.render<M>(mut self, view: kit.View(M)) !alloc !ffi {
             let _ = objc.send_ptr(self.parent, "addSubview:", control)
         }
         let p = self.controls[item.key]
-        if old != .some(item) {
-            if item.role != .table { update(p, item, old) }
-            self.previous[item.key] = item
-        }
+        // Layout-only changes must not reassign native titles, symbol images,
+        // selection or enabled state. Keep the last frame for baseline placement.
+        let before = old ?? kit.Item { key: "", role: .space }
+        before.frame = item.frame
+        let changed = before != item
+        if changed && item.role != .table { update(p, item, old) }
+        if old != .some(item) { self.previous[item.key] = item }
         // Wait for the reference control's final frame before placing a label.
         if aligned.contains(item.key) { continue }
         let r = item.frame
@@ -180,7 +183,7 @@ pub fn Host.render<M>(mut self, view: kit.View(M)) !alloc !ffi {
             let data = view.tables[item.key]
             if old.is_none() { self.tables[item.key] = table.mount(p, data, item.key, sortable) }
             else { self.tables[item.key].update(data) }
-            if old != .some(item) {
+            if changed {
                 let t = self.tables[item.key].table
                 if refocus && item.enabled { let _ = objc.focus(t) }
                 string(t, "setAccessibilityLabel:", item.label)
@@ -238,10 +241,11 @@ pub fn Host.edits<M>(mut self, view: kit.View(M)) !alloc !ffi -> Vec(kit.Event(M
             if let .some(message) = view.sorts.get(item.key) {
                 if let .some(order) = self.tables[item.key].request() { events.push(kit.Event { message, order }) }
             }
-            let index = objc.ask_int(self.tables[item.key].table, "selectedRow")
-            if index != self.tables[item.key].index {
-                self.tables[item.key].index = index
-                if let .some(event) = view.event(item.key, index.to_f64(), "") { events.push(event) }
+            let p = self.tables[item.key].table
+            let indices = objc.row_indices(p)
+            if indices != self.tables[item.key].indices {
+                self.tables[item.key].indices = indices
+                if let .some(event) = view.selection(item.key, objc.ask_int(p, "selectedRow"), indices) { events.push(event) }
             }
             continue
         }
