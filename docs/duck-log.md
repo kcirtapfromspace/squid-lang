@@ -21099,3 +21099,23 @@ The guard, `evals/heldout2/run.py --rounds 10`, which times nothing of this bran
 - Where a default is read by itself before its turn, a mistake in it is said in the words of the default by itself ("found `T`" where it was "found `str`"), and a second message about the expression around it (`TYP_NOT_GENERIC`, `TYP_CANNOT_INFER`) comes only after the first mistake is mended. Such programs are refused either way.
 - The two compilers word one message differently: for `match x { [.., true] => 1 }` on a `[bool; 7]` the one in Zig says `[..false]` is not covered and the one in Squid `[.., false]`. `tests/self.py all` finds it (`random: 999/1000 equal`) with and without this branch.
 - `tests/fuzz.py` and `tests/flow.py` do not make `entry` yet; they were being rewritten on another branch. The shapes they should learn are in the report of this branch.
+
+## Round 53: stopped before it had heard the question, 2027-01-01
+
+Pull request #6 had two red jobs, and neither said anything about its changes.
+
+One never ran. `pack / try (macos-latest)`: "The job was not acquired by Runner of type hosted even after multiple attempts". GitHub had no Mac for it in 37 minutes. The same job ran and passed on the commit above it, in pull request #7. There is nothing to repair in a job that did not start.
+
+The other was a test, in `test (ubuntu-latest, all)`, suite `ws`:
+
+    File "tests/ws.py", line 1017, in test_life_and_limits
+        assert len(read_frame(s)[5]) == size
+    AssertionError
+
+**The cause.** The case "A Close is the last thing that is sent, and it arrives, whatever waits before it" asks the server for a message of a given size, sleeps 0.1 s, and then either sends a ping and "close" or stops the server. A server that is stopped before it has read the question owes no message and says goodbye at once, with Close 1001, and then the first frame is not the message. On the runner the server is built with the sanitizers, and four other cases of the suite run in threads beside it. Tried here: stopped 0.1 s after the question, the message came first in 40 runs of 40; stopped at once, the Close came first in 40 of 40; stopped after 1 ms, in 39 of 40. The old assertion did not say what it had read, so this is the likely course of the run on GitHub and not a shown one.
+
+**The repair**: the client waits until the first byte of the message is there, with `recv` and `MSG_PEEK` as `test_close_behind_a_blocked_message` does already, and only then goes on. That byte has to be the start of a text frame, the frame that is read has to be a text of the size asked for, and the assertion says what came instead. The suite passed 7 times of 7 here.
+
+**Codex** found no fault in it. It made the cause more exact: the stop can also win after the server has read the size, while it still makes the message, because `ws.c` marks the connection when it queues the Close and `ws.sq` looks at that mark before it begins to send. It said what the wait takes away: the case no longer meets a stop that comes before the message, which it was never for, and as before it cannot know that the message is still on its way when the stop comes. Its suggestion to look at the first byte and at the kind of the frame was taken. It ran nothing.
+
+**Left as they are**: three more places in `tests/ws.py` where, as Codex saw, a sleep stands for something that nobody checks. `/late` stops the server 0.2 s after a timer is started, before the handshake. `/busy` and `/note` give a worker 0.2 s to be taken and a request 0.1 s to wait. `/patient` gives a first time limit 0.35 s to pass. None of them has failed.

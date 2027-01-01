@@ -1006,6 +1006,9 @@ def test_life_and_limits(server_bin: str):
                 s = ws_handshake(port, "/order", timeout=10.0)[0]
                 with s:
                     s.sendall(build_frame(1, b"%d" % size, mask_key=mk))
+                    # The server has begun the message once its first byte is here. Stopped before it has read what was asked
+                    # for, it owes no message, and says goodbye at once.
+                    assert s.recv(1, socket.MSG_PEEK) == b"\x81", (size, how)
                     time.sleep(0.1)
                     if how == "close":
                         s.sendall(build_frame(9, b"first", mask_key=mk) + build_frame(1, b"close", mask_key=mk))
@@ -1014,7 +1017,8 @@ def test_life_and_limits(server_bin: str):
                     else:
                         p.terminate()
                     time.sleep(0.05)
-                    assert len(read_frame(s)[5]) == size
+                    frame = read_frame(s)
+                    assert (frame[2], len(frame[5])) == (1, size), (size, how, frame[2], frame[5][:20])
                     while (frame := read_frame(s))[2] == 10:
                         pass
                     want = b"\x03\xe8bye" if how == "close" else b"\x03\xe9"
