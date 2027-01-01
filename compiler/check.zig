@@ -1117,7 +1117,7 @@ const Ctx = struct {
                     for (w[0..k.payload.len], 0..) |x, j| {
                         if (k.more and j == from) text.appendSlice(s.arena, if (j > 0) ", .." else "..") catch @panic("out of memory");
                         if (k.more and j >= from and j < to) continue;
-                        if (j > 0) text.appendSlice(s.arena, ", ") catch @panic("out of memory");
+                        if (j > 0 or (k.more and from == 0)) text.appendSlice(s.arena, ", ") catch @panic("out of memory");
                         text.appendSlice(s.arena, x) catch @panic("out of memory");
                     }
                     if (k.more and from == k.payload.len) text.appendSlice(s.arena, if (from > 0) ", .." else "..") catch @panic("out of memory");

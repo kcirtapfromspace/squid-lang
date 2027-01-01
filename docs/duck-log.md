@@ -21119,3 +21119,19 @@ The other was a test, in `test (ubuntu-latest, all)`, suite `ws`:
 **Codex** found no fault in it. It made the cause more exact: the stop can also win after the server has read the size, while it still makes the message, because `ws.c` marks the connection when it queues the Close and `ws.sq` looks at that mark before it begins to send. It said what the wait takes away: the case no longer meets a stop that comes before the message, which it was never for, and as before it cannot know that the message is still on its way when the stop comes. Its suggestion to look at the first byte and at the kind of the frame was taken. It ran nothing.
 
 **Left as they are**: three more places in `tests/ws.py` where, as Codex saw, a sleep stands for something that nobody checks. `/late` stops the server 0.2 s after a timer is started, before the handshake. `/busy` and `/note` give a worker 0.2 s to be taken and a request 0.1 s to wait. `/patient` gives a first time limit 0.35 s to pass. None of them has failed.
+
+## Round 54: two compilers and one comma, 2027-01-01
+
+The branch for `m.entry` found in passing that `tests/self.py all` said `random: 999/1000 equal`, with its changes and without them. For
+
+    fn j(x: [bool; 7]) -> i64 {
+        match x {
+            [.., true] => 1
+        }
+    }
+
+the compiler in Zig says "`[..false]` is not covered" and the one in Squid "`[.., false]`". The second is how such a pattern is written. In `check.zig` the comma before an element depended on its place alone, so the first element got none when a `..` stood before it. The condition now also holds then.
+
+The case is `k` in `tests/errors/array_patterns.sq`. The suite of errors looks at codes and lines only. What holds the two texts together is the comparison of the compilers, which reads these files: with the old wording 25 of 26 were equal, with the repair 26 of 26. Codex read both functions and compared them for 196,610 arrangements of up to twelve elements, and found no difference. It ran none of our suites.
+
+The compiler that is released is the one in Squid, so nobody who installed Squid saw the wrong text.
