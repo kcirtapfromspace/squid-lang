@@ -32,7 +32,10 @@ jobs:
       - uses: actions/attest@v4
         with:
           subject-path: dist/*
-      - run: gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "Squid ${TAG#v}, early alpha" --notes "An early alpha. What changed: https://squid-lang.org/changelog/#${TAG#v}" dist/*.tar.gz dist/llvm.sums dist/api-diff.txt dist/GUARANTEE.json dist/SHA256SUMS
+      - run: |
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "Squid ${TAG#v}, early alpha" \
+            --notes "An early alpha. What changed: https://squid-lang.org/changelog/#${TAG#v}" \
+            dist/*.tar.gz dist/llvm.sums dist/api-diff.txt dist/GUARANTEE.json dist/SHA256SUMS
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}

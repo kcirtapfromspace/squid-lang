@@ -209,7 +209,7 @@ fn settled(root: str, asked: str) !alloc !fs -> Option(str) {
 
 /// The changelog was at `/changes/`, and people look for releases under other names too.
 fn renamed(asked: str) -> Option(str) {
-    match asked.strip_suffix("/") ?? asked {
+    match asked.strip_suffix("/index.html") ?? (asked.strip_suffix("/") ?? asked) {
         "/changes" | "/releases" | "/release" => .some("/changelog/")
         _ => .none
     }
@@ -298,8 +298,8 @@ test "one address for every page" {
 }
 
 test "older addresses of the changelog lead to it" {
-    for old in ["/changes/", "/changes", "/releases/", "/release"] { assert_eq(renamed(old), .some("/changelog/")) }
-    for page in ["/changelog/", "/guide/", "/changes/x", "/"] { assert(renamed(page).is_none()) }
+    for old in ["/changes/", "/changes", "/changes/index.html", "/releases/", "/release"] { assert_eq(renamed(old), .some("/changelog/")) }
+    for page in ["/changelog/", "/guide/", "/changes/x", "/changesindex.html", "/"] { assert(renamed(page).is_none()) }
 }
 
 test "links cannot escape the document root" {
