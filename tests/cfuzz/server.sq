@@ -1,0 +1,74 @@
+//! The server that the harnesses `http`, `h2` and `ws` speak to, with every kind of answer that the library has.
+//! `driver.c` connects to it as a stranger would, and sends what the fuzzer chose.
+import "std/http"
+import "std/task"
+import "std/ws"
+
+extern fn cfuzz_run(mode: i64, port: i64) !ffi -> i64 from "c"
+
+fn answer(req: http.Incoming) !alloc !net -> http.Reply {
+    match req.segments() {
+        ["echo"] => ws.accept_with(req, ws.Accept { max_message: 65536 }, |socket| {
+            while let .some(m) = socket.receive()? {
+                match m {
+                    .text(t) => socket.send(t)?
+                    .binary(b) => socket.send_bytes(b)?
+                }
+            }
+            .ok
+        })
+        ["small"] => ws.accept_with(req, ws.Accept { max_message: 64, subprotocols: ["chat", "json"], origins: ["https://good.example"] }, |socket| {
+            socket.send(socket.subprotocol() ?? "none")?
+            while let .some(m) = socket.receive()? {
+                if let .text(t) = m { socket.send(t)? }
+            }
+            .ok
+        })
+        // Short of patience, so that a replay can afford a stranger who does not answer, and one who does not read.
+        ["talk"] => ws.accept_with(req, ws.Accept { ping_every: 0.3, ping_timeout: 0.6 }, |socket| {
+            socket.send("hello")?
+            socket.send_bytes("x".repeat(70000).bytes())?
+            socket.ping("p".bytes())?
+            let _ = socket.receive()?
+            socket.close(1000, "done")?
+            let _ = socket.receive()?
+            .ok
+        })
+        ["bye"] => ws.accept(req, |socket| {
+            socket.close(1001, "bye")?
+            .ok
+        })
+        ["body"] => http.Reply { status: 200, headers: [http.Header { name: "X-A", value: req.header("x-a") ?? "-" }], body: req.body }
+        ["big"] => http.text(200, "x".repeat(40000))
+        ["stream"] => http.stream(200, [http.Header { name: "X-S", value: "1" }], |out| {
+            if out.write_text("one").is_err() { return }
+            // A moment in which the client can leave, or send what nobody asked for.
+            let _ = out.wait(0.001)
+            let _ = out.write_text("two".repeat(3000))
+        })
+        // More than a megabyte, for a replay with a stranger who asks for it and reads none of it.
+        ["flood"] => http.stream(200, [], |out| {
+            for _ in 0..150 {
+                if out.write_text("drop".repeat(2250)).is_err() { return }
+            }
+        })
+        ["none"] => http.empty(204)
+        ["moved"] => http.redirect(302, "/")
+        ["wrong"] => http.text(200, "x").with_header("not a name", "v")
+        ["close"] => http.text(200, "bye").with_header("Connection", "close")
+        ["status", n] => http.text(n.to_i64() ?? 200, "s")
+        _ => {
+            let query = req.query.map(|q| "${q.name}=${q.value}").join("&")
+            http.text(200, "${req.method} ${req.path} ${req.raw_path} ${query} ${req.version} ${req.headers.len()} ${req.body.len()} ${req.header("x-a") ?? "-"} ${req.param("q") ?? "-"}\n")
+        }
+    }
+}
+
+fn main() !net !alloc !thread !ffi -> Result(unit) {
+    let server = http.listen(http.Server { host: "127.0.0.1", port: 0, threads: 2, idle: 1.0, max_body: 4096 })?
+    let running = task.spawn(|| server.run(answer))
+    let _ = cfuzz_run(1, server.port())
+    server.stop()
+    running.join()?
+    .ok
+}

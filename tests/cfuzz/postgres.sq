@@ -1,0 +1,62 @@
+//! `std/postgres` against a server that answers with the input: what it says when a client arrives, and then one part of the
+//! input for each question. libpq reads the messages; what our code makes of the rows and their text is what this looks at.
+import "std/postgres"
+
+extern fn cfuzz_listen(speaks: i64) !ffi -> i64 from "c"
+extern fn cfuzz_run(mode: i64, port: i64) !ffi -> i64 from "c"
+
+struct Row {
+    small: i16 = 0
+    count: u32 = 0
+    ratio: f64 = 0.0
+    yes: bool = false
+    name: str = ""
+    /// The one that has to be there, after some that need not.
+    id: i64
+    note: Option(str)
+    data: Vec(u8) = []
+    numbers: Vec(i64) = []
+    words: Vec(Option(str)) = []
+    flags: Vec(bool) = []
+    parts: Vec(f64) = []
+    /// A list of a type that the database made itself: its name is not known before, and is asked for.
+    moods: Vec(str) = []
+    /// Whole numbers of every other width.
+    tiny: i8 = 0
+    mid: i32 = 0
+    byte: u8 = 0
+    port: u16 = 0
+    huge: u64 = 0
+}
+
+pub fn one(data: Vec(u8), port: i64) !alloc !db !net {
+    let _ = data
+    let url = "postgres://u@127.0.0.1:${port}/d?sslmode=disable&gssencmode=disable&connect_timeout=2"
+    let db = match postgres.open_with(postgres.Options { url, connections: 2, wait: 1.0, timeout: 1.0 }) {
+        .ok(db) => db
+        .err(_) => return
+    }
+    let rows: Result(Vec(Row), postgres.DbError) = db.query("select * from t where id > $1", [.int(1)])
+    if let .err(e) = rows { let _ = e.show() }
+    let names: Result(Vec(str), postgres.DbError) = db.query("select name from t", [])
+    let _ = names
+    let lists: Result(Option(Vec(Option(i64))), postgres.DbError) = db.query_one("select numbers from t", [])
+    let _ = lists
+    let sums: Result(Option(f64), postgres.DbError) = db.query_one("select sum(ratio) from t", [])
+    let _ = sums
+    let _ = db.exec("update t set name = $1 where id = $2", [.text("a"), .int(2)])
+    let _ = db.transaction(|| {
+        let n = db.exec("delete from t where yes = $1", [.bool(true)])?
+        let blobs: Vec(Vec(u8)) = db.query("select data from t", [])?
+        .ok(if n > 0 { blobs.len() } else { 0 })
+    })
+    let _ = db.script("create table if not exists u (a int); drop table u")
+    if let .ok(listener) = db.listen("news") {
+        let _ = listener.next(0.002)
+    }
+}
+
+fn main() !alloc !db !net !ffi {
+    let port = cfuzz_listen(3)
+    if cfuzz_run(2, port) < 0 { one([], port) }
+}

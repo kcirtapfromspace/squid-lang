@@ -1,0 +1,31 @@
+//! A WebSocket client of ours, and a server that answers it with the input: the rest of its first reply, and then frames.
+import "std/ws"
+
+extern fn cfuzz_listen(speaks: i64) !ffi -> i64 from "c"
+extern fn cfuzz_run(mode: i64, port: i64) !ffi -> i64 from "c"
+
+pub fn one(data: Vec(u8), port: i64) !alloc !net {
+    let _ = data
+    let options = ws.Connect { timeout: 2.0, max_message: 65536, subprotocols: ["chat", "json"] }
+    let socket = match ws.connect_with("ws://127.0.0.1:${port}/x", options) {
+        .ok(s) => s
+        .err(_) => return
+    }
+    let _ = socket.set_timeout(2.0)
+    let _ = socket.subprotocol()
+    let n = 0
+    while n < 64 {
+        match socket.receive() {
+            .ok(.some(.text(t))) => { let _ = socket.send(t) }
+            .ok(.some(.binary(b))) => { let _ = socket.send_bytes(b) }
+            _ => break
+        }
+        n += 1
+    }
+    let _ = socket.close(1000, "bye")
+}
+
+fn main() !alloc !net !ffi {
+    let port = cfuzz_listen(2)
+    if cfuzz_run(2, port) < 0 { one([], port) }
+}

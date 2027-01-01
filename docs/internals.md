@@ -423,6 +423,7 @@ becomes a JavaScript error and ends the instance, because its memory may be half
 | `postgres.py` | `std/postgres` against a real server that it starts, and against a false one that breaks off or falls silent; skipped without PostgreSQL |
 | `ws.py` | `std/ws` against a client and a server written in Python from the RFC, frame by frame |
 | `scripts.py` | the Python scripts of the project read no name that nothing binds, such as a module that was never imported |
+| `cfuzz.py` | the C of the runtime that reads what strangers send (`http.c`, `_h2.c`, `ws.c`, `postgres.c`, `json.c`, `net.c`, `gzip.c`), inside real programs with the sanitizers: replays the inputs in `tests/cfuzz`; `cfuzz.py SECONDS` lets libFuzzer look for new ones by the code they reach (Linux) |
 
 Programs are built with the address and undefined-behaviour sanitizers, and a count of blocks never freed.
 `squidc test --sanitize PATH` and `squidc run --sanitize FILE` do the same for one file.

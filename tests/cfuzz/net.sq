@@ -1,0 +1,45 @@
+//! A connection of std/net, and a server that answers it with the input: read as lines, and then as bytes.
+import "std/net"
+
+extern fn cfuzz_listen(speaks: i64) !ffi -> i64 from "c"
+extern fn cfuzz_run(mode: i64, port: i64) !ffi -> i64 from "c"
+
+pub fn one(data: Vec(u8), port: i64) !alloc !net !panic {
+    let conn = match net.connect("127.0.0.1", port, 2.0) {
+        .ok(c) => c
+        .err(_) => return
+    }
+    let _ = conn.set_timeout(2.0)
+    // What comes is also what says how it is read: so many lines first, and then the rest as bytes, so many at a time.
+    let lines = if data.len() > 0 { data[0].to_i64() % 40 } else { 40 }
+    let most = if data.len() > 1 { data[1].to_i64() + 1 } else { 256 }
+    let got = 0
+    let n = 0
+    while n < lines {
+        match conn.read_line() {
+            .ok(.some(line)) => got += line.len()
+            .ok(.none) => break
+            // A line longer than the limit. What has come of it is still there to be read.
+            .err(_) => break
+        }
+        n += 1
+    }
+    while true {
+        match conn.read(most) {
+            .ok(bytes) => {
+                if bytes.len() == 0 { break }
+                assert(bytes.len() <= most)
+                got += bytes.len()
+            }
+            .err(_) => break
+        }
+    }
+    // Nothing is made up: a line loses its ending, and a byte that is not text becomes three.
+    assert(got <= data.len() * 3)
+    let _ = conn.close()
+}
+
+fn main() !alloc !net !ffi !panic {
+    let port = cfuzz_listen(0)
+    if cfuzz_run(2, port) < 0 { one([], port) }
+}

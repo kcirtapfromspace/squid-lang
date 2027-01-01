@@ -1,0 +1,32 @@
+//! `std/postgres` is given the input as the text of a statement. Before a statement is sent, C in postgres.c looks through its
+//! text for the values it names (`$1`), past its strings, its names between quotes and its comments. The server says the same
+//! to everything: that there is a mistake in it.
+import "std/postgres"
+
+extern fn cfuzz_listen(speaks: i64) !ffi -> i64 from "c"
+extern fn cfuzz_run(mode: i64, port: i64) !ffi -> i64 from "c"
+extern fn cfuzz_missed() !ffi from "c"
+
+pub fn one(data: Vec(u8), port: i64) !alloc !db !net !ffi {
+    let sql = str.from_utf8_lossy(data)
+    let url = "postgres://u@127.0.0.1:${port}/d?sslmode=disable&gssencmode=disable&connect_timeout=2"
+    let db = match postgres.open_with(postgres.Options { url, connections: 1, wait: 1.0, timeout: 1.0 }) {
+        .ok(db) => db
+        // That server greets everybody alike. Without a connection nothing below runs, and the input has been looked at by nobody.
+        .err(_) => {
+            cfuzz_missed()
+            return
+        }
+    }
+    let none: Result(Vec(str), postgres.DbError) = db.query(sql, [])
+    if let .err(e) = none { let _ = e.show() }
+    let first: Result(Option(i64), postgres.DbError) = db.query_one(sql, [.int(1)])
+    let _ = first
+    let _ = db.exec(sql, [.text("a"), .null, .bytes(data)])
+    let _ = db.script(sql)
+}
+
+fn main() !alloc !db !net !ffi {
+    let port = cfuzz_listen(4)
+    if cfuzz_run(2, port) < 0 { one([], port) }
+}

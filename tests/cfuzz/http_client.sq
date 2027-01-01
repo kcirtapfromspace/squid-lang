@@ -1,0 +1,37 @@
+//! A request of ours with std/http, and a server that answers it with the input. libcurl reads the answer; the lines of its head and
+//! the pieces of its body come to http.c.
+import "std/http"
+
+extern fn cfuzz_listen(speaks: i64) !ffi -> i64 from "c"
+extern fn cfuzz_run(mode: i64, port: i64) !ffi -> i64 from "c"
+
+pub fn one(data: Vec(u8), port: i64) !alloc !net !panic {
+    // A redirect is not followed: it could name any machine there is.
+    let req = http.Request { url: "http://127.0.0.1:${port}/x?y=1", timeout: 2.0, follow: false, max_bytes: 100000 }
+    match data.len() % 3 {
+        1 => req.method = "HEAD"
+        2 => {
+            req.method = "PUT"
+            req.body = "hello".bytes()
+            req.headers = [http.Header { name: "X-A", value: "b" }, http.Header { name: "Accept", value: "" }]
+        }
+        _ => {}
+    }
+    match http.send(req) {
+        .ok(r) => {
+            assert(r.body.len() <= 100000)
+            let _ = r.text()
+            let _ = r.header("content-type")
+            let n = 0
+            for h in r.headers { n += h.name.len() + h.value.len() }
+            // 64 KiB of head is the limit, and a byte that is not text becomes three.
+            assert(n <= 65536 * 3)
+        }
+        .err(e) => { let _ = e.show() }
+    }
+}
+
+fn main() !alloc !net !ffi !panic {
+    let port = cfuzz_listen(0)
+    if cfuzz_run(2, port) < 0 { one([], port) }
+}

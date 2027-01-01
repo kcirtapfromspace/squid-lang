@@ -1,0 +1,28 @@
+//! std/gzip unpacks the input, and what it packs itself comes back the same.
+import "std/gzip"
+
+extern fn cfuzz_run(mode: i64, port: i64) !ffi -> i64 from "c"
+
+pub fn one(data: Vec(u8), port: i64) !alloc !panic {
+    let _ = port
+    let limit = if data.len() > 0 { data[0].to_i64() * 1024 } else { 0 }
+    match gzip.decompress(data, limit) {
+        .ok(out) => assert(out.len() <= limit)
+        .err(_) => {}
+    }
+    match gzip.decompress(data, 1 << 20) {
+        .ok(out) => assert(out.len() <= 1 << 20)
+        .err(_) => {}
+    }
+    let packed = gzip.compress(data)
+    assert_eq(gzip.decompress(packed, data.len()).unwrap(), data)
+    // Two files joined are one file, and a file cut short is an error.
+    let twice = packed
+    twice.extend(packed)
+    assert_eq(gzip.decompress(twice, data.len() * 2).unwrap().len(), data.len() * 2)
+    assert(gzip.decompress(packed[0..packed.len() - 1], data.len()).is_err())
+}
+
+fn main() !alloc !ffi !panic {
+    if cfuzz_run(0, 0) < 0 { one([], 0) }
+}

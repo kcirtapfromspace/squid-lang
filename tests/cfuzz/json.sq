@@ -1,0 +1,62 @@
+//! Each input is a text that `std/json` reads: as a tree, and as the types that a program would ask for.
+import "std/json"
+
+extern fn cfuzz_run(mode: i64, port: i64) !ffi -> i64 from "c"
+
+enum Shape {
+    dot
+    circle(f64)
+    box(f64, f64)
+    tagged(str, Option(Shape))
+}
+
+struct Inner {
+    id: u8
+    name: str = "none"
+    tags: Vec(str) = []
+}
+
+struct Record {
+    n: i64
+    small: i16 = 7
+    big: u64 = 0
+    x: f64 = 0.5
+    ok: bool = false
+    text: str = ""
+    maybe: Option(i32)
+    list: Vec(Inner) = []
+    pair: [i32; 2] = [0, 0]
+    by_name: HashMap(str, f64) = HashMap.new()
+    by_number: HashMap(i64, Vec(bool)) = HashMap.new()
+    shape: Shape = .dot
+    tree: json.Value = .null
+    type_: str = ""
+}
+
+pub fn one(data: Vec(u8), port: i64) !alloc !panic {
+    let text = str.from_utf8_lossy(data)
+    // What was read must be written and read again as the same.
+    if let .ok(tree) = json.parse(text) {
+        let again = json.parse(tree.to_text())
+        assert(again.is_ok())
+        assert(again.unwrap().to_text() == tree.to_text())
+        let _ = json.encode_pretty(tree)
+    }
+    let record: Result(Record, json.JsonError) = json.decode(text)
+    match record {
+        .ok(r) => {
+            let back: Result(Record, json.JsonError) = json.decode(json.encode(r))
+            assert(back.is_ok())
+        }
+        .err(e) => { let _ = e.show() }
+    }
+    let shapes: Result(Vec(Shape), json.JsonError) = json.decode(text)
+    if let .err(e) = shapes { let _ = e.show() }
+    let numbers: Result(HashMap(u8, Vec(Option(f64))), json.JsonError) = json.decode(text)
+    if let .ok(m) = numbers { let _ = json.encode(m) }
+    let _ = port
+}
+
+fn main() !alloc !panic !ffi {
+    if cfuzz_run(0, 0) < 0 { one([], 0) }
+}
