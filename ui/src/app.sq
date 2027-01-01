@@ -5,6 +5,7 @@ import "./objc"
 
 pub struct Options {
     title: str, width: f64 = 620.0, height: f64 = 480.0
+    find_key: str = ""
     minimum_width: f64 = 420.0, minimum_height: f64 = 300.0
 }
 
@@ -87,6 +88,11 @@ pub fn run<S, M>(options: Options, initial: S, draw: fn(S, mut kit.View(M)) !all
         let size = objc.ask_rect(host.parent, "bounds").size
         let scale = objc.ask_float(w, "backingScaleFactor")
         let e = objc.next_event(application, forever, mode)
+        // Command-F is opt-in and falls through to the normal responder chain.
+        if !options.find_key.is_empty() && objc.ask_int(e, "type") == 10
+            && (objc.ask_int(e, "modifierFlags") & 0x1e0000) == 0x100000
+            && objc.string(objc.send(e, "charactersIgnoringModifiers")) == "f"
+            && host.focus(options.find_key, true) { continue }
         let _ = objc.send_ptr(application, "sendEvent:", e)
         let changed = false
         for event in host.edits(view) {

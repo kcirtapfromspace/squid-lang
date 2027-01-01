@@ -125,3 +125,28 @@ extern fn _menu(to: ptr, what: ptr, title: ptr, action: ptr, key: ptr) !ffi -> p
 pub fn command(menu: ptr, title: str, action: str, key: str) !alloc !ffi {
     let _ = _menu(menu, selector("addItemWithTitle:action:keyEquivalent:"), text(title), selector(action), text(key))
 }
+
+extern fn _bind(to: ptr, what: ptr, binding: ptr, controller: ptr, key_path: ptr, options: i64) !ffi from "objc" as "objc_msgSend"
+extern fn _select(to: ptr, what: ptr, indexes: ptr, extend: bool) !ffi from "objc" as "objc_msgSend"
+extern fn _accept(to: ptr, what: ptr, candidate: ptr) !ffi -> bool from "objc" as "objc_msgSend"
+
+pub fn bind_value(column: ptr, controller: ptr, key_path: str) !alloc !ffi {
+    _bind(column, selector("bind:toObject:withKeyPath:options:"), text("value"), controller, text(key_path), 0)
+}
+pub fn select_row(table: ptr, index: i64) !alloc !ffi {
+    if index < 0 {
+        let _ = send_ptr(table, "deselectAll:", table)
+    } else {
+        let indexes = send_int(class("NSIndexSet"), "indexSetWithIndex:", index)
+        _select(table, selector("selectRowIndexes:byExtendingSelection:"), indexes, false)
+        let _ = send_int(table, "scrollRowToVisible:", index)
+    }
+}
+pub fn focus(view: ptr) !alloc !ffi -> bool {
+    _accept(send(view, "window"), selector("makeFirstResponder:"), view)
+}
+
+extern fn _descriptor(to: ptr, what: ptr, key: ptr, ascending: bool) !ffi -> ptr from "objc" as "objc_msgSend"
+pub fn descriptor(key: str, ascending: bool) !alloc !ffi -> ptr {
+    _descriptor(class("NSSortDescriptor"), selector("sortDescriptorWithKey:ascending:"), text(key), ascending)
+}

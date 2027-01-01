@@ -17,7 +17,14 @@ func pixels(_ path: String) -> (Int, Int, [UInt8]) {
 }
 
 var failed = false
-for mode in ["light", "dark"] {
+let modes = ["light", "dark", "library-light", "library-dark"]
+for mode in modes {
+    let path = CommandLine.arguments[1] + "/" + mode + ".png"
+    guard FileManager.default.fileExists(atPath: path) else {
+        print("Missing reference image at \(path)")
+        failed = true
+        continue
+    }
     let (w, h, a) = pixels(CommandLine.arguments[1] + "/" + mode + ".png")
     let (x, y, b) = pixels(CommandLine.arguments[2] + "/" + mode + ".png")
     if x != w || y != h {

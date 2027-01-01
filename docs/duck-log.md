@@ -20364,3 +20364,13 @@ The ui package separates layout and typed messages from AppKit. It reuses the Ob
 The settings gallery exposed a case where a click on Apply left the text field as first responder. Reading the action alone applied the previous profile. The host now reads edits first and leaves marked text alone. Repeating the edit, Apply and Reset in the real window showed the new profile and then restored the old one. The probe covers that sequence up to Apply.
 
 The Swift comparison measures stock intrinsic heights and accessibility roles for ten controls in both appearances. The pixel test compares two captures on one display. A first capture included part of the opening animation. With the animation off in snapshot mode, both repeat captures matched. The benchmark measures layout and offscreen updates. It does not measure time to display.
+
+## Round 26 — Native collections and baseline checks (2027-01-01)
+
+### Codex
+
+Rows have keys independent of position and display text. A header click requests an order from Squid. In the first run AppKit sorted the rows on its own before the request reached Squid. Clicking Mark as read could change a different article. Binding the first column had also bound the sort descriptors. The host now removes that extra binding and leaves ordering to the model. The probe checks the actual bound cells before and after a sort on filtered data. It then acts on the selected key. It also exercises focus through resizing and changing to a compact list.
+
+Centering frames left some text baselines 1 to 1.5 pt apart. Rows can now name a control to align labels against. AppKit supplies the offsets and the host rounds the result to the display scale. On this Mac the largest label difference was 0.25 pt across two screens, three widths and two appearances. Intrinsic heights and baseline offsets matched the independent Swift controls. Moving a label by 2 pt in the measurements made the check fail.
+
+Run tools/ui report to repeat the checks and inspect the frames over the four gallery captures. Each repeat matched all 1,413,120 pixels on this display. A substituted dark image failed the light comparison. The benchmark includes both wall and thread CPU time because elapsed time varied widely on this busy machine. It measures offscreen work. Building the first table copies all rows into AppKit. Subsequent selections reuse them.

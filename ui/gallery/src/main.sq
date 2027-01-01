@@ -1,4 +1,8 @@
+import "./checks"
+import "./library"
 import "ui/kit"
+import "ui/collection"
+import "./sample"
 import "ui/mac"
 import "ui/app"
 import "ui/dialog"
@@ -6,90 +10,24 @@ import "ui/objc"
 import "std/env"
 import "std/time"
 
-enum Message { name, search, mode, start, zoom, restore, tabs, reset, apply, password, clear }
-struct State {
-    name: str = "Personal", search: str = "", mode: f64 = 0.0, start: f64 = 0.0
-    zoom: f64 = 60.0, restore: f64 = 1.0, tabs: f64 = 1.0, status: str = "Changes stay in this preview."
-}
-
-fn draw(s: State, mut v: kit.View(Message)) !alloc {
-    v.add(kit.Item { key: "settings", role: .column, padding: 26.0, gap: 12.0 })
-    v.add(kit.Item { key: "header", role: .row, height: 36.0 })
-    v.add(kit.Item { key: "title", role: .title, label: "Browser settings" })
-    v.bind(kit.Item { key: "search", role: .search, label: "Find a setting", text: s.search, width: 180.0 }, .search)
-    v.end()
-    v.add(kit.Item { key: "intro", role: .caption, label: "Squid UI    /    Native controls on macOS" })
-    v.add(kit.Item { key: "top", role: .divider })
-    v.add(kit.Item { key: "profile-row", role: .row })
-    v.add(kit.Item { key: "profile-label", role: .label, label: "Profile name", width: 142.0 })
-    v.bind(kit.Item { key: "profile", role: .field, label: "Profile name", text: s.name }, .name)
-    v.end()
-    v.add(kit.Item { key: "style-row", role: .row })
-    v.add(kit.Item { key: "style-label", role: .label, label: "Tab style", width: 142.0 })
-    v.bind(kit.Item { key: "style", role: .segments, label: "Tab style", options: ["Compact", "Standard", "Roomy"], value: s.mode }, .mode)
-    v.end()
-    v.add(kit.Item { key: "home-row", role: .row })
-    v.add(kit.Item { key: "home-label", role: .label, label: "New windows", width: 142.0 })
-    v.bind(kit.Item { key: "home", role: .choice, label: "New windows", options: ["Start page", "Empty tab", "Last session"], value: s.start }, .start)
-    v.end()
-    v.add(kit.Item { key: "zoom-row", role: .row })
-    v.add(kit.Item { key: "zoom-label", role: .label, label: "Page zoom", width: 142.0 })
-    v.bind(kit.Item { key: "zoom", role: .slider, label: "Page zoom", value: s.zoom }, .zoom)
-    v.add(kit.Item { key: "percent", role: .label, label: "${40 + s.zoom.to_i64()}%", width: 52.0 })
-    v.bind(kit.Item { key: "adjust", role: .stepper, label: "Adjust zoom", width: 22.0, value: s.zoom }, .zoom)
-    v.end()
-    v.add(kit.Item { key: "switch-row", role: .row })
-    v.add(kit.Item { key: "restore-label", role: .label, label: "Reopen tabs after a restart" })
-    v.bind(kit.Item { key: "restore", role: .toggle, label: "Reopen tabs after a restart", width: 42.0, value: s.restore }, .restore)
-    v.end()
-    v.bind(kit.Item { key: "tabs", role: .check, label: "Show the tab bar in full screen", value: s.tabs }, .tabs)
-    v.add(kit.Item { key: "spring", role: .space, grow: 1.0 })
-    v.add(kit.Item { key: "bottom", role: .divider })
-    v.add(kit.Item { key: "footer", role: .row, height: 34.0 })
-    v.add(kit.Item { key: "status", role: .caption, label: s.status })
-    v.bind(kit.Item { key: "reset", role: .button, label: "Reset", width: 84.0 }, .reset)
-    v.bind(kit.Item { key: "apply", role: .primary, label: "Apply", width: 92.0, enabled: !s.name.trim().is_empty() }, .apply)
-    v.end()
-    v.end()
-}
-
-fn update(mut s: State, e: kit.Event(Message)) !alloc {
-    s.status = "Unsaved changes"
-    match e.message {
-        .name => s.name = e.text
-        .mode => s.mode = e.value
-        .start => s.start = e.value
-        .zoom => s.zoom = e.value.round()
-        .restore => s.restore = e.value
-        .tabs => s.tabs = e.value
-        .reset => s = State {}
-        .apply => s.status = "Applied to ${s.name}"
-        .search => {
-            s.search = e.text
-            let labels = ["Profile name", "Tab style", "New windows", "Page zoom", "Reopen tabs", "Full screen"]
-            s.status = if e.text.is_empty() { "Search cleared" } else { labels.filter(|l| l.lower().contains(e.text.lower())).join(" · ") }
-            if s.status.is_empty() { s.status = "No matching settings" }
-        }
-        _ => {}
-    }
-}
-
-fn options() -> app.Options {
-    app.Options { title: "Squid UI", width: 590.0, height: 476.0, minimum_width: 510.0, minimum_height: 464.0 }
-}
-
-fn probe(capture: bool, dark: bool) !alloc !ffi !io -> Result(unit) {
+fn probe(args: Vec(str)) !alloc !ffi !io -> Result(unit) {
+    let reading = args.contains("--library")
+    let dark = args.contains("--dark")
+    let capture = args.contains("--snapshot")
+    let options = sample.options()
+    if args.contains("--narrow") { options.width = options.minimum_width }
+    if args.contains("--wide") { options.width = 900.0 }
     let pool = objc.push()
     defer objc.pop(pool)
     let application = objc.send(objc.class("NSApplication"), "sharedApplication")
-    let w = app.open(options())
+    let w = app.open(options)
     defer app.close(w)
     let appearance = objc.send_ptr(objc.class("NSAppearance"), "appearanceNamed:", objc.text(if dark { "NSAppearanceNameDarkAqua" } else { "NSAppearanceNameAqua" }))
     let _ = objc.send_ptr(w, "setAppearance:", appearance)
     let host = mac.host(objc.send(w, "contentView"))
     defer host.dispose()
-    let v: kit.View(Message) = kit.View {}
-    draw(State {}, mut v)
+    let v: kit.View(sample.Message) = kit.View {}
+    sample.draw(sample.State { reading, shelf: library.initial() }, mut v)
     app.arrange(w, mut host, mut v)?
     if capture {
         let _ = objc.send(w, "center")
@@ -106,33 +44,35 @@ fn probe(capture: bool, dark: bool) !alloc !ffi !io -> Result(unit) {
         }
         return .ok
     }
-    for key, p in host.controls {
-        let r = objc.ask_rect(p, "frame")
+    for key, frame_view in host.controls {
+        let .some(p) = host.control(key) else { return .err(error("missing control")) }
+        let r = objc.ask_rect(frame_view, "frame")
         let role = objc.string(objc.send(p, "accessibilityRole"))
         if role == "AXUnknown" && objc.knows(p, "cell") { role = objc.string(objc.send(objc.send(p, "cell"), "accessibilityRole")) }
         if role.is_empty() || role == "AXUnknown" { return .err(error("missing role for ${key}")) }
         let .some(item) = v.find(key) else { return .err(error("unexpected control")) }
         if item.interactive() && objc.string(objc.send(p, "accessibilityLabel")).is_empty() { return .err(error("missing accessibility label for ${key}")) }
-        if r.origin.x < 0.0 || r.origin.y < 0.0 || r.origin.x + r.size.width > options().width || r.origin.y + r.size.height > options().height { return .err(error("clipped ${key}")) }
+        if r.origin.x < 0.0 || r.origin.y < 0.0 || r.origin.x + r.size.width > options.width || r.origin.y + r.size.height > options.height { return .err(error("clipped ${key}")) }
         let intrinsic = objc.ask_size(p, "intrinsicContentSize")
-        print("${key} ${r.origin.x} ${r.origin.y} ${r.size.width} ${r.size.height} ${role} ${intrinsic.height}")
+        print("${key} ${r.origin.x} ${r.origin.y} ${r.size.width} ${r.size.height} ${role} ${intrinsic.height} ${objc.ask_float(p, "firstBaselineOffsetFromTop")}")
     }
+    if reading { return checks.reading(w, mut host, mut v) }
     let field = host.controls["profile"]
     let _ = objc.send_ptr(host.controls["tabs"], "performClick:", w)
     let .some(e) = host.next(v) else { return .err(error("missing native action")) }
     if e.message != .tabs || e.value != 0.0 { return .err(error("wrong checkbox event")) }
-    let s = State {}
-    update(mut s, e)
+    let s = sample.State {}
+    sample.update(mut s, e)
     v = kit.View {}
-    draw(s, mut v)
+    sample.draw(s, mut v)
     app.arrange(w, mut host, mut v)?
     if !objc.same(field, host.controls["profile"]) { return .err(error("field identity changed")) }
     print("PASS native action and keyed reuse")
     let _ = objc.send_ptr(field, "setStringValue:", objc.text("Studio"))
     let _ = objc.send_ptr(host.controls["apply"], "performClick:", w)
-    for edit in host.edits(v) { update(mut s, edit) }
+    for edit in host.edits(v) { sample.update(mut s, edit) }
     let .some(apply) = host.next(v) else { return .err(error("missing Apply action")) }
-    update(mut s, apply)
+    sample.update(mut s, apply)
     if s.status != "Applied to Studio" || !host.edits(v).is_empty() { return .err(error("stale or repeated text edit")) }
     print("PASS edited profile before Apply")
 
@@ -158,45 +98,87 @@ fn probe(capture: bool, dark: bool) !alloc !ffi !io -> Result(unit) {
     .ok
 }
 
+// Darwin CLOCK_THREAD_CPUTIME_ID. Retain elapsed time as well, including stalls.
+extern fn clock_gettime_nsec_np(id: i32) !ffi -> u64 from "c"
+struct Tick { wall: f64, cpu: u64 }
+struct Samples { wall: Vec(f64) = [], cpu: Vec(f64) = [] }
+
+fn tick() !time !ffi -> Tick {
+    Tick { wall: time.monotonic(), cpu: clock_gettime_nsec_np(16) }
+}
+
+fn rounded(n: f64) -> f64 { (n * 100.0).round() / 100.0 }
+
+fn Samples.record(mut self, start: Tick) !time !alloc !ffi {
+    let end = tick()
+    self.wall.push((end.wall - start.wall) * 1000000.0)
+    self.cpu.push((end.cpu - start.cpu).to_f64() / 1000.0)
+}
+
+fn Samples.report(mut self, name: str) !alloc !io {
+    self.wall.sort()
+    self.cpu.sort()
+    print("1000 ${name} (µs) wall p50 ${rounded(self.wall[499])} p99 ${rounded(self.wall[989])}, thread CPU p50 ${rounded(self.cpu[499])} p99 ${rounded(self.cpu[989])}")
+}
+
 fn bench() !alloc !io !time !ffi -> Result(unit) {
-    let samples: Vec(f64) = []
+    let samples = Samples {}
     for i in 0..1100 {
-        let start = time.monotonic()
-        let v: kit.View(Message) = kit.View {}
-        draw(State { zoom: (i % 100).to_f64() }, mut v)
+        let start = tick()
+        let v: kit.View(sample.Message) = kit.View {}
+        sample.draw(sample.State { zoom: (i % 100).to_f64() }, mut v)
         v.layout(kit.Rect { w: 510.0 + (i % 400).to_f64(), h: 476.0 }, 2.0)?
-        let us = (time.monotonic() - start) * 1000000.0
-        if i >= 100 { samples.push(us) }
+        if i >= 100 { samples.record(start) }
     }
-    samples.sort()
-    print("1000 view builds + layouts (microseconds), p50 ${samples[499]}, p99 ${samples[989]}")
+    samples.report("view builds + layouts")
     let outer = objc.push()
     defer objc.pop(outer)
     let _ = objc.send(objc.class("NSApplication"), "sharedApplication")
-    let w = app.open(options())
+    let w = app.open(sample.options())
     defer app.close(w)
     let host = mac.host(objc.send(w, "contentView"))
     defer host.dispose()
-    samples = []
+    samples = Samples {}
     for i in 0..1100 {
-        let start = time.monotonic()
+        let start = tick()
         let pool = objc.push()
-        let v: kit.View(Message) = kit.View {}
-        draw(State { zoom: (i % 100).to_f64() }, mut v)
+        let v: kit.View(sample.Message) = kit.View {}
+        sample.draw(sample.State { zoom: (i % 100).to_f64() }, mut v)
         let result = app.arrange(w, mut host, mut v)
         objc.pop(pool)
         result?
-        let us = (time.monotonic() - start) * 1000000.0
-        if i >= 100 { samples.push(us) }
+        if i >= 100 { samples.record(start) }
     }
-    samples.sort()
-    print("1000 offscreen control updates including layout (microseconds), p50 ${samples[499]}, p99 ${samples[989]}")
+    samples.report("offscreen control updates including layout")
+    // Keep the row values the same and move selection, as with keyboard navigation.
+    let data = collection.Table { columns: [collection.Column { title: "Title" }, collection.Column { title: "Source" }] }
+    for i in 0..1000 { data.rows.push(collection.Row { key: "r${i}", cells: ["Article ${i}", "Source ${i % 12}"] }) }
+    samples = Samples {}
+    for i in 0..1100 {
+        let start = tick()
+        let pool = objc.push()
+        let v: kit.View(sample.Message) = kit.View {}
+        data.selected = "r${i % 1000}"
+        v.add(kit.Item { key: "root", role: .column })
+        v.table("rows", "Benchmark", data, .select)
+        v.end()
+        let result = app.arrange(w, mut host, mut v)
+        objc.pop(pool)
+        result?
+        if i == 0 {
+            let end = tick()
+            print("1000-row first mount (ms) wall ${rounded((end.wall - start.wall) * 1000.0)}, thread CPU ${rounded((end.cpu - start.cpu).to_f64() / 1000000.0)}")
+        }
+        if i >= 100 { samples.record(start) }
+    }
+    if objc.ask_int(host.tables["rows"].table, "selectedRow") != 99 { return .err(error("selection did not move")) }
+    samples.report("offscreen table selections including layout")
     .ok
 }
 
 fn main() !alloc !env !io !ffi !time -> Result(unit) {
     let args = env.args()
     if args.contains("--bench") { return bench() }
-    if args.contains("--probe") || args.contains("--snapshot") { return probe(args.contains("--snapshot"), args.contains("--dark")) }
-    app.run(options(), State {}, draw, update)
+    if args.contains("--probe") || args.contains("--snapshot") { return probe(args) }
+    app.run(sample.options(), sample.State { reading: true, shelf: library.initial() }, sample.draw, sample.update)
 }

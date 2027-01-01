@@ -6,7 +6,7 @@ out="$base/tmp/squid-ui"
 mkdir -p "$out"
 reference=""
 if [ "${1:-}" = compare ]; then
-    reference=$(CDPATH='' cd "${2:?pass a directory containing light.png and dark.png}" && pwd -P)
+    reference=$(CDPATH='' cd "${2:?pass a directory containing all four gallery snapshots}" && pwd -P)
     if [ "$reference" = "$(cd "$out" && pwd -P)" ]; then
         echo "Keep reference images outside $out." >&2
         exit 2
@@ -20,9 +20,10 @@ case "${1:-help}" in
         for module in kit theme tabs; do
             "$compiler" test "src/$module.sq" --samples "${2:-1000}"
         done
+        "$compiler" test gallery/src/library.sq
         exit ;;
-    gallery|snapshot|compare|inspect|audit|bench|build) ;;
-    *) echo "usage: tools/ui {gallery|build|test [samples]|audit|inspect|snapshot|compare DIR|bench}"; exit 2 ;;
+    gallery|snapshot|compare|inspect|audit|report|bench|build) ;;
+    *) echo "usage: tools/ui {gallery|build|test [samples]|audit|report|inspect [--library] [--dark] [--narrow|--wide]|snapshot|compare DIR|bench}"; exit 2 ;;
 esac
 if [ "$(uname -s)" != Darwin ]; then echo "AppKit needs macOS. Use tools/ui test for portable checks." >&2; exit 1; fi
 # v1 lacks the Objective-C FFI. Build the pinned compiler without switching branches.
@@ -42,6 +43,28 @@ if [ ! -x "$compiler" ] && [ -z "${SQUIDC:-}" ]; then
 fi
 bin="$out/gallery"
 "$compiler" build gallery --unconfined -o "$bin"
+capture() {
+    for name in light dark library-light library-dark; do
+        mode=${name##*-}
+        page=settings
+        if [ "$mode" != "$name" ]; then page=library; fi
+        log=$(mktemp)
+        "$bin" --snapshot "--$mode" "--$page" 2>"$log" &
+        pid=$!
+        for i in $(seq 1 100); do
+            grep -q '^window [0-9]' "$log" && break
+            sleep 0.05
+        done
+        id=$(awk '/^window [0-9]/{print $2;exit}' "$log")
+        if [ -z "$id" ]; then cat "$log" >&2; rm -f "$log"; exit 1; fi
+        sleep 0.8
+        screencapture -x -o -l "$id" "$1/$name.png"
+        wait "$pid"
+        rm -f "$log"
+        echo "$1/$name.png"
+    done
+}
+
 case "$1" in
     build)
         bundle="$out/Squid UI.app"
@@ -54,31 +77,38 @@ case "$1" in
         echo "$bundle" ;;
     gallery) exec "$bin" ;;
     bench) exec "$bin" --bench ;;
-    inspect) exec "$bin" --probe ;;
-    audit)
+    inspect) shift; exec "$bin" --probe "$@" ;;
+    audit|report)
+        if [ "$1" = report ]; then rm -f "$out/report.html"; fi
         SQUIDC="$compiler" "$base/tools/ui" test
+        swiftc tests/reference.swift -o "$out/reference"
         for mode in light dark; do
-            "$bin" --probe "--$mode" > "$out/$mode.txt"
-            cat "$out/$mode.txt"
-            swift tests/reference.swift "--$mode" < "$out/$mode.txt"
-        done
-        "$bin" --bench ;;
-    snapshot|compare)
-        for mode in light dark; do
-            log=$(mktemp)
-            "$bin" --snapshot "--$mode" 2>"$log" &
-            pid=$!
-            for i in $(seq 1 40); do
-                grep -q '^window [0-9]' "$log" && break
-                sleep 0.05
+            for page in settings library; do
+                for size in narrow standard wide; do
+                    name="$page-$mode-$size"
+                    if [ "$page-$size" = settings-standard ]; then name="$mode"; fi
+                    echo "$page $mode $size"
+                    "$bin" --probe "--$mode" "--$page" "--$size" > "$out/$name.txt"
+                    grep '^PASS ' "$out/$name.txt"
+                    "$out/reference" "--$mode" "--$page" "--$size" --record "$out/$name.json" < "$out/$name.txt"
+                done
             done
-            id=$(awk '/^window [0-9]/{print $2;exit}' "$log")
-            if [ -z "$id" ]; then cat "$log" >&2; rm -f "$log"; exit 1; fi
-            sleep 0.8
-            screencapture -x -o -l "$id" "$out/$mode.png"
-            wait "$pid"
-            rm -f "$log"
-            echo "$out/$mode.png"
         done
+        "$bin" --bench > "$out/bench.txt"
+        cat "$out/bench.txt"
+        if [ "$1" = report ]; then
+            repeat=$(mktemp -d)
+            trap 'rm -f "$repeat/"*.png; rmdir "$repeat"' EXIT
+            capture "$repeat"
+            capture "$out"
+            if ! swift tests/pixels.swift "$repeat" "$out" > "$out/compare.txt"; then
+                cat "$out/compare.txt" >&2
+                exit 1
+            fi
+            cat "$out/compare.txt"
+            python3 tests/report.py "$out"
+        fi ;;
+    snapshot|compare)
+        capture "$out"
         if [ -n "$reference" ]; then swift tests/pixels.swift "$reference" "$out"; fi ;;
 esac

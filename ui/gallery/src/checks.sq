@@ -1,0 +1,121 @@
+/// Check real AppKit bindings and dispatch in the gallery executable.
+import "./library"
+import "./sample"
+import "ui/app"
+import "ui/kit"
+import "ui/mac"
+import "ui/objc"
+
+fn redraw(w: ptr, mut host: mac.Host, mut v: kit.View(sample.Message), s: sample.State) !alloc !ffi -> Result(unit) {
+    v = kit.View {}
+    sample.draw(s, mut v)
+    app.arrange(w, mut host, mut v)?
+    .ok
+}
+
+// Compare the actual bound content, not just the description passed to AppKit.
+fn verify(host: mac.Host, v: kit.View(sample.Message)) !alloc !ffi -> Result(unit) {
+    let native = host.tables["articles"]
+    let data = v.tables["articles"]
+    let objects = objc.send(native.controller, "arrangedObjects")
+    if objc.ask_int(native.table, "numberOfRows") != data.rows.len() || objc.ask_int(objects, "count") != data.rows.len() {
+        return .err(error("wrong native row count"))
+    }
+    if objc.ask_int(native.table, "selectedRow") != data.index() { return .err(error("wrong selected row")) }
+    for i, row in data.rows {
+        let record = objc.send_int(objects, "objectAtIndex:", i)
+        for j, cell in row.cells {
+            let value = objc.send_ptr(record, "objectForKey:", objc.text("c${j}"))
+            if !objc.same(value, objc.text(cell)) { return .err(error("native cell diverged at ${i},${j}")) }
+        }
+    }
+    .ok
+}
+
+pub fn reading(w: ptr, mut host: mac.Host, mut v: kit.View(sample.Message)) !alloc !ffi !io -> Result(unit) {
+    let s = sample.State { reading: true, shelf: library.initial() }
+    verify(host, v)?
+    let table = host.tables["articles"].table
+    if !host.focus("articles", false) { return .err(error("table cannot receive keyboard focus")) }
+    // Ignore one request. The next render must restore the model selection.
+    objc.select_row(table, 3)
+    if host.edits(v).len() != 1 { return .err(error("missing selection request")) }
+    host.render(v)
+    verify(host, v)?
+    let original = objc.ask_rect(host.parent, "bounds").size
+    for size in [objc.Size { width: 510.0, height: 476.0 }, objc.Size { width: 900.0, height: 660.0 }, original] {
+        let _ = objc.send_size(w, "setContentSize:", size)
+        app.arrange(w, mut host, mut v)?
+        let frame = objc.ask_rect(host.controls["articles"], "frame")
+        if frame.size.width != size.width - 48.0 || frame.size.height != size.height - 184.0 {
+            return .err(error("table did not follow content resize"))
+        }
+        if !objc.same(table, objc.send(w, "firstResponder")) || !host.edits(v).is_empty() {
+            return .err(error("resize changed focus or sent an event"))
+        }
+        verify(host, v)?
+    }
+    print("PASS controlled selection and keyboard focus through window resizing")
+    // A native selection moves by index and must be reported once by key.
+    objc.select_row(table, 5)
+    let selection = host.edits(v)
+    if selection.len() != 1 || selection[0].text != "map" || !host.edits(v).is_empty() { return .err(error("missing or repeated selection")) }
+    sample.update(mut s, selection[0])
+    s.shelf.query = "Shoreline"
+    redraw(w, mut host, mut v, s)?
+    verify(host, v)?
+    if !objc.same(table, host.tables["articles"].table) { return .err(error("lost table identity on filter")) }
+    let descriptors = objc.send_ptr(objc.class("NSArray"), "arrayWithObject:", objc.descriptor("c0", true))
+    let _ = objc.send_ptr(table, "setSortDescriptors:", descriptors)
+    // A native sort must never get ahead of Squid, even before the redraw.
+    verify(host, v)?
+    let sort = host.edits(v)
+    if sort.len() != 1 || sort[0].message != .header || sort[0].order.column != 0 || sort[0].order.descending {
+        return .err(error("missing or incorrect header request"))
+    }
+    sample.update(mut s, sort[0])
+    redraw(w, mut host, mut v, s)?
+    verify(host, v)?
+    if objc.ask_int(table, "selectedRow") != 2 || !host.edits(v).is_empty() { return .err(error("sort lost the selected key")) }
+    objc.select_row(table, 1)
+    for event in host.edits(v) { sample.update(mut s, event) }
+    let _ = objc.send_ptr(host.controls["mark"], "performClick:", w)
+    let .some(mark) = host.next(v) else { return .err(error("missing row action")) }
+    sample.update(mut s, mark)
+    if s.shelf.selected != "birds" || !s.shelf.read.contains("birds") || !s.shelf.read.contains("map") {
+        return .err(error("changed the wrong item after sorting"))
+    }
+    redraw(w, mut host, mut v, s)?
+    verify(host, v)?
+    print("PASS header sort, stable key selection and action on filtered data")
+
+    s.shelf.compact = true
+    redraw(w, mut host, mut v, s)?
+    verify(host, v)?
+    let list = host.tables["articles"].table
+    if !objc.same(list, objc.send(w, "firstResponder")) { return .err(error("lost focus switching to list")) }
+    if objc.ask_int(list, "numberOfColumns") != 1 { return .err(error("expected one list column")) }
+    s.shelf.query = "no results"
+    redraw(w, mut host, mut v, s)?
+    verify(host, v)?
+    if objc.ask_bool(host.controls["mark"], "isEnabled") { return .err(error("action enabled for a hidden selection")) }
+    s.shelf.query = ""
+    redraw(w, mut host, mut v, s)?
+    verify(host, v)?
+    if !host.focus("search", true) || host.focus("missing", true) { return .err(error("incorrect focus routing")) }
+    print("PASS focus transfer, empty list, disabled action and restored selection")
+
+    // Scroll away from the selected row. An unrelated redraw must not jump back.
+    let _ = objc.send_int(list, "scrollRowToVisible:", 17)
+    let before = objc.ask_rect(list, "visibleRect")
+    if before.origin.y <= 0.0 { return .err(error("list did not scroll")) }
+    // Update an adjacent label by key without changing this list.
+    for i, item in v.items { if item.key == "summary" { v.items[i].label = "Updated count" } }
+    host.render(v)
+    if objc.ask_rect(list, "visibleRect") != before { return .err(error("scroll position changed on unrelated update")) }
+    s.reading = false
+    redraw(w, mut host, mut v, s)?
+    if host.tables.len() != 0 || host.control("articles").is_some() { return .err(error("stale table after switching pages")) }
+    print("PASS scroll retention and table removal")
+    .ok
+}

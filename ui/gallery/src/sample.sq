@@ -1,0 +1,125 @@
+import "./library"
+import "ui/app"
+import "ui/collection"
+import "ui/kit"
+
+pub enum Message { name, search, mode, start, zoom, restore, tabs, reset, apply, password, clear, page, select, find, filter, order, mark, compact, header }
+pub struct State {
+    reading: bool = false
+    shelf: library.Shelf = library.Shelf {}
+    name: str = "Personal", search: str = "", mode: f64 = 0.0, start: f64 = 0.0
+    zoom: f64 = 60.0, restore: f64 = 1.0, tabs: f64 = 1.0, status: str = "Changes stay in this preview."
+}
+
+fn reading_list(s: library.Shelf, mut v: kit.View(Message)) !alloc {
+    let data = s.visible()
+    let n = data.rows.len()
+    let unread = data.rows.count(|r| !s.read.contains(r.key))
+    let active = data.index() >= 0
+    v.add(kit.Item { key: "filters", role: .row, gap: 8.0 })
+    v.bind(kit.Item { key: "search", role: .search, label: "Search titles and sources", text: s.query, tip: "Find (⌘F)" }, .find)
+    v.bind(kit.Item { key: "filter", role: .choice, label: "Show articles", options: ["All articles", "Unread", "Read"], width: 112.0, value: s.filter.to_f64() }, .filter)
+    let sort = if s.order.column < 0 { 0 } else { 1 + s.order.column * 2 + if s.order.descending { 1 } else { 0 } }
+    v.bind(kit.Item { key: "order", role: .choice, label: "Sort articles", options: ["Newest first", "Title ↑", "Title ↓", "Source ↑", "Source ↓", "Status ↑", "Status ↓"], width: 118.0, value: sort.to_f64() }, .order)
+    v.end()
+    if s.compact { v.table("articles", "Saved articles", data, .select) }
+    else { v.sortable("articles", "Saved articles", data, .select, .header) }
+    v.add(kit.Item { key: "footer", role: .row, baseline: "mark", height: 34.0, gap: 8.0 })
+    v.icon("compact", if s.compact { "Show table" } else { "Show list" }, if s.compact { "tablecells" } else { "list.bullet" }, true, .compact)
+    let summary = if n == 0 { "No matching articles" } else if n == 1 { "1 article" } else { "${n} articles" }
+    v.add(kit.Item { key: "summary", role: .caption, label: if n == 0 { summary } else { "${summary}   ·   ${unread} unread" } })
+    let title = if active && s.read.contains(s.selected) { "Mark as unread" } else { "Mark as read" }
+    v.bind(kit.Item { key: "mark", role: .button, label: title, width: 138.0, enabled: active }, .mark)
+    v.end()
+}
+
+pub fn draw(s: State, mut v: kit.View(Message)) !alloc {
+    v.add(kit.Item { key: "root", role: .column, padding: 24.0, gap: 12.0 })
+    v.add(kit.Item { key: "header", role: .row, height: 36.0 })
+    v.add(kit.Item { key: "title", role: .title, label: if s.reading { "Reading list" } else { "Browser settings" } })
+    v.bind(kit.Item { key: "pages", role: .segments, label: "Gallery", options: ["Library", "Settings"], width: 190.0, value: if s.reading { 0.0 } else { 1.0 } }, .page)
+    v.end()
+    if s.reading { reading_list(s.shelf, mut v) } else { settings(s, mut v) }
+    v.end()
+}
+
+fn settings(s: State, mut v: kit.View(Message)) !alloc {
+    v.bind(kit.Item { key: "search", role: .search, label: "Find a setting", text: s.search, tip: "Find (⌘F)" }, .search)
+    v.add(kit.Item { key: "top", role: .divider })
+    v.add(kit.Item { key: "profile-row", role: .row, baseline: "profile" })
+    v.add(kit.Item { key: "profile-label", role: .label, label: "Profile name", width: 142.0 })
+    v.bind(kit.Item { key: "profile", role: .field, label: "Profile name", text: s.name }, .name)
+    v.end()
+    v.add(kit.Item { key: "style-row", role: .row, baseline: "style" })
+    v.add(kit.Item { key: "style-label", role: .label, label: "Tab style", width: 142.0 })
+    v.bind(kit.Item { key: "style", role: .segments, label: "Tab style", options: ["Compact", "Standard", "Roomy"], value: s.mode }, .mode)
+    v.end()
+    v.add(kit.Item { key: "home-row", role: .row, baseline: "home" })
+    v.add(kit.Item { key: "home-label", role: .label, label: "New windows", width: 142.0 })
+    v.bind(kit.Item { key: "home", role: .choice, label: "New windows", options: ["Start page", "Empty tab", "Last session"], value: s.start }, .start)
+    v.end()
+    v.add(kit.Item { key: "zoom-row", role: .row, baseline: "adjust" })
+    v.add(kit.Item { key: "zoom-label", role: .label, label: "Page zoom", width: 142.0 })
+    v.bind(kit.Item { key: "zoom", role: .slider, label: "Page zoom", value: s.zoom }, .zoom)
+    v.add(kit.Item { key: "percent", role: .label, label: "${40 + s.zoom.to_i64()}%", width: 52.0 })
+    v.bind(kit.Item { key: "adjust", role: .stepper, label: "Adjust zoom", width: 22.0, value: s.zoom }, .zoom)
+    v.end()
+    v.add(kit.Item { key: "switch-row", role: .row, baseline: "restore" })
+    v.add(kit.Item { key: "restore-label", role: .label, label: "Reopen tabs after a restart" })
+    v.bind(kit.Item { key: "restore", role: .toggle, label: "Reopen tabs after a restart", width: 42.0, value: s.restore }, .restore)
+    v.end()
+    v.bind(kit.Item { key: "tabs", role: .check, label: "Show the tab bar in full screen", value: s.tabs }, .tabs)
+    v.add(kit.Item { key: "spring", role: .space, grow: 1.0 })
+    v.add(kit.Item { key: "bottom", role: .divider })
+    v.add(kit.Item { key: "footer", role: .row, baseline: "apply", height: 34.0 })
+    v.add(kit.Item { key: "status", role: .caption, label: s.status })
+    v.bind(kit.Item { key: "reset", role: .button, label: "Reset", width: 84.0 }, .reset)
+    v.bind(kit.Item { key: "apply", role: .primary, label: "Apply", width: 92.0, enabled: !s.name.trim().is_empty() }, .apply)
+    v.end()
+}
+
+pub fn update(mut s: State, e: kit.Event(Message)) !alloc {
+    if e.message == .page {
+        s.reading = e.value == 0.0
+        return
+    }
+    if s.reading {
+        match e.message {
+            .select => s.shelf.selected = e.text
+            .find => s.shelf.query = e.text
+            .filter => s.shelf.filter = e.value.to_i64()
+            .header => s.shelf.order = e.order
+            .order => {
+                let choice = e.value.to_i64() - 1
+                s.shelf.order = if choice < 0 { collection.Order {} }
+                    else { collection.Order { column: choice / 2, descending: choice % 2 == 1 } }
+            }
+            .compact => s.shelf.compact = !s.shelf.compact
+            .mark => s.shelf.toggle()
+            _ => {}
+        }
+        return
+    }
+    s.status = "Unsaved changes"
+    match e.message {
+        .name => s.name = e.text
+        .mode => s.mode = e.value
+        .start => s.start = e.value
+        .zoom => s.zoom = e.value.round()
+        .restore => s.restore = e.value
+        .tabs => s.tabs = e.value
+        .reset => s = State { shelf: s.shelf }
+        .apply => s.status = "Applied to ${s.name}"
+        .search => {
+            s.search = e.text
+            let labels = ["Profile name", "Tab style", "New windows", "Page zoom", "Reopen tabs", "Full screen"]
+            s.status = if e.text.is_empty() { "Search cleared" } else { labels.filter(|l| l.lower().contains(e.text.lower())).join(" · ") }
+            if s.status.is_empty() { s.status = "No matching settings" }
+        }
+        _ => {}
+    }
+}
+
+pub fn options() -> app.Options {
+    app.Options { title: "Squid UI", width: 640.0, height: 520.0, minimum_width: 510.0, minimum_height: 476.0, find_key: "search" }
+}

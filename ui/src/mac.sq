@@ -1,10 +1,12 @@
 /// A retained AppKit subtree. Mount on the main thread and dispose before closing the window.
 import "./kit"
+import "./table"
 import "./objc"
 
 pub struct Host {
     parent: ptr, queue: ptr
     controls: HashMap(str, ptr) = HashMap.new()
+    tables: HashMap(str, table.Native) = HashMap.new()
     previous: HashMap(str, kit.Item) = HashMap.new()
 }
 
@@ -119,6 +121,7 @@ fn update(p: ptr, item: kit.Item, old: Option(kit.Item)) !alloc !ffi {
 }
 
 fn Host.remove(mut self, key: str) !alloc !ffi {
+    if let .some(native) = self.tables.remove(key) { native.dispose() }
     if let .some(p) = self.controls.remove(key) {
         let _ = objc.send(p, "removeFromSuperview")
         let _ = objc.send(p, "release")
@@ -135,27 +138,71 @@ pub fn Host.dispose(mut self) !alloc !ffi {
 pub fn Host.render<M>(mut self, view: kit.View(M)) !alloc !ffi {
     let height = objc.ask_rect(self.parent, "bounds").size.height
     let keep: HashSet(str) = HashSet.new()
+    let aligned: HashMap(str, i64) = HashMap.new()
+    for i, row in view.items {
+        if row.baseline.is_empty() { continue }
+        for child in row.children {
+            let c = view.items[child]
+            if (c.role == .label || c.role == .caption) && c.key != row.baseline { aligned[c.key] = i }
+        }
+    }
     for item in view.items {
         if item.group() || item.role == .space { continue }
         let _ = keep.insert(item.key)
         if let .some(prev) = self.previous.get(item.key) && prev.role != item.role { self.remove(item.key) }
+        let refocus = false
+        let sortable = item.role == .table && view.sorts.contains(item.key)
+        if let .some(native) = self.tables.get(item.key) && !native.compatible(view.tables[item.key], sortable) {
+            refocus = objc.same(native.table, objc.send(objc.send(self.parent, "window"), "firstResponder"))
+            self.remove(item.key)
+        }
         let old = self.previous.get(item.key)
         if !self.controls.contains(item.key) {
-            let control = make(item, self.queue)
+            let control = if item.role == .table { objc.send(objc.class("NSScrollView"), "new") } else { make(item, self.queue) }
             self.controls[item.key] = control
             let _ = objc.send_ptr(self.parent, "addSubview:", control)
         }
         let p = self.controls[item.key]
         if old != .some(item) {
-            update(p, item, old)
+            if item.role != .table { update(p, item, old) }
             self.previous[item.key] = item
         }
+        // Wait for the reference control's final frame before placing a label.
+        if aligned.contains(item.key) { continue }
         let r = item.frame
         let frame = objc.Rect { origin: objc.Point { x: r.x, y: height - r.y - r.h }, size: objc.Size { width: r.w, height: r.h } }
         if objc.ask_rect(p, "frame") != frame {
             let animate = item.animate && old.is_some() && !objc.ask_bool(self.parent, "inLiveResize")
                 && !objc.ask_bool(objc.send(objc.class("NSWorkspace"), "sharedWorkspace"), "accessibilityDisplayShouldReduceMotion")
             let _ = objc.send_rect(if animate { objc.send(p, "animator") } else { p }, "setFrame:", frame)
+        }
+        if item.role == .table {
+            let data = view.tables[item.key]
+            if old.is_none() { self.tables[item.key] = table.mount(p, data, item.key, sortable) }
+            else { self.tables[item.key].update(data) }
+            if old != .some(item) {
+                let t = self.tables[item.key].table
+                if refocus && item.enabled { let _ = objc.focus(t) }
+                string(t, "setAccessibilityLabel:", item.label)
+                let _ = objc.send_int(t, "setEnabled:", if item.enabled { 1 } else { 0 })
+                if !item.tip.is_empty() || old.is_some() { string(t, "setToolTip:", item.tip) }
+            }
+        }
+    }
+    if !aligned.is_empty() {
+        let scale = max(1.0, objc.ask_float(objc.send(self.parent, "window"), "backingScaleFactor"))
+        for key, index in aligned {
+            let row = view.items[index]
+            let target = self.controls[row.baseline]
+            let p = self.controls[key]
+            let r = self.previous[key].frame
+            let size = objc.Size { width: r.w, height: r.h }
+            if objc.ask_rect(p, "frame").size != size { let _ = objc.send_size(p, "setFrameSize:", size) }
+            let ref = self.previous[row.baseline].frame
+            let y = ref.y + objc.ask_float(target, "firstBaselineOffsetFromTop") - objc.ask_float(p, "firstBaselineOffsetFromTop")
+            let top = clamp((y * scale).round() / scale, row.frame.y, row.frame.y + max(0.0, row.frame.h - r.h))
+            let frame = objc.Rect { origin: objc.Point { x: r.x, y: height - top - r.h }, size }
+            if objc.ask_rect(p, "frame") != frame { let _ = objc.send_rect(p, "setFrame:", frame) }
         }
     }
     for key in self.controls.keys() { if !keep.contains(key) { self.remove(key) } }
@@ -186,7 +233,19 @@ pub fn Host.next<M>(self, view: kit.View(M)) !alloc !ffi -> Option(kit.Event(M))
 pub fn Host.edits<M>(mut self, view: kit.View(M)) !alloc !ffi -> Vec(kit.Event(M)) {
     let events: Vec(kit.Event(M)) = []
     for item in view.items {
-        if !item.editable() || !item.enabled || !self.controls.contains(item.key) { continue }
+        if !item.enabled { continue }
+        if item.role == .table && self.tables.contains(item.key) {
+            if let .some(message) = view.sorts.get(item.key) {
+                if let .some(order) = self.tables[item.key].request() { events.push(kit.Event { message, order }) }
+            }
+            let index = objc.ask_int(self.tables[item.key].table, "selectedRow")
+            if index != self.tables[item.key].index {
+                self.tables[item.key].index = index
+                if let .some(event) = view.event(item.key, index.to_f64(), "") { events.push(event) }
+            }
+            continue
+        }
+        if !item.editable() || !self.controls.contains(item.key) { continue }
         let p = self.controls[item.key]
         let editor = objc.send(p, "currentEditor")
         if objc.ask_bool(editor, "hasMarkedText") { continue }
@@ -197,4 +256,20 @@ pub fn Host.edits<M>(mut self, view: kit.View(M)) !alloc !ffi -> Vec(kit.Event(M
         if let .some(event) = view.event(item.key, 0.0, text) { events.push(event) }
     }
     events
+}
+
+/// Get the accessible control inside its scroll view, if present.
+pub fn Host.control(self, key: str) -> Option(ptr) {
+    if let .some(native) = self.tables.get(key) { return .some(native.table) }
+    self.controls.get(key)
+}
+
+/// Focus a mounted control without relying on its position in the view tree.
+pub fn Host.focus(self, key: str, select_all: bool) !alloc !ffi -> bool {
+    let .some(item) = self.previous.get(key) else { return false }
+    if !item.interactive() || !item.enabled { return false }
+    let .some(p) = self.control(key) else { return false }
+    if !objc.focus(p) { return false }
+    if select_all && item.editable() { let _ = objc.send_ptr(p, "selectText:", p) }
+    true
 }
