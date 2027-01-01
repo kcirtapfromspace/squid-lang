@@ -21752,3 +21752,11 @@ Compared emitted C with 7ba10f4. The table and text examples move one drop ahead
 Changing the guide error message in self rebuilt twelve program objects. Its small function lived in the common header, so every part depended on the text of the message. Keep the prototypes there. Give each release part the inline function instances it reaches, including those called by other small functions. Scan the generated names literally, even in comments and strings, except for the final table of trace names. Follow shared helper references in every part. Keep the existing keys over the actual C bytes and leave development and profile builds alone.
 
 The guide edit now rebuilds one program object, a change to fatal rebuilds five, and a change to the layout of Pos still rebuilds twelve. tests/incremental.py compares the ordered object keys and bytes and the program's behavior with a clean build. It also covers recursive helpers, changes to flags and compiler, failed compiles and links and competing builders. bench/incremental.py times through linking. Independent review and regeneration of the two native version stamps remain for integration.
+
+## squid-r3-bench · 2027-01-01
+
+### Codex design and checks
+
+The first smoke run built exactly the same mistaken Markdown program on every edit. It measured a cache hit. Give each pair a different wrong opening tag, require the corresponding assertion failure and check the actual HTML from both release executables. Restoring the original still measures reuse. In the first five-pair control, whichever compiler ran the new binary first paid an extra 45–55 ms. Record the first and second launches separately. Keep these checks outside the edit cycle.
+
+The opt-in bench/realworld runner uses temporary copies for edits and Spotter. With its collector disabled a local client can exercise both a cached index and a database miss without fetching any aircraft data. The prebuilt Calamari comparison verifies the adapter and the pixels only. tests/realworld.py also tries a deliberately wrong frame hash and can check a recorded run's medians.
