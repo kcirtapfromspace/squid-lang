@@ -50,7 +50,7 @@ every = "change"
 on = ["linux", "macos"]
 check = "claims/checks/memory.py"
 cases = { linux = 50, macos = 50 }
-waits = "It has no record and no day to count from, it has not been tried on Linux, and it has not met the faults of somebody who had not seen its check."
+waits = "It has no record and no day to count from, and it has not been tried on Linux."
 broke = ["2026-12-30 `?` on an Option inside its own type read freed memory (67eee35)", "2026-12-31 0.2.0: `f(mut a, a?)` read freed memory (0.2.1)"]
 
 [proved]

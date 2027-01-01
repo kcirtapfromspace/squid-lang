@@ -21700,3 +21700,38 @@ What the reviews found that mattered most: the model read a map after its key an
 - `tests/fuzz.py` line 1326 cleans `cache/build/fuzzN-*`, which matches nothing: programs are built under `cache/build/objects/HASH/`. About two megabytes stay for each program.
 - `claims/claims.py` ends only the check itself when its time is up, not what the check started. `memory.py` ends its own children; other checks may leave some.
 - Background jobs started with `&` from zsh run at a lower priority (`BG_NICE`). Times taken that way next to jobs of other agents are too long.
+
+## Round 58: fourteen faults that the check had not seen, 2027-01-01
+
+**The need.** Round 57 ends with what the check of `memory` still waits for. One of the three was a lot of faults by somebody who had not seen it. The lot was written on 31 December by a Claude in a worktree of its own, from the tree of `34eb1df`, where neither the third maker nor the check existed: fourteen changes, nine to `compiler/codegen.zig` and five to the runtime (`squid.c`, `squid.h`), each with a program that shows it under the sanitizers. The author of the check worked in another worktree and was kept from this one. Rule 6 of `claims/README.md`: what the check finds at the first meeting is the number, and it stays.
+
+**Three meetings, in the order in which they happened.**
+
+| | when | what ran | found |
+|---|---|---|---|
+| The suites before the third maker | 31 December 23:23, tree `34eb1df` | `fuzz 200 1`, `flow 200 1`, `lengths`, `alias` | 6 of 14: faults 4, 6, 8, 10, 12, 14 |
+| The same with the third maker | 1 January 09:01, tree `95d8c77` | `shapes 40 1` and the four above | 8 of 14: those six, and 3 and 13 by `shapes 40 1` alone |
+| The check of the claim | 1 January 09:33 to 09:52, this branch | `claims/claims.py proof memory`, new seeds | 7 of 14: faults 4, 6, 8, 10, 12, 13, 14 |
+
+Without a fault in the tree every suite ended with 0, both times.
+
+**The number for the label is the third, 7 of 14**, because the claim names `claims/checks/memory.py` as its check and that was its first meeting with them. `claims/planted.json` has the fourteen, with `first` as that run gave it. The second row is not the claim's check; it is what `tests/all.py` runs on every change, with the seeds 1 to 40, and it says what the gate sees.
+
+**Fault 3 is the difference, and it is what new seeds cost.** When `?` wraps an error in a variant of the function's own error enum, the error is taken out of the result without a count. One of the programs 1 to 40 of `tests/shapes.py` shows it; the programs that the check drew for that run did not. A check with new seeds finds such a fault on some days. The gate, with its fixed seeds, runs the program that showed it on every change; it showed it in the one run that there was.
+
+**In the same run, the check's own eighteen: 13 found.** Its author's four proofs gave 12, 15, 15 and 16 (round 57, with the same warning: the seeds are new each time, so the number moves). With the maker as it was committed there are now two proofs, 16 and 13. Missed this time: 4 (a variable emptied for `return` that a `defer` still reads), 7 (`truncate`), 10 (the key of `m[k] = ...`), 11 (the length of a row taken before the loop) and 17 (`xs.extend(xs[a..b])`). Fault 10 has never been found. Fault 7 had been found in all four.
+
+**What no random program found.** Six of the fourteen, in any of the three meetings. Beside the makers, three ordinary suites were run against each fault on 31 December: `run`, `audit` and `std`. The rest of the gate was not.
+
+- **Seen by `run`, and by no maker:** 1 (the copy before a call with a `mut` argument, when the other argument is a slice of the text that the call changes), 7 (a loop that writes a list by index keeps the address of its elements although a closure in the loop can change the list), 9 (an array with counted elements is not zeroed before it is filled) and 11 (text that grows in place measures its room from the start of the buffer, also when it is a slice).
+- **Seen by none of the eight suites that were tried:** 2 (a `mut` argument of a call through a function value does not count as a change of the variable) and 5 (the subject of an `if let` is copied only when the body changes it, and not when a later condition of the same `if` does). Both are copies that are left out where the compiler thinks that nothing changes.
+
+**What was decided.**
+
+- `first` is recorded as the check gave it, seven found and seven missed. It is not the better of two runs.
+- `waits` of the claim loses its third reason. Two stay: no record and no day to count from, and no run on Linux. It stays off the label.
+- Nothing was done about the seven that the check missed. The programs that show faults 2 and 5 exist (the lot's `witness/02.sq` and `witness/05.sq`); in `tests/run` they would make the gate see both, and that is worth doing. Shapes for them in `tests/shapes.py` would be written by somebody who has seen the faults, so finding them afterwards says nothing about the check. That takes a new lot.
+
+**Not done.** The proof as a rate, over more runs than two. Linux. The other 28 suites of the gate against the fourteen. All three meetings were on one Mac that ran other work at the time.
+
+**Review.** Codex looked once, at the record and at this text next to the three sources. Every `first` agrees with the proof's output, and 7 of 14 is the right reading of rule 6. `memory` still waits, so the label, the guarantee and the proofs of a release are as they were; `claims/claims.py plan` now tries 95 faults, and `proof memory` 32. Two findings, both in this text and both taken: it said seven where the count of what no random program found is six, and it said that the gate finds fault 3 each time, which one run does not carry. The times of the proof are from the files of this run, and what is said of the witnesses is from the notes of the lot (`notes.md` beside `faults.json`), which Codex was not given.

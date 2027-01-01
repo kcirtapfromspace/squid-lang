@@ -489,5 +489,243 @@
   ],
   "by": "a Claude that had not seen the check",
   "first": "missed"
+ },
+ {
+  "claim": "memory",
+  "what": "The copy before a call with a `mut` argument is left out when the other argument is a slice of the text that the call changes.",
+  "on": [
+   "linux",
+   "macos"
+  ],
+  "changes": [
+   {
+    "file": "compiler/codegen.zig",
+    "old": "if (!v.owned and a.node.kind != .str) if (g.holder(a.node)) |r| for (args) |x| {",
+    "new": "if (!v.owned and a.node.kind != .str) if (root(a.node)) |r| for (args) |x| {"
+   }
+  ],
+  "by": "a Claude that had not seen the check",
+  "first": "missed"
+ },
+ {
+  "claim": "memory",
+  "what": "A `mut` argument of a call through a function value does not count as a change of the variable, so what was read from it before is not copied.",
+  "on": [
+   "linux",
+   "macos"
+  ],
+  "changes": [
+   {
+    "file": "compiler/codegen.zig",
+    "old": "            .call => |c| m.args(c.args),\n            .call_value => |c| m.args(c.args),\n",
+    "new": "            .call => |c| m.args(c.args),\n"
+   }
+  ],
+  "by": "a Claude that had not seen the check",
+  "first": "missed"
+ },
+ {
+  "claim": "memory",
+  "what": "When `?` wraps an error in a variant of the function's own error enum, the error is taken out of the result without a count.",
+  "on": [
+   "linux",
+   "macos"
+  ],
+  "changes": [
+   {
+    "file": "compiler/codegen.zig",
+    "old": "                        f.line(\"{s} {s} = {s};\", .{ g.cType(from), t, e });\n                        f.line(\"{s}\", .{g.retainText(from, t)});\n",
+    "new": "                        f.line(\"{s} {s} = {s};\", .{ g.cType(from), t, e });\n"
+   }
+  ],
+  "by": "a Claude that had not seen the check",
+  "first": "missed"
+ },
+ {
+  "claim": "memory",
+  "what": "The value of `a ?? b` is not put on the list of what its frame drops, so one that is used in place and not stored is never freed.",
+  "on": [
+   "linux",
+   "macos"
+  ],
+  "changes": [
+   {
+    "file": "compiler/codegen.zig",
+    "old": "                f.own(t, n.ty);\n                return .{ .code = t, .ty = n.ty, .owned = g.managed(n.ty), .cheap = true };\n            },\n            .convert => |c| {",
+    "new": "                return .{ .code = t, .ty = n.ty, .owned = g.managed(n.ty), .cheap = true };\n            },\n            .convert => |c| {"
+   }
+  ],
+  "by": "a Claude that had not seen the check",
+  "first": "found"
+ },
+ {
+  "claim": "memory",
+  "what": "The subject of an `if let` is copied only when the body changes it, and not when a later condition of the same `if` does.",
+  "on": [
+   "linux",
+   "macos"
+  ],
+  "changes": [
+   {
+    "file": "compiler/codegen.zig",
+    "old": "            for (conds[i + 1 ..]) |x| later.append(f.g.a, x.node) catch oom();\n",
+    "new": ""
+   }
+  ],
+  "by": "a Claude that had not seen the check",
+  "first": "missed"
+ },
+ {
+  "claim": "memory",
+  "what": "The start value of a `fold` whose closure keeps the total for itself is handed over without a count.",
+  "on": [
+   "linux",
+   "macos"
+  ],
+  "changes": [
+   {
+    "file": "compiler/codegen.zig",
+    "old": "f.line(\"{s} = {s};\", .{ all, f.take(f.expr(args[1].node)) });",
+    "new": "f.line(\"{s} = {s};\", .{ all, f.expr(args[1].node).code });"
+   }
+  ],
+  "by": "a Claude that had not seen the check",
+  "first": "found"
+ },
+ {
+  "claim": "memory",
+  "what": "A loop that writes a list by index keeps the address of its elements although a closure in the loop captures the list, and then writes into the closure's copy.",
+  "on": [
+   "linux",
+   "macos"
+  ],
+  "changes": [
+   {
+    "file": "compiler/codegen.zig",
+    "old": "            .lambda => |b| {\n                for (b.captures) |k| u.list.append(u.g.a, .{ .id = k.outer, .path = null, .how = .value }) catch oom();\n                return false;\n            },",
+    "new": "            // Closures hold copies.\n            .lambda => return false,"
+   }
+  ],
+  "by": "a Claude that had not seen the check",
+  "first": "missed"
+ },
+ {
+  "claim": "memory",
+  "what": "An assignment to a field or an element of a variable does not count as a change of the variable, only an assignment to the variable itself.",
+  "on": [
+   "linux",
+   "macos"
+  ],
+  "changes": [
+   {
+    "file": "compiler/codegen.zig",
+    "old": "        if (root(target) == m.id) m.found = true;",
+    "new": "        if (target.kind == .local and target.kind.local == m.id) m.found = true;"
+   }
+  ],
+  "by": "a Claude that had not seen the check",
+  "first": "found"
+ },
+ {
+  "claim": "memory",
+  "what": "An array with counted elements is not zeroed before it is filled, so a `?` or `return` in one of its elements drops what is not there yet.",
+  "on": [
+   "linux",
+   "macos"
+  ],
+  "changes": [
+   {
+    "file": "compiler/codegen.zig",
+    "old": "if (zero or f.g.managed(ty)) f.line(\"memset(&{s}, 0, sizeof {s});\", .{ t, t });",
+    "new": "if (zero) f.line(\"memset(&{s}, 0, sizeof {s});\", .{ t, t });"
+   }
+  ],
+  "by": "a Claude that had not seen the check",
+  "first": "missed"
+ },
+ {
+  "claim": "memory",
+  "what": "`push` looks only at the room that is left, and writes into a buffer that another list still shares.",
+  "on": [
+   "linux",
+   "macos"
+  ],
+  "changes": [
+   {
+    "file": "compiler/lib/runtime/squid.h",
+    "old": "    if (SQ_UNLIKELY(!x || !sq_unique(&x->h) || x->len == x->cap)) {",
+    "new": "    if (SQ_UNLIKELY(!x || x->len == x->cap)) {"
+   }
+  ],
+  "by": "a Claude that had not seen the check",
+  "first": "found"
+ },
+ {
+  "claim": "memory",
+  "what": "Text that grows in place measures its room from the start of the buffer, also when it is a slice that begins further in.",
+  "on": [
+   "linux",
+   "macos"
+  ],
+  "changes": [
+   {
+    "file": "compiler/lib/runtime/squid.c",
+    "old": "if (b && sq_unique(&b->h) && (s->ptr - sq_str_data(b)) + want <= b->cap) return (char *)s->ptr + s->len;",
+    "new": "if (b && sq_unique(&b->h) && want <= b->cap) return (char *)s->ptr + s->len;"
+   }
+  ],
+  "by": "a Claude that had not seen the check",
+  "first": "missed"
+ },
+ {
+  "claim": "memory",
+  "what": "The copy of a shared map with `str` keys counts the keys and forgets the values.",
+  "on": [
+   "linux",
+   "macos"
+  ],
+  "changes": [
+   {
+    "file": "compiler/lib/runtime/squid.c",
+    "old": "        if (k->kind == SQ_STR && !v->retain) {",
+    "new": "        if (k->kind == SQ_STR) {"
+   }
+  ],
+  "by": "a Claude that had not seen the check",
+  "first": "found"
+ },
+ {
+  "claim": "memory",
+  "what": "Once a thread has been started, giving up one of two counts tells the caller that it held the last one.",
+  "on": [
+   "linux",
+   "macos"
+  ],
+  "changes": [
+   {
+    "file": "compiler/lib/runtime/squid.h",
+    "old": "        return __atomic_fetch_sub(&h->rc, 1, __ATOMIC_ACQ_REL) == 1;",
+    "new": "        return __atomic_sub_fetch(&h->rc, 1, __ATOMIC_ACQ_REL) == 1;"
+   }
+  ],
+  "by": "a Claude that had not seen the check",
+  "first": "found"
+ },
+ {
+  "claim": "memory",
+  "what": "`str.replace` gives the text back as it is when there is nothing to replace, without a count for the new holder.",
+  "on": [
+   "linux",
+   "macos"
+  ],
+  "changes": [
+   {
+    "file": "compiler/lib/runtime/squid.c",
+    "old": "    if (p.len == 0 || sqx_str__find(s, p, 0) < 0) {\n        sq_str_retain(s);\n        return s;\n    }",
+    "new": "    if (p.len == 0 || sqx_str__find(s, p, 0) < 0) return s;"
+   }
+  ],
+  "by": "a Claude that had not seen the check",
+  "first": "found"
  }
 ]
