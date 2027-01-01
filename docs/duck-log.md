@@ -21776,3 +21776,11 @@ Local review covered error exits, captured values, assignments through other ind
 Distinct.load in std/sketch rejects a snapshot if any rank exceeds 55. Match the vector length, data pointer and zero-based loop together. Read sixteen bytes only when more than sixteen remain. A maximum below or at 55 proves that the whole group passes. The same reasoning with a minimum handles lower bounds. When the test might succeed, leave the index at the start of the group for scalar execution.
 
 The ordinary loop still chooses the first match, including its side effects or trap. A second index operation can introduce another data pointer before the loop and prevent a match. Keep that fallback. tests/simd.py compares each first-hit position for lengths 0 through 81, competing traps, a running sum and the previous reduction cases. bench/simd/disassemble.py --verify checks actual instructions including the rejected scan. bench/simd/time_scan.py separates runner time from compiler overhead. Independent review remains for integration.
+
+## squid-r3-bench · 2027-01-01
+
+### Codex design and checks
+
+The first smoke run built exactly the same mistaken Markdown program on every edit. It measured a cache hit. Give each pair a different wrong opening tag, require the corresponding assertion failure and check the actual HTML from both release executables. Restoring the original still measures reuse. In the first five-pair control, whichever compiler ran the new binary first paid an extra 45–55 ms. Record the first and second launches separately. Keep these checks outside the edit cycle.
+
+The opt-in bench/realworld runner uses temporary copies for edits and Spotter. With its collector disabled a local client can exercise both a cached index and a database miss without fetching any aircraft data. The prebuilt Calamari comparison verifies the adapter and the pixels only. tests/realworld.py also tries a deliberately wrong frame hash and can check a recorded run's medians.
