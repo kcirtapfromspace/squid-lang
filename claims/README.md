@@ -40,9 +40,9 @@ shown, and not of Squid.
 From 0.0.3 on, `GUARANTEE.json` goes out with every release: for the exact files of that release, by their SHA-256, which claims were tried on them, with cases, age, proof, everything that broke, the faults that the checks miss, the files that a claim was not tried on, and what
 we say elsewhere without a check. GitHub signs it together with the files ([attestation](https://docs.github.com/en/actions/concepts/security/artifact-attestations)). To look for yourself:
 
-    gh release download v0.0.3 --repo kcirtapfromspace/squid-lang
-    gh attestation verify squidc-aarch64-macos.tar.gz --repo kcirtapfromspace/squid-lang     # who made it, from which commit
-    gh attestation verify GUARANTEE.json --repo kcirtapfromspace/squid-lang
+    gh release download v0.0.3 --repo bilateralco/squid-lang
+    gh attestation verify squidc-aarch64-macos.tar.gz --repo bilateralco/squid-lang     # who made it, from which commit
+    gh attestation verify GUARANTEE.json --repo bilateralco/squid-lang
     shasum -a 256 squidc-aarch64-macos.tar.gz                                                # and look for it in GUARANTEE.json
 
 A tag makes a draft only after every test, both claims on the packed files themselves, and the proofs (`.github/workflows/release.yml`). `claims.py guarantee` refuses to write the file when a claim did not hold, had too few cases or another sentence; when it was tried on a compiler that is not among the files, or a file was not tried and

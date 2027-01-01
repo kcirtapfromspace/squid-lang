@@ -118,7 +118,7 @@ fn Site.assets(self: Site) !alloc !fs -> Result(unit) {
 
 /// Every link to a page of the site or a file of the repository has to lead somewhere.
 fn links(root: str, out: str) !alloc !fs -> Result(unit) {
-    let source = "https://github.com/kcirtapfromspace/squid-lang"
+    let source = "https://github.com/bilateralco/squid-lang"
     for file in fs.walk(out)? {
         if !file.ends_with(".html") { continue }
         for part in fs.read_text(out + "/" + file)?.split("href=\"")[1..] {

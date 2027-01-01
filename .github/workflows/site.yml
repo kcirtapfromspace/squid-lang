@@ -20,7 +20,7 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     env:
-      IMAGE: ghcr.io/kcirtapfromspace/squid-lang-site:${{ github.sha }}
+      IMAGE: ghcr.io/bilateralco/squid-lang-site:${{ github.sha }}
     steps:
       - uses: actions/checkout@v4
       - run: >

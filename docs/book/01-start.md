@@ -19,7 +19,7 @@ the installer fetches one, for all but `--sanitize`, `squidc profile` and progra
 To build it yourself you need Zig 0.16 as well. Clone the branch `v1`, since `main` holds the first Squid, another language:
 
 ```sh
-git clone -b v1 https://github.com/kcirtapfromspace/squid-lang
+git clone -b v1 https://github.com/bilateralco/squid-lang
 cd squid-lang
 zig build --release -p ~/.local
 ```

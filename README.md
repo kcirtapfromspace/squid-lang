@@ -54,7 +54,7 @@ It puts `squidc` in `~/.local/bin`, after a look at its checksum. These are test
 From source you need [Zig 0.16](https://ziglang.org/download/) and a C compiler:
 
 ```sh
-git clone -b v1 https://github.com/kcirtapfromspace/squid-lang && cd squid-lang
+git clone -b v1 https://github.com/bilateralco/squid-lang && cd squid-lang
 zig build --release -p ~/.local      # puts squidc in ~/.local/bin
 ```
 

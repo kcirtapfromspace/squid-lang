@@ -8,7 +8,7 @@ set -eu
 
 main() {
     bin=${SQUID_BIN:-$HOME/.local/bin}
-    releases=https://github.com/kcirtapfromspace/squid-lang/releases
+    releases=https://github.com/bilateralco/squid-lang/releases
     if [ -n "${SQUID_VERSION:-}" ]; then url=$releases/download/$SQUID_VERSION; else url=$releases/latest/download; fi
     url=${SQUID_URL:-$url}
 

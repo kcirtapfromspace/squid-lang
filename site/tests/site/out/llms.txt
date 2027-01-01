@@ -1,6 +1,6 @@
 Squid is a small compiled language for services and tools, with value semantics and checked effects.
 Install with:
-curl -fsSL https://raw.githubusercontent.com/kcirtapfromspace/squid-lang/main/tools/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/bilateralco/squid-lang/main/tools/install.sh | sh
 
 Read squidc doc std/NAME for library signatures. After a change run:
 squidc fix

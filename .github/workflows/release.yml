@@ -28,7 +28,7 @@ jobs:
         with:
           name: guarantee
           path: dist
-      # `gh attestation verify FILE --repo kcirtapfromspace/squid-lang` shows which workflow made a file, from which commit.
+      # `gh attestation verify FILE --repo bilateralco/squid-lang` shows which workflow made a file, from which commit.
       - uses: actions/attest@v4
         with:
           subject-path: dist/*
