@@ -7,3 +7,5 @@ __pycache__/
 /self/src/library.sq
 /tmp/
 /.cache/
+/dist/
+/claims/records/
