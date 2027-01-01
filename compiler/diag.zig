@@ -55,13 +55,14 @@ pub const Diags = struct {
 
     pub fn add(d: *Diags, diag: Diag) void {
         // The same place is reported once: generic functions are checked once for each use.
-        // Nobody reads the five-hundredth mistake.
-        if (d.list.items.len >= 500) {
-            if (diag.severity == .@"error") d.errors += 1;
-            return;
-        }
         for (d.list.items) |old| {
             if (std.meta.eql(old.span, diag.span) and std.mem.eql(u8, old.code, diag.code)) return;
+        }
+        // Nobody reads the five-hundredth mistake. Warnings count apart, or they would push out an error.
+        const listed = @min(d.errors, 500);
+        if ((if (diag.severity == .@"error") listed else d.list.items.len - listed) >= 500) {
+            if (diag.severity == .@"error") d.errors += 1;
+            return;
         }
         if (diag.severity == .@"error") d.errors += 1;
         d.list.append(d.arena, diag) catch @panic("out of memory");

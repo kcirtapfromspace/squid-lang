@@ -11,14 +11,15 @@ Anybody can write "safe" and "fast". On a bottle of whiskey stand two numbers th
 
 ## Where it stands
 
-31 December 2026, on a Mac, all of it the first day:
+1 January 2027, on a Mac, all of it in the first days:
 
 | Claim | Holds | Proof | |
 |---|---|---|---|
 | `closed`: what was asked for is held, or the program does not start | in 17 cases, on Linux in 16 | 11 of 11 | The faults are by the author of the check, so this is the upper end. |
-| `kept`: what was saved from a release compiles, runs and says the same with the next one | in 3,570 cases | **11 of 17** | **5 of 8** of the faults by somebody who had not seen the check. In its first form, with programs and signatures alone, it found 6 of 17 and none of those 8: it hardly saw what the library does. So the tests that the library had at each release are saved now too, and run in the library of today. The eight were known by then, so they say how much better it has become, and not how good it is. That takes new ones. |
+| `kept`: what was saved from a release compiles, runs and says the same with the next one | in 3,570 cases | **11 of 17** | **Blind: 0 of 8** of the faults by somebody who had not seen the check, and 5 of those 8 today. In its first form, with programs and signatures alone, it found 6 of 17 and none of those 8: it hardly saw what the library does. So the tests that the library had at each release are saved now too, and run in the library of today. The eight were known by then, so they say how much better it has become, and not how good it is. That takes new ones. |
+| `loud`: a mistake is refused, stops the program and says where, or does no harm | in 2,297 cases | 35 of 35 | **Blind: 5 of 26.** Two lots of faults by somebody who had not seen the check. Its first form, 22 common mistakes and the limits of the numbers, found 4 of 14. The second, three times as large and with those 14 learned, found **1 of 12**: a longer list of limits hardly sees what goes wrong elsewhere. It knows all of them now, and that proves nothing. Believe the 5 of 26 until new ones say otherwise. |
 
-Nine more things that our documents say are in [`claims.toml`](claims.toml), and not on the label, each with what is missing. One of them, `fast`, does not hold.
+Eight more things that our documents say are in [`claims.toml`](claims.toml), and not on the label, each with what is missing. One of them, `fast`, does not hold.
 
 ## Rules
 
@@ -27,7 +28,7 @@ Nine more things that our documents say are in [`claims.toml`](claims.toml), and
 3. **Another sentence is another claim.** With other words, other conditions, another limit or another system it starts at zero, also when it is stricter: a year below 2.0 is not a year below 1.1.
 4. **Age counts only days with a look.** `every` says how often. A gap ends the age. A run that was cancelled or repeated is on record like any other.
 5. **A break takes the age**, whoever finds it, also in a version that was never released, also if there was a good reason. It stays on the label.
-6. **Faults for the proof are written before the check is tried on them**, and by somebody who has not seen it. A fault that a check misses stays in the list. The library has to compile with it: what the compiler finds by itself proves nothing.
+6. **Faults for the proof are written before the check is tried on them**, and by somebody who has not seen it. `blind` on the label is how many of theirs it found at the first meeting, and that number stays when the check learns. Every release gets a new lot for one claim. A fault that a check misses stays in the list. The library has to compile with it: what the compiler finds by itself proves nothing.
 7. **Nobody is blind twice.** Programs for speed that we have seen count as a guard against getting slower, and not as proof of being fast.
 8. **What we say elsewhere is what is on the label**, with its age and proof next to it. What is not on it is said with what is missing, or not at all.
 

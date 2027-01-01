@@ -6,6 +6,7 @@ from pathlib import Path
 
 RUNTIME, MAIN, STD = "compiler/lib/runtime/confine.c", "compiler/main.zig", "compiler/lib/std/"
 STOP = 'cannot be held to the limits in its squid.toml: %s\\n", sq_confine_why);\n    _exit(1);'
+HEAD = "compiler/lib/runtime/squid.h"
 BOTH = ("linux", "macos")
 
 FAULTS = [
@@ -34,8 +35,24 @@ FAULTS = [
     ("kept", "a trap ends with another number", BOTH, [("compiler/lib/runtime/squid.c", "_exit(134);", "_exit(1);")]),
     ("kept", "HTML lets `'` through", BOTH, [(STD + "html.sq", '.replace("\\"", "&quot;").replace("\'", "&#39;")', '.replace("\\"", "&quot;")')]),
     ("kept", "bytes.starts_with looks at the first byte only", BOTH, [(STD + "bytes.sq", "data.len() >= prefix.len() && matches(data, 0, prefix)", "data.len() >= prefix.len() && (prefix.len() == 0 || data[0] == prefix[0])")]),
+
+    # A mistake goes on, or is told of somewhere else.
+    ("loud", "sums that are too big go round", BOTH, [(HEAD, '{ T r; if (SQ_UNLIKELY(__builtin_add_overflow(a, b, &r))) sq_trap(s, "integer overflow"); return r; }', "{ T r; (void)s; (void)__builtin_add_overflow(a, b, &r); return r; }")]),
+    ("loud", "differences below the smallest number go round", BOTH, [(HEAD, '{ T r; if (SQ_UNLIKELY(__builtin_sub_overflow(a, b, &r))) sq_trap(s, "integer overflow"); return r; }', "{ T r; (void)s; (void)__builtin_sub_overflow(a, b, &r); return r; }")]),
+    ("loud", "a number that does not fit loses its upper part", BOTH, [(HEAD, "(int64_t x, const SqSite *s) { T r; if (SQ_UNLIKELY(__builtin_add_overflow(x, 0, &r))) sq_trap_convert(s, #name); return r; }", "(int64_t x, const SqSite *s) { (void)s; return (T)x; }")]),
+    ("loud", "a float that does not fit is the largest number", BOTH, [(HEAD, "{ if (SQ_UNLIKELY(!(x > lo && x < hi))) sq_trap_convert(s, #name); return (T)x; }", "{ (void)s; return x > lo && x < hi ? (T)x : (T)0; }")]),
+    ("loud", "a shift that is too far gives zero", BOTH, [(HEAD, '{ if (SQ_UNLIKELY(b >= sizeof(T) * 8)) sq_trap(s, "shift out of range"); T r', "{ if (b >= sizeof(T) * 8) return 0; T r")]),
+    ("loud", "a slice may cut a character in two", BOTH, [("compiler/lib/runtime/squid.c", 'if (SQ_UNLIKELY(!sq_boundary(s, from) || !sq_boundary(s, to))) sq_trap(site, "the slice cuts a character in two");', "")]),
+    ("loud", "an error that nobody looks at is a value like others", BOTH, [("compiler/check.zig", 'return c.fail("TYP_UNUSED_RESULT", n.span, "this can fail and nothing looks at the error; use `?`, `match`, or `let _ = ...` to ignore it", .{});', "return n;")]),
+    ("loud", "a case that is missing is not told of", BOTH, [("compiler/check.zig", "        if (gap) |w| {\n            if (std.mem.eql(u8, w[0], \"_\")", "        if (gap) |w| {\n            if (w.len > 0) return;\n            if (std.mem.eql(u8, w[0], \"_\")")]),
+    ("loud", "a closure may change its copy", BOTH, [("compiler/check.zig", "                    .let_, .param_mut => {},\n                    .param => return c.failNote(\"MUT_PARAM\", e.span, l.span, \"it is declared here\"", "                    .let_, .param_mut, .captured => {},\n                    .param => return c.failNote(\"MUT_PARAM\", e.span, l.span, \"it is declared here\""),
+        ("compiler/check.zig", '                    .captured => return c.fail("MUT_CAPTURED", e.span, "a closure holds a copy of `{s}`, so changing it here would be lost; return the new value, or share a `Mutex`", .{name}),\n', "")]),
 ]
 
 # By somebody who had not seen the checks, and who wanted them to miss something.
 BLIND = Path(__file__).with_name("planted.json")
-if BLIND.exists(): FAULTS += [(f["claim"], "blind: " + f["what"], tuple(f.get("on", BOTH)), [(c["file"], c["old"], c["new"]) for c in f["changes"]]) for f in json.loads(BLIND.read_text())]
+THEIRS = json.loads(BLIND.read_text()) if BLIND.exists() else []
+FAULTS += [(f["claim"], "blind: " + f["what"], tuple(f.get("on", BOTH)), [(c["file"], c["old"], c["new"]) for c in f["changes"]]) for f in THEIRS]
+# Whether the check found it the first time. Nobody is blind twice, so this is written down once and stays.
+FIRST = {(f["claim"], f["what"]): f["first"] for f in THEIRS}
+if not all(x in ("found", "missed") for x in FIRST.values()): raise SystemExit("planted.json: `first` is found or missed")

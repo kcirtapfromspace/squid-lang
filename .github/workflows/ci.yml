@@ -103,7 +103,7 @@ jobs:
       - run: SQUID_URL="file://$PWD/dist" SQUID_LLVM=no sh tools/install.sh
       # That one Mac has no libpq, which `kept` needs for a part of the library. GUARANTEE.json says so.
       - run: python3 claims/claims.py plan
-      - run: SQUIDC="$HOME/.local/bin/squidc" python3 claims/claims.py try --record ${{ matrix.os == 'macos-15-intel' && 'closed' || '' }}
+      - run: SQUIDC="$HOME/.local/bin/squidc" python3 claims/claims.py try --record ${{ matrix.os == 'macos-15-intel' && 'closed loud' || '' }}
       # Above all when something broke.
       - if: always()
         uses: actions/upload-artifact@v4

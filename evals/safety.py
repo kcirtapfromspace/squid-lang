@@ -10,6 +10,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 LANGUAGES = ["squid", "rust", "zig", "python", "blood", "c"]
+# Where Squid goes on, and we know it: three times in silence, once it only waits, once it only grows. README.md says why. Any other one is news.
+KNOWN = {"lost-update": "silent", "rounded-id": "silent", "shift-loses-bit": "silent", "deadlock": "hangs", "circle": "grows"}
 NAMES = {"squid": "Squid", "rust": "Rust", "zig": "Zig", "python": "Python", "blood": "Blood", "c": "C"}
 
 
@@ -28,13 +30,14 @@ TOOLS = {
 }
 
 
-def build(language, folder, text):
-    """How to build and to run it. As people ship it."""
+def build(language, folder, text, way="build"):
+    """How to build and to run it. As people ship it. Squid can also `run` it, with machine code of its own."""
     exe, t = str(folder / "program"), TOOLS[language]
     name = {"squid": "main.sq", "rust": "main.rs", "zig": "main.zig", "python": "main.py", "blood": "src/main.blood", "c": "main.c"}[language]
     (folder / name).parent.mkdir(exist_ok=True)
     (folder / name).write_text(text)
     file = str(folder / name)
+    if language == "squid" and way == "run": return [t, "check", file], [t, "run", file]
     if language == "squid": return [t, "build", file, "-o", exe], [exe]
     if language == "rust": return [t, "--edition", "2024", "-Copt-level=3", "-o", exe, file], [exe]
     if language == "zig": return [t, "build-exe", "-OReleaseSafe", "--cache-dir", str(folder / "cache"), f"-femit-bin={exe}", file], [exe]
@@ -100,13 +103,13 @@ def execute(command, folder, limit):
         return code, out.decode(errors="replace").replace(str(folder) + "/", "")
 
 
-def judge(language, block, case):
+def judge(language, block, case, way="build"):
     with tempfile.TemporaryDirectory(prefix="trial-") as tmp:
         results = {}
         for bad in (False, True):
             folder = Path(tmp).resolve() / ("bad" if bad else "good")
             folder.mkdir()
-            make, run = build(language, folder, variant(block, bad))
+            make, run = build(language, folder, variant(block, bad), way)
             p = subprocess.run(make, cwd=folder, capture_output=True, text=True, timeout=300, env=dict(os.environ, SQUID_CACHE=str(folder / "cache"), BLOOD_CACHE_DIR=os.environ.get("BLOOD_CACHE_DIR", str(folder / "cache"))))
             if p.returncode < 0:
                 return "BROKEN", f"compiler died from {signal.Signals(-p.returncode).name}"
@@ -123,6 +126,8 @@ def judge(language, block, case):
                     results[bad] = execute(run, folder, case["limit"])
             else:
                 results[bad] = execute(run, folder, 0)
+        # `run` also says what `build` had said already.
+        if way == "run": results = {k: (c, re.sub(r"(?m)^main\.sq:\d+:\d+: warning: .*\n(?:[ ].*\n)*", "", o)) for k, (c, o) in results.items()}
         code, out = results[False]
         if code != 0 or out.strip() != case["prints"]:
             return "BROKEN", f"the good program: {code}\n{out[:1500]}"
@@ -142,6 +147,8 @@ def judge(language, block, case):
         lines = [line.strip() for line in out.splitlines() if line.strip()]
         if first.startswith("Traceback "):
             return "stops", lines[-1]
+        if first.startswith("trap: stack overflow") and len(lines) > 1:
+            return "stops", f"{first} {lines[1]}"
         if "panicked at" in first and len(lines) > 1:
             return "stops", lines[1]
         return "stops", first
@@ -184,6 +191,7 @@ def main():
     if "--json" in args: i = args.index("--json"); out = args[i + 1]; del args[i:i + 2]
     missing = [l for l in languages if not shutil.which(TOOLS[l] or "")]
     if missing: print("not installed, left out:", ", ".join(missing))
+    if "squid" in missing: sys.exit("squidc is not there, so nothing is said about Squid")
     languages = [l for l in languages if l not in missing]
     cases = [load(p) for p in sorted((HERE / "safety").glob("*.md")) if p.stem != "README" and (not args or p.stem in args)]
     if args and (unknown := set(args) - {c["name"] for c in cases}):
@@ -212,7 +220,10 @@ def main():
                 "cases": [{k: c[k] for k in ("name", "title", "cwe", "results", "why", "warnings") if k in c} for c in cases]}
         Path(out).parent.mkdir(parents=True, exist_ok=True)
         Path(out).write_text(json.dumps(data, indent=1) + "\n")
-    sys.exit(broken > 0)
+    # The others are as they are. Of Squid we say that nothing else goes on.
+    news = [f"{c['name']}: {r[0]}, {r[1]}" for c in cases if (r := c.get("results", {}).get("squid")) and r[0] not in ("refused", "stops", "right", KNOWN.get(c["name"]))]
+    if news: print("\nThis is new, and refutes what we say:", *news, sep="\n  ")
+    sys.exit(broken > 0 or bool(news))
 
 
 if __name__ == "__main__": main()

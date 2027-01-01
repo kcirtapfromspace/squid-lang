@@ -75,6 +75,9 @@ def main():
     if args.json:
         report = dict(rounds=args.rounds, programs=rows, geometric_mean=mean)
         args.json.write_text(json.dumps(report, indent=2) + "\n")
+    # The claim `fast` in claims/claims.toml. It does not hold, and says so until it does.
+    slow = [f"{k} {r['ratio']:.2f}" for k, r in rows.items() if r["ratio"] > 1.5]
+    if mean > 1.10 or slow: sys.exit(f"More than 1.10 in the mean, or 1.5 for one: {mean:.2f}; {', '.join(slow)}")
 
 
 if __name__ == "__main__":

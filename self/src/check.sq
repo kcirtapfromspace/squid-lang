@@ -1192,7 +1192,11 @@ fn Ctor.text(self, parts: Vec(str)) !alloc -> str {
 /// The type of a place without reporting anything.
 fn Ctx.place_type(mut self, e: tree.Expr) !alloc -> Option(i64) {
     match e.kind {
-        .ident(name) => .some(self.f.locals[self.lookup(name)?].ty)
+        .ident(name) => {
+            // First the search: in a closure it adds to `locals`.
+            let id = self.lookup(name)?
+            .some(self.f.locals[id].ty)
+        }
         .field(o, name) => {
             let a = self.s.adt_of(self.place_type(o)?)?
             let i = self.s.adts[a.id].field(name.text)?

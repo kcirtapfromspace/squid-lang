@@ -40,6 +40,8 @@
 - Fixed: a module that needs one that WebAssembly does not have, such as `std/png`, is refused with the reason. It ended in errors of the C compiler or the linker before.
 - Fixed: generic code calls the method of the trait, also where the type has one of the same name by itself. Such a program may print something else now.
 - Fixed: an answer of `http.stream` with the status 205 could have a body.
+- Fixed: the compiler stopped with a trap of its own, and no explanation, when a closure changed a part of something from outside, as in `each(|x| { xs[0] = x })`. It says now that a closure holds a copy. 0.2.1 has this fault.
+- Fixed: a program with 500 warnings could be refused with "4 errors" and none of them shown. Warnings and errors have a limit each.
 - `--sanitize` builds faster where C compilers were slow with long functions: 6 seconds instead of 40 for one of our tests, with Clang on Linux. The reports name the same functions and lines.
 
 ## 0.2.1 (2026-12-31)

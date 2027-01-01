@@ -20740,3 +20740,29 @@ GitHub's machines refused the branch, and `v1` too after the last merge. Three c
 - HTTP/3, `refused`: the test takes a UDP port and expects that the server complains about it. Somebody else had the same port of TCP, so the server complained about that first. It tries another port now, and with a TCP port that we took on purpose it gets through at the second try.
 
 All three came from a push after the last complete round on this machine. The rule from the retro, that a change goes to `v1` only after GitHub is green, held for #1, and its merge was red all the same: the port was luck. A test that needs luck is a broken test.
+
+## Round 41: a third claim, and how little its check saw, 2027-01-01
+
+`loud` says that mistakes do not go on in silence. The cases were there, in `evals/safety`, and nobody looked at the exit code: the script printed a table and ended with 0, whatever stood in it. The same held for `supply.py`, `security.py` and `heldout2/run.py`. All of them say no now when Squid does something new.
+
+**The check, four times.** Each form met faults in the compiler that it did not know.
+
+| Form | Cases | Faults by the author | Faults by somebody who had not seen it |
+|---|---|---|---|
+| the 22 mistakes of `evals/safety` | 44 | 7 of 9 | |
+| and every whole number at its limits | 576 | 9 of 9 | **4 of 14** |
+| and places, fields, views, refusals, JSON | 1,752 | 9 of 9 | **1 of 12** |
+| and loops, threads, files, SQLite, text, `tests/errors` | 2,297 | 9 of 9 | not asked yet |
+
+The third form knew the 14 by heart. It had three times as many cases as the second, and saw less of what was new. Long lists of limits are easy to generate and look thorough; what breaks in a refactoring is a check that a loop leaves out, a second path for borrowed values, a place that is kept by its position alone. Even with the 26 known, the first cases written for two of them passed by: text cut short needs the rest of the character behind the end of the list, and two files need the mistake at the same byte. So the label has the number of the first meeting, 5 of 26, and that number does not move when the check learns. Until now it
+would have said 14 of 14.
+
+**What it found in Squid itself**, without any planted fault:
+
+- The compiler written in Squid stopped with a trap of its own at `each(|x| { xs[0] = x })`. `self.f.locals[self.lookup(name)?]` takes the list, and then the search adds to it. By our own rules the old list is used, and the index is behind its end. The release 0.2.1 has it. The compiler in Zig explained the mistake, so `twins` is broken by it as well, although that claim is not on the label.
+- 500 warnings left no room for an error: "4 errors", and none of them shown. Both compilers. It came out because the generated program had that many warnings.
+
+**Codex** read the check (read only, no compiler) and found three holes, all real: optimised programs ran the wrong twin only, so a compiler that always stops would have passed; a refusal counted with any code, and also if the compiler ended with 0; and a case counted as held when it was right by luck, such as two threads that did not meet. Then four smaller ones: the sentence said more than was tried, a known leak excused
+every other outcome of its case, a missing `squidc` was left out in silence, and equal mistakes were counted again above 500. All are repaired. It refused to write faults for this claim ("possible cybersecurity risk"), so a Claude that had not seen the check wrote both lots.
+
+**Left open**: in a trap inside of the library, the line of the program that called is missing; there is only the function. `deadlock`, `lost-update`, `rounded-id`, `shift-loses-bit` and `circle` still go on. A new lot of blind faults for every release.
