@@ -1,0 +1,5 @@
+- `1.py` Keeps a lease active at its expiry second.
+- `2.py` Allows another worker to complete a leased job.
+- `3.py` Allocates IDs from remaining jobs only.
+- `4.py` Takes the newest available job first.
+- `5.py` Accepts completion exactly at expiry.

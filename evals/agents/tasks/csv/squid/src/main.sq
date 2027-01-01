@@ -1,0 +1,78 @@
+import "std/io"
+
+// Leave the cursor at the offending byte on a syntax error.
+fn record(data: Vec(u8), mut i: i64) !alloc -> Option(Vec(Vec(u8))) {
+    let fields: Vec(Vec(u8)) = []
+    let n = data.len()
+    while true {
+        let field: Vec(u8) = []
+        if i < n && data[i] == '"' {
+            i += 1
+            while true {
+                if i == n { return .none }
+                let c = data[i]
+                i += 1
+                if c == '"' {
+                    if i == n || data[i] != '"' { break }
+                    i += 1
+                }
+                field.push(c)
+            }
+        } else {
+            while i < n && data[i] != ',' && data[i] != '\n' {
+                if data[i] == '"' { return .none }
+                if data[i] == '\r' && i + 1 < n && data[i + 1] == '\n' { break }
+                field.push(data[i])
+                i += 1
+            }
+        }
+        fields.push(field)
+        if i == n { break }
+        if data[i] == '\r' && i + 1 < n && data[i + 1] == '\n' { i += 1 }
+        if data[i] == '\n' {
+            i += 1
+            break
+        }
+        if data[i] != ',' { return .none }
+        i += 1
+    }
+    .some(fields)
+}
+
+fn validate(raw: Vec(Vec(u8)), mut seen: HashSet(i64)) !alloc -> Result(str, str) {
+    let fields: Vec(str) = []
+    for bytes in raw {
+        fields.push(str.from_utf8(bytes).ok_or("UTF8")?)
+    }
+    let [key, label, amount] = fields else { return .err("COUNT") }
+    let id = key.to_i64() ?? 0
+    if id < 1 || id > 2147483647 { return .err("ID") }
+    let qty = amount.to_i64().ok_or("QTY")?
+    if qty < -2147483648 || qty > 2147483647 { return .err("QTY") }
+    if seen.contains(id) { return .err("DUP") }
+    seen.insert(id)
+    let escaped = label.replace("\\", "\\\\").replace("\r", "\\r").replace("\n", "\\n")
+    .ok("${id} ${qty} ${escaped}")
+}
+
+fn main() !alloc !io {
+    let data = io.read_bytes()
+    let i = 0
+    if data.len() >= 3 && data[0..3] == [239, 187, 191] { i = 3 }
+    let seen: HashSet(i64) = HashSet.new()
+    let number = 0
+    while i < data.len() {
+        number += 1
+        let .some(fields) = record(data, mut i) else {
+            while i < data.len() && data[i] != '\n' { i += 1 }
+            if i < data.len() { i += 1 }
+            print("ERR ${number} SYNTAX")
+            continue
+        }
+        match validate(fields, mut seen) {
+            .ok(row) => print("OK ${number} ${row}")
+            .err(reason) => print("ERR ${number} ${reason}")
+        }
+    }
+    print("END ${seen.len()} ${number - seen.len()}")
+}

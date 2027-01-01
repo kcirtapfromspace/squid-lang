@@ -1,0 +1,19 @@
+{
+ "task": "csv",
+ "language": "squid",
+ "run": 2,
+ "model": "claude-haiku-5-5",
+ "said": "finished",
+ "stopped": "success",
+ "built": true,
+ "passed": 18,
+ "of": 18,
+ "failed": [],
+ "minutes": 1.54,
+ "turns": 11,
+ "usd": 0.0217,
+ "output_tokens": 21119,
+ "compiled": 3,
+ "manual": 4,
+ "lines": 314
+}

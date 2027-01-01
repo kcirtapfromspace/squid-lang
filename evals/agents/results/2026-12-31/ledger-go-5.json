@@ -1,0 +1,19 @@
+{
+ "task": "ledger",
+ "language": "go",
+ "run": 5,
+ "model": "claude-haiku-5-5",
+ "said": "finished",
+ "stopped": "success",
+ "built": true,
+ "passed": 21,
+ "of": 21,
+ "failed": [],
+ "minutes": 0.81,
+ "turns": 6,
+ "usd": 0.0092,
+ "output_tokens": 10740,
+ "compiled": 1,
+ "manual": 0,
+ "lines": 302
+}

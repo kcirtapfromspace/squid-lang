@@ -1,0 +1,80 @@
+import "std/env"
+import "std/sqlite"
+import "std/io"
+
+struct Job {
+    id: i64
+    body: str
+    worker: str
+    expiry: i64
+}
+
+fn number(s: str) !alloc -> i64 {
+    let n = s.to_i64() ?? -1
+    if n > 1000000000 || "${n}" != s { return -1 }
+    n
+}
+
+fn worker_name(s: str) !alloc -> bool {
+    s.len() >= 1 && s.len() <= 20 && s.bytes().all(|c| (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))
+}
+
+// Acquire the writer lock before choosing a job. Other writers cannot
+// change the selection between the query and the lease update.
+fn take(db: sqlite.Db, worker: str, seconds: i64, now: i64) !alloc !db -> Result(str, sqlite.DbError) {
+    db.script("BEGIN IMMEDIATE")?
+    let next = db.query_one<Job>("SELECT * FROM jobs WHERE expiry <= ? ORDER BY id LIMIT 1", [.int(now)])?
+    let reply = "EMPTY\n"
+    if let .some(job) = next {
+        let _ = db.exec("UPDATE jobs SET worker=?, expiry=? WHERE id=?", [.text(worker), .int(now + seconds), .int(job.id)])?
+        reply = "${job.id} ${job.body}\n"
+    }
+    db.script("COMMIT")?
+    .ok(reply)
+}
+
+fn action(args: Vec(str)) !db !alloc -> Result(str, sqlite.DbError) {
+    let db = sqlite.open("queue.db")?
+    db.script("CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT, worker TEXT DEFAULT '', expiry INTEGER DEFAULT 0)")?
+    match args {
+        ["add", body] if body.len() >= 1 && body.len() <= 200 && body.bytes().all(|c| c >= 32 && c <= 126) => {
+            let _ = db.exec("INSERT INTO jobs(body) VALUES (?)", [.text(body)])?
+            .ok("${db.last_id()}\n")
+        }
+        ["take", worker, seconds, now] if worker_name(worker) && number(seconds) > 0 && number(now) >= 0 => {
+            take(db, worker, number(seconds), number(now))
+        }
+        ["done", id, worker, now] if worker_name(worker) && number(id) > 0 && number(now) >= 0 => {
+            let count = db.exec("DELETE FROM jobs WHERE id=? AND worker=? AND expiry>?", [.int(number(id)), .text(worker), .int(number(now))])?
+            .ok(if count == 1 { "OK\n" } else { "ERR\n" })
+        }
+        ["list", time] if number(time) >= 0 => {
+            let now = number(time)
+            let output = ""
+            for job in db.query<Job>("SELECT * FROM jobs ORDER BY id", [])? {
+                let state = if job.expiry <= now { "READY" } else { "${job.worker} ${job.expiry}" }
+                output += "${job.id} ${state} ${job.body}\n"
+            }
+            .ok(output)
+        }
+        _ => .ok("ERR\n")
+    }
+}
+
+fn main() !alloc !db !io !env {
+    let args = env.args()
+    while true {
+        match action(args) {
+            .ok(output) => {
+                let _ = io.write_bytes(output.bytes())
+                return
+            }
+            .err(e) => {
+                // Concurrent initialization can return SQLITE_BUSY.
+                if e.code % 256 == 5 { continue }
+                print("ERR")
+                return
+            }
+        }
+    }
+}

@@ -1,0 +1,503 @@
+import "std/io"
+import "std/proc"
+
+const MAX_I = 9223372036854775807
+const MIN_I = -9223372036854775807 - 1
+
+enum Val {
+    num(i64)
+    text(str)
+}
+
+enum Ex {
+    lit(Val)
+    vref(str)
+    fcall(str, Vec(Ex))
+    bin(str, Ex, Ex)
+}
+
+struct Ins {
+    kind: str
+    line: i64
+    name: str
+    params: Vec(str)
+    e: Ex
+    mate: i64
+    alt: i64
+}
+
+struct Cur {
+    toks: Vec(str)
+    pos: i64
+}
+
+struct Bind {
+    name: str
+    val: Val
+}
+
+struct Vm {
+    vars: Vec(Bind)
+    marks: Vec(i64)
+    bases: Vec(i64)
+    global_end: i64
+}
+
+// ---------- tokenizing and parsing ----------
+
+fn tokenize(s: str) !alloc -> Vec(str) {
+    let toks: Vec(str) = []
+    let cur = ""
+    let i = 0
+    let n = s.len()
+    while i < n {
+        let c = s.byte(i)
+        if c == ' ' || c == '\t' {
+            if cur.len() > 0 {
+                toks.push(cur)
+                cur = ""
+            }
+            i += 1
+        } else if c == '(' || c == ')' {
+            if cur.len() > 0 {
+                toks.push(cur)
+                cur = ""
+            }
+            toks.push(s[i..i + 1])
+            i += 1
+        } else if c == '"' {
+            if cur.len() > 0 {
+                toks.push(cur)
+                cur = ""
+            }
+            let j = i + 1
+            while j < n && s.byte(j) != '"' {
+                j += 1
+            }
+            let e = if j < n { j + 1 } else { n }
+            toks.push(s[i..e])
+            i = e
+        } else {
+            cur = cur + s[i..i + 1]
+            i += 1
+        }
+    }
+    if cur.len() > 0 {
+        toks.push(cur)
+    }
+    toks
+}
+
+fn is_num_tok(t: str) -> bool {
+    let c0 = t.byte(0)
+    if c0 >= '0' && c0 <= '9' {
+        return true
+    }
+    c0 == '-' && t.len() > 1
+}
+
+fn parse_int(t: str) -> i64 {
+    let neg = t.byte(0) == '-'
+    let start = if neg { 1 } else { 0 }
+    let acc: i64 = 0
+    let i = start
+    while i < t.len() {
+        let d = (t.byte(i) - 48).to_i64()
+        acc = acc * 10 - d
+        i += 1
+    }
+    if neg {
+        acc
+    } else {
+        0 - acc
+    }
+}
+
+fn parse_ex(mut c: Cur) !alloc -> Ex {
+    let t = c.toks[c.pos]
+    c.pos += 1
+    if t == "(" {
+        if c.toks[c.pos] == "call" {
+            c.pos += 1
+            let name = c.toks[c.pos]
+            c.pos += 1
+            let args: Vec(Ex) = []
+            while c.toks[c.pos] != ")" {
+                args.push(parse_ex(mut c))
+            }
+            c.pos += 1
+            return Ex.fcall(name, args)
+        }
+        let left = parse_ex(mut c)
+        let op = c.toks[c.pos]
+        c.pos += 1
+        let right = parse_ex(mut c)
+        c.pos += 1
+        return Ex.bin(op, left, right)
+    }
+    if t.byte(0) == '"' {
+        return Ex.lit(Val.text(t[1..t.len() - 1]))
+    }
+    if is_num_tok(t) {
+        return Ex.lit(Val.num(parse_int(t)))
+    }
+    Ex.vref(t)
+}
+
+fn parse_ins(t: Vec(str), line: i64) !alloc -> Ins {
+    let kind = t[0]
+    let name = ""
+    let params: Vec(str) = []
+    let e = Ex.lit(Val.num(0))
+    if kind == "let" || kind == "set" {
+        name = t[1]
+        let c = Cur { toks: t, pos: 2 }
+        e = parse_ex(mut c)
+    } else if kind == "fn" {
+        name = t[1]
+        let ps = t[2..]
+        for p in ps {
+            params.push(p)
+        }
+    } else if kind == "print" || kind == "if" || kind == "while" || kind == "return" {
+        let c = Cur { toks: t, pos: 1 }
+        e = parse_ex(mut c)
+    }
+    Ins { kind: kind, line: line, name: name, params: params, e: e, mate: -1, alt: -1 }
+}
+
+// ---------- values ----------
+
+fn val_text(v: Val) !alloc -> str {
+    match v {
+        .num(n) => "${n}"
+        .text(s) => s
+    }
+}
+
+fn bool_int(b: bool) -> i64 {
+    if b {
+        1
+    } else {
+        0
+    }
+}
+
+fn truth(v: Val, line: i64) -> Result(bool, i64) {
+    match v {
+        .num(n) => .ok(n != 0)
+        .text(_) => .err(line)
+    }
+}
+
+fn num_op(op: str, a: i64, b: i64, line: i64) -> Result(Val, i64) {
+    if op == "+" {
+        if (b > 0 && a > MAX_I - b) || (b < 0 && a < MIN_I - b) {
+            return .err(line)
+        }
+        return .ok(Val.num(a + b))
+    }
+    if op == "-" {
+        if (b < 0 && a > MAX_I + b) || (b > 0 && a < MIN_I + b) {
+            return .err(line)
+        }
+        return .ok(Val.num(a - b))
+    }
+    if op == "*" {
+        if a == 0 || b == 0 {
+            return .ok(Val.num(0))
+        }
+        let over = false
+        if a > 0 && b > 0 {
+            over = a > MAX_I / b
+        } else if a > 0 && b < 0 {
+            over = b < MIN_I / a
+        } else if a < 0 && b > 0 {
+            over = a < MIN_I / b
+        } else {
+            over = a < MAX_I / b
+        }
+        if over {
+            return .err(line)
+        }
+        return .ok(Val.num(a * b))
+    }
+    if op == "/" {
+        if b == 0 {
+            return .err(line)
+        }
+        if a == MIN_I && b == -1 {
+            return .err(line)
+        }
+        return .ok(Val.num(a / b))
+    }
+    if op == "<" {
+        return .ok(Val.num(bool_int(a < b)))
+    }
+    if op == "==" {
+        return .ok(Val.num(bool_int(a == b)))
+    }
+    .err(line)
+}
+
+fn binop(op: str, x: Val, y: Val, line: i64) !alloc -> Result(Val, i64) {
+    match x {
+        .num(a) => match y {
+            .num(b) => num_op(op, a, b, line)
+            .text(_) => .err(line)
+        }
+        .text(s) => match y {
+            .text(t) => {
+                if op == "+" {
+                    .ok(Val.text(s + t))
+                } else if op == "==" {
+                    .ok(Val.num(bool_int(s == t)))
+                } else {
+                    .err(line)
+                }
+            }
+            .num(_) => .err(line)
+        }
+    }
+}
+
+// ---------- scopes ----------
+
+fn vm_find(st: Vm, name: str) -> i64 {
+    let lo = 0
+    if st.bases.len() > 0 {
+        lo = st.bases[st.bases.len() - 1]
+    }
+    let i = st.vars.len() - 1
+    while i >= lo {
+        if st.vars[i].name == name {
+            return i
+        }
+        i -= 1
+    }
+    if st.bases.len() > 0 {
+        let j = st.global_end - 1
+        while j >= 0 {
+            if st.vars[j].name == name {
+                return j
+            }
+            j -= 1
+        }
+    }
+    -1
+}
+
+fn declared_here(st: Vm, name: str) -> bool {
+    let lo = st.marks[st.marks.len() - 1]
+    let i = st.vars.len() - 1
+    while i >= lo {
+        if st.vars[i].name == name {
+            return true
+        }
+        i -= 1
+    }
+    false
+}
+
+fn pop_vars_to(mut st: Vm, n: i64) !alloc {
+    while st.vars.len() > n {
+        let _ = st.vars.pop()
+    }
+}
+
+// ---------- evaluation ----------
+
+fn find_fn(prog: Vec(Ins), name: str) -> i64 {
+    let i = 0
+    while i < prog.len() {
+        if prog[i].kind == "fn" && prog[i].name == name {
+            return i
+        }
+        i += 1
+    }
+    -1
+}
+
+fn ev(mut st: Vm, prog: Vec(Ins), e: Ex, line: i64) !alloc !io -> Result(Val, i64) {
+    match e {
+        .lit(v) => .ok(v)
+        .vref(name) => {
+            let i = vm_find(st, name)
+            if i < 0 {
+                return .err(line)
+            }
+            .ok(st.vars[i].val)
+        }
+        .fcall(name, args) => {
+            let vals: Vec(Val) = []
+            for a in args {
+                vals.push(ev(mut st, prog, a, line)?)
+            }
+            call_fn(mut st, prog, name, vals, line)
+        }
+        .bin(op, a, b) => {
+            let x = ev(mut st, prog, a, line)?
+            let y = ev(mut st, prog, b, line)?
+            binop(op, x, y, line)
+        }
+    }
+}
+
+fn call_fn(mut st: Vm, prog: Vec(Ins), name: str, args: Vec(Val), line: i64) !alloc !io -> Result(Val, i64) {
+    let idx = find_fn(prog, name)
+    if idx < 0 {
+        return .err(line)
+    }
+    let f = prog[idx]
+    if f.params.len() != args.len() {
+        return .err(line)
+    }
+    if st.bases.len() == 0 {
+        // only the top-level block's own bindings are visible to functions
+        if st.marks.len() > 1 {
+            st.global_end = st.marks[1]
+        } else {
+            st.global_end = st.vars.len()
+        }
+    }
+    let base = st.vars.len()
+    let saved = st.marks.len()
+    for i, p in f.params {
+        st.vars.push(Bind { name: p, val: args[i] })
+    }
+    st.marks.push(base)
+    st.bases.push(base)
+    let r = run_block(mut st, prog, idx + 1)?
+    match r {
+        .some(v) => {
+            pop_vars_to(mut st, base)
+            while st.marks.len() > saved {
+                let _ = st.marks.pop()
+            }
+            let _ = st.bases.pop()
+            .ok(v)
+        }
+        .none => .err(line)
+    }
+}
+
+fn run_block(mut st: Vm, prog: Vec(Ins), start: i64) !alloc !io -> Result(Option(Val), i64) {
+    let n = prog.len()
+    let pc = start
+    while pc < n {
+        let ins = prog[pc]
+        let line = ins.line
+        let k = ins.kind
+        if k == "let" {
+            let v = ev(mut st, prog, ins.e, line)?
+            if declared_here(st, ins.name) {
+                return .err(line)
+            }
+            st.vars.push(Bind { name: ins.name, val: v })
+            pc += 1
+        } else if k == "set" {
+            let v = ev(mut st, prog, ins.e, line)?
+            let i = vm_find(st, ins.name)
+            if i < 0 {
+                return .err(line)
+            }
+            st.vars[i].val = v
+            pc += 1
+        } else if k == "print" {
+            let v = ev(mut st, prog, ins.e, line)?
+            print(val_text(v))
+            pc += 1
+        } else if k == "if" {
+            let c = ev(mut st, prog, ins.e, line)?
+            let yes = truth(c, line)?
+            if yes {
+                st.marks.push(st.vars.len())
+                pc += 1
+            } else if ins.alt >= 0 {
+                st.marks.push(st.vars.len())
+                pc = ins.alt + 1
+            } else {
+                pc = ins.mate + 1
+            }
+        } else if k == "while" {
+            let c = ev(mut st, prog, ins.e, line)?
+            let yes = truth(c, line)?
+            if yes {
+                st.marks.push(st.vars.len())
+                pc += 1
+            } else {
+                pc = ins.mate + 1
+            }
+        } else if k == "else" {
+            pc = ins.mate
+        } else if k == "end" {
+            let o = prog[ins.mate]
+            if o.kind == "fn" {
+                return .err(line)
+            }
+            let m = st.marks.pop() ?? 0
+            pop_vars_to(mut st, m)
+            if o.kind == "while" {
+                pc = ins.mate
+            } else {
+                pc += 1
+            }
+        } else if k == "fn" {
+            pc = ins.mate + 1
+        } else if k == "return" {
+            let v = ev(mut st, prog, ins.e, line)?
+            return .ok(.some(v))
+        } else {
+            pc += 1
+        }
+    }
+    .ok(.none)
+}
+
+// ---------- main ----------
+
+fn main() !io !alloc !proc {
+    let text = io.read_all()
+    let prog: Vec(Ins) = []
+    for i, raw in text.split("\n") {
+        let t = tokenize(raw.trim())
+        if t.len() > 0 {
+            prog.push(parse_ins(t, i + 1))
+        }
+    }
+
+    // link every block with its end, and every `if` with its `else`
+    let stack: Vec(i64) = []
+    let i = 0
+    while i < prog.len() {
+        let k = prog[i].kind
+        if k == "if" || k == "while" || k == "fn" {
+            stack.push(i)
+        } else if k == "else" {
+            let o = stack[stack.len() - 1]
+            prog[o].alt = i
+        } else if k == "end" {
+            let o = stack.pop() ?? 0
+            prog[o].mate = i
+            prog[i].mate = o
+            let a = prog[o].alt
+            if a >= 0 {
+                prog[a].mate = i
+            }
+        }
+        i += 1
+    }
+
+    let vm = Vm { vars: [], marks: [], bases: [], global_end: 0 }
+    vm.marks.push(0)
+    match run_block(mut vm, prog, 0) {
+        .ok(_) => {
+            let _ = io.flush()
+        }
+        .err(line) => {
+            let _ = io.flush()
+            let _ = io.write_error("ERROR ${line}\n".bytes())
+            proc.exit(2)
+        }
+    }
+}

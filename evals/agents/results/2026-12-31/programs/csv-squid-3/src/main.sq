@@ -1,0 +1,300 @@
+import "std/io"
+
+const LF: u8 = 10
+const CR: u8 = 13
+const QUOTE: u8 = 34
+const COMMA: u8 = 44
+const MINUS: u8 = 45
+
+struct Parsed {
+    syntax: bool
+    fields: Vec(Vec(u8))
+    start: i64
+    content_end: i64
+    after: i64
+}
+
+// Position after the next LF, or the end of the input.
+fn skip_line(b: Vec(u8), from: i64) -> i64 {
+    let n = b.len()
+    let p = from
+    while p < n && b[p] != LF {
+        p += 1
+    }
+    if p < n { p + 1 } else { n }
+}
+
+fn syntax_error(b: Vec(u8), start: i64, at: i64, fields: Vec(Vec(u8))) -> Parsed {
+    Parsed { syntax: true, fields: fields, start: start, content_end: start, after: skip_line(b, at) }
+}
+
+// Parses one record starting at `start`. Fields are decoded; a syntax error is reported instead.
+fn parse_record(b: Vec(u8), start: i64) !alloc -> Parsed {
+    let n = b.len()
+    let p = start
+    let fields: Vec(Vec(u8)) = []
+    let cur: Vec(u8) = []
+    let content_end = n
+    let after = n
+    let done = false
+    while !done {
+        if p < n && b[p] == QUOTE {
+            p += 1
+            let closed = false
+            while !closed {
+                if p >= n {
+                    return syntax_error(b, start, n, fields)
+                }
+                if b[p] == QUOTE {
+                    if p + 1 < n && b[p + 1] == QUOTE {
+                        cur.push(QUOTE)
+                        p += 2
+                    } else {
+                        closed = true
+                        p += 1
+                    }
+                } else {
+                    cur.push(b[p])
+                    p += 1
+                }
+            }
+            if p >= n {
+                fields.push(cur)
+                content_end = n
+                after = n
+                done = true
+            } else if b[p] == COMMA {
+                fields.push(cur)
+                cur = []
+                p += 1
+            } else if b[p] == LF {
+                fields.push(cur)
+                content_end = p
+                after = p + 1
+                done = true
+            } else if b[p] == CR && p + 1 < n && b[p + 1] == LF {
+                fields.push(cur)
+                content_end = p
+                after = p + 2
+                done = true
+            } else {
+                return syntax_error(b, start, p, fields)
+            }
+        } else {
+            let inner = true
+            while inner {
+                if p >= n {
+                    fields.push(cur)
+                    content_end = n
+                    after = n
+                    done = true
+                    inner = false
+                } else if b[p] == COMMA {
+                    fields.push(cur)
+                    cur = []
+                    p += 1
+                    inner = false
+                } else if b[p] == LF {
+                    fields.push(cur)
+                    content_end = p
+                    after = p + 1
+                    done = true
+                    inner = false
+                } else if b[p] == CR && p + 1 < n && b[p + 1] == LF {
+                    fields.push(cur)
+                    content_end = p
+                    after = p + 2
+                    done = true
+                    inner = false
+                } else if b[p] == QUOTE {
+                    return syntax_error(b, start, p, fields)
+                } else {
+                    cur.push(b[p])
+                    p += 1
+                }
+            }
+        }
+    }
+    Parsed { syntax: false, fields: fields, start: start, content_end: content_end, after: after }
+}
+
+// Valid UTF-8 over b[s..e], with overlong forms, surrogates and values past U+10FFFF refused.
+fn valid_utf8(b: Vec(u8), s: i64, e: i64) -> bool {
+    let i = s
+    let ok = true
+    while ok && i < e {
+        let c: u8 = b[i]
+        let need = 0
+        let lo: u8 = 0x80
+        let hi: u8 = 0xBF
+        if c < 0x80 {
+            need = 0
+        } else if c >= 0xC2 && c <= 0xDF {
+            need = 1
+        } else if c == 0xE0 {
+            need = 2
+            lo = 0xA0
+        } else if c >= 0xE1 && c <= 0xEC {
+            need = 2
+        } else if c == 0xED {
+            need = 2
+            hi = 0x9F
+        } else if c >= 0xEE && c <= 0xEF {
+            need = 2
+        } else if c == 0xF0 {
+            need = 3
+            lo = 0x90
+        } else if c >= 0xF1 && c <= 0xF3 {
+            need = 3
+        } else if c == 0xF4 {
+            need = 3
+            hi = 0x8F
+        } else {
+            ok = false
+        }
+        i += 1
+        let k = 0
+        while ok && k < need {
+            if i >= e {
+                ok = false
+            } else {
+                let d: u8 = b[i]
+                let l: u8 = if k == 0 { lo } else { 0x80 }
+                let h: u8 = if k == 0 { hi } else { 0xBF }
+                if d < l || d > h {
+                    ok = false
+                }
+                i += 1
+                k += 1
+            }
+        }
+    }
+    ok
+}
+
+// The numeric value of an ID field, or 0 when it is not all digits (capped above the range).
+fn parse_id(f: Vec(u8)) -> i64 {
+    if f.len() == 0 {
+        return 0
+    }
+    let v: i64 = 0
+    for c in f {
+        if c < 48 || c > 57 {
+            return 0
+        }
+        v = v * 10 + (c - 48).to_i64()
+        if v > 2147483647 {
+            v = 2147483648
+        }
+    }
+    v
+}
+
+fn parse_qty(f: Vec(u8)) -> Option(i64) {
+    let n = f.len()
+    let p = 0
+    let neg = false
+    if n > 0 && f[0] == MINUS {
+        neg = true
+        p = 1
+    }
+    if p >= n {
+        return .none
+    }
+    let v: i64 = 0
+    while p < n {
+        let c = f[p]
+        if c < 48 || c > 57 {
+            return .none
+        }
+        v = v * 10 + (c - 48).to_i64()
+        if v > 2147483648 {
+            v = 2147483649
+        }
+        p += 1
+    }
+    if neg {
+        if v > 2147483648 {
+            return .none
+        }
+        .some(0 - v)
+    } else {
+        if v > 2147483647 {
+            return .none
+        }
+        .some(v)
+    }
+}
+
+fn escape_label(f: Vec(u8)) !alloc -> str {
+    let out: Vec(u8) = []
+    for c in f {
+        if c == '\\' {
+            out.push('\\')
+            out.push('\\')
+        } else if c == CR {
+            out.push('\\')
+            out.push('r')
+        } else if c == LF {
+            out.push('\\')
+            out.push('n')
+        } else {
+            out.push(c)
+        }
+    }
+    str.from_utf8_lossy(out)
+}
+
+fn main() !io !alloc {
+    let raw = io.read_bytes()
+    let n = raw.len()
+    let pos = 0
+    if n >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF {
+        pos = 3
+    }
+    let num = 0
+    let accepted = 0
+    let rejected = 0
+    let seen: HashSet(i64) = HashSet.new()
+    while pos < n {
+        num += 1
+        let r = parse_record(raw, pos)
+        pos = r.after
+        let reason = ""
+        let id: i64 = 0
+        let qty: i64 = 0
+        if r.syntax {
+            reason = "SYNTAX"
+        } else if !valid_utf8(raw, r.start, r.content_end) {
+            reason = "UTF8"
+        } else if r.fields.len() != 3 {
+            reason = "COUNT"
+        } else {
+            id = parse_id(r.fields[0])
+            if id < 1 || id > 2147483647 {
+                reason = "ID"
+            } else {
+                match parse_qty(r.fields[2]) {
+                    .none => {
+                        reason = "QTY"
+                    }
+                    .some(v) => {
+                        qty = v
+                    }
+                }
+                if reason == "" && seen.contains(id) {
+                    reason = "DUP"
+                }
+            }
+        }
+        if reason == "" {
+            accepted += 1
+            let _ = seen.insert(id)
+            print("OK ${num} ${id} ${qty} ${escape_label(r.fields[1])}")
+        } else {
+            rejected += 1
+            print("ERR ${num} ${reason}")
+        }
+    }
+    print("END ${accepted} ${rejected}")
+}

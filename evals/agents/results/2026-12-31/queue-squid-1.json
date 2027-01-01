@@ -1,0 +1,19 @@
+{
+ "task": "queue",
+ "language": "squid",
+ "run": 1,
+ "model": "claude-haiku-5-5",
+ "said": "finished",
+ "stopped": "success",
+ "built": true,
+ "passed": 24,
+ "of": 24,
+ "failed": [],
+ "minutes": 1.68,
+ "turns": 10,
+ "usd": 0.0212,
+ "output_tokens": 21180,
+ "compiled": 1,
+ "manual": 2,
+ "lines": 176
+}

@@ -1,0 +1,171 @@
+import "std/io"
+
+const LIMIT: i64 = 9000000000000000
+
+// Unsigned decimal integer, leading zeros allowed, value capped at LIMIT.
+fn digits_value(s: str) -> Option(i64) {
+    if s.len() == 0 { return .none }
+    let v: i64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return .none }
+        v = v * 10 + (c.to_i64() - 48)
+        if v > LIMIT { return .none }
+    }
+    .some(v)
+}
+
+// Amount "D+.DD" in cents, positive and at most LIMIT.
+fn parse_amount(s: str) -> Option(i64) {
+    let n = s.len()
+    if n < 4 { return .none }
+    if s.byte(n - 3) != '.' { return .none }
+    let whole = digits_value(s[0..n - 3])?
+    let frac = digits_value(s[n - 2..n])?
+    let v = whole * 100 + frac
+    if v <= 0 || v > LIMIT { return .none }
+    .some(v)
+}
+
+fn valid_name(s: str) -> bool {
+    if s.len() < 1 || s.len() > 16 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) { return false }
+    }
+    true
+}
+
+fn fmt_cents(c: i64) !alloc -> str {
+    let frac = "${c % 100}".pad_start(2, "0")
+    "${c / 100}.${frac}"
+}
+
+// Applies one batchable command (open, deposit, transfer, split, fee).
+// Validates everything before changing anything; returns false and leaves
+// `bal` unchanged on any error.
+fn run_op(mut bal: HashMap(str, i64), line: str) !alloc -> bool {
+    let w = line.split(" ")
+    let cmd = w[0]
+    if cmd == "open" {
+        if w.len() != 2 || !valid_name(w[1]) || bal.contains(w[1]) { return false }
+        bal[w[1]] = 0
+        return true
+    }
+    if cmd == "deposit" {
+        if w.len() != 3 || !valid_name(w[1]) || !bal.contains(w[1]) { return false }
+        let .some(amt) = parse_amount(w[2]) else { return false }
+        let cur = bal[w[1]]
+        if cur + amt > LIMIT { return false }
+        bal[w[1]] = cur + amt
+        return true
+    }
+    if cmd == "transfer" {
+        if w.len() != 4 || !valid_name(w[1]) || !valid_name(w[2]) || w[1] == w[2] { return false }
+        let .some(amt) = parse_amount(w[3]) else { return false }
+        if !bal.contains(w[1]) || !bal.contains(w[2]) { return false }
+        let a = bal[w[1]]
+        let b = bal[w[2]]
+        if a < amt { return false }
+        if b + amt > LIMIT { return false }
+        bal[w[1]] = a - amt
+        bal[w[2]] = b + amt
+        return true
+    }
+    if cmd == "split" {
+        if w.len() < 4 || !valid_name(w[1]) { return false }
+        let .some(n) = digits_value(w[3]) else { return false }
+        if n < 1 || n > 100 { return false }
+        if w.len() != 4 + n { return false }
+        let .some(amt) = parse_amount(w[2]) else { return false }
+        let src = w[1]
+        if !bal.contains(src) { return false }
+        for k in 0..n {
+            let r = w[4 + k]
+            if !valid_name(r) || r == src || !bal.contains(r) { return false }
+            for m in 0..k {
+                if w[4 + m] == r { return false }
+            }
+        }
+        let a = bal[src]
+        if a < amt { return false }
+        let q = amt / n
+        let rem = amt % n
+        for k in 0..n {
+            let r = w[4 + k]
+            let share = q + (if k < rem { 1 } else { 0 })
+            if bal[r] + share > LIMIT { return false }
+        }
+        bal[src] = a - amt
+        for k in 0..n {
+            let r = w[4 + k]
+            let share = q + (if k < rem { 1 } else { 0 })
+            bal[r] = bal[r] + share
+        }
+        return true
+    }
+    if cmd == "fee" {
+        if w.len() != 3 || !valid_name(w[1]) || !bal.contains(w[1]) { return false }
+        let .some(rate) = digits_value(w[2]) else { return false }
+        if rate > 10000 { return false }
+        let cur = bal[w[1]]
+        // cur * rate / 10000 without overflow: split cur into whole and remainder parts
+        let q = cur / 10000
+        let r = cur % 10000
+        let part = r * rate
+        let fee = q * rate + part / 10000
+        if part % 10000 >= 5000 { fee += 1 }
+        bal[w[1]] = cur - fee
+        return true
+    }
+    false
+}
+
+fn main() !io !alloc -> unit {
+    let text = io.read_all()
+    let lines = text.split("\n")
+    if lines.len() > 0 && lines[lines.len() - 1] == "" {
+        let _ = lines.pop()
+    }
+    let n = lines.len()
+    let bal: HashMap(str, i64) = HashMap.new()
+    let i = 0
+    while i < n {
+        let line = lines[i]
+        if line == "begin" {
+            let ok = true
+            let closed = false
+            let tmp = bal
+            let j = i + 1
+            while j < n && !closed {
+                if lines[j] == "end" {
+                    closed = true
+                } else {
+                    if ok && !run_op(mut tmp, lines[j]) { ok = false }
+                }
+                j += 1
+            }
+            if closed && ok {
+                bal = tmp
+                print("OK")
+            } else {
+                print("ERR")
+            }
+            i = j
+        } else {
+            let w = line.split(" ")
+            if w[0] == "balance" {
+                if w.len() == 2 && valid_name(w[1]) && bal.contains(w[1]) {
+                    print(fmt_cents(bal[w[1]]))
+                } else {
+                    print("ERR")
+                }
+            } else if run_op(mut bal, line) {
+                print("OK")
+            } else {
+                print("ERR")
+            }
+            i += 1
+        }
+    }
+}

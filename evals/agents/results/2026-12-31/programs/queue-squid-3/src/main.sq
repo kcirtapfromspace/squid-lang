@@ -1,0 +1,202 @@
+import "std/fs"
+import "std/env"
+
+// State lives in one file. Every change rewrites the whole file with
+// write_atomic (write to a temp file, sync, rename), so a SIGKILL leaves
+// either the old or the new state. Every action holds an exclusive lock.
+const DB = "queue.db"
+const LOCK = "queue.lock"
+const NONE = "-"
+
+struct Job {
+    id: i64
+    worker: str
+    expiry: i64
+    text: str
+}
+
+struct State {
+    next: i64
+    jobs: Vec(Job)
+}
+
+fn main() !alloc !fs !io !env !time -> unit {
+    let out = match run(env.args()) {
+        .ok(s) => s
+        .err(_) => "ERR"
+    }
+    if out.len() > 0 {
+        print(out)
+    }
+}
+
+fn run(args: Vec(str)) !alloc !fs !time -> Result(str) {
+    let guard = fs.lock(LOCK, 600000)?
+    let out = dispatch(args)?
+    let _ = guard
+    .ok(out)
+}
+
+fn dispatch(args: Vec(str)) !alloc !fs -> Result(str) {
+    if args.len() == 2 && args[0] == "add" { return do_add(args[1]) }
+    if args.len() == 4 && args[0] == "take" { return do_take(args[1], args[2], args[3]) }
+    if args.len() == 4 && args[0] == "done" { return do_done(args[1], args[2], args[3]) }
+    if args.len() == 2 && args[0] == "list" { return do_list(args[1]) }
+    .err(error("ERR"))
+}
+
+// ---- validation ----
+
+fn valid_number(s: str, min: i64) -> bool {
+    if s.len() == 0 || s.len() > 10 { return false }
+    if s.len() > 1 && s[0..1] == "0" { return false }
+    let v: i64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i).to_i64()
+        if c < 48 || c > 57 { return false }
+        v = v * 10 + (c - 48)
+    }
+    v >= min && v <= 1000000000
+}
+
+fn valid_worker(s: str) -> bool {
+    if s.len() < 1 || s.len() > 20 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i).to_i64()
+        let letter = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        if !letter { return false }
+    }
+    true
+}
+
+fn valid_text(s: str) -> bool {
+    if s.len() < 1 || s.len() > 200 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i).to_i64()
+        if c < 32 || c > 126 { return false }
+    }
+    true
+}
+
+fn num(s: str) -> i64 {
+    let v: i64 = 0
+    for i in 0..s.len() {
+        v = v * 10 + (s.byte(i).to_i64() - 48)
+    }
+    v
+}
+
+// ---- storage ----
+
+fn parse_job(line: str) !alloc -> Job {
+    let p = line.split(" ")
+    Job {
+        id: num(p[0]),
+        worker: p[1],
+        expiry: num(p[2]),
+        text: p[3..].join(" "),
+    }
+}
+
+fn fmt_job(j: Job) !alloc -> str {
+    "${j.id} ${j.worker} ${j.expiry} ${j.text}"
+}
+
+fn load() !alloc !fs -> Result(State) {
+    if !fs.exists(DB) {
+        return .ok(State { next: 1, jobs: [] })
+    }
+    let text = fs.read_text(DB)?
+    let lines = text.lines()
+    if lines.len() == 0 { return .err(error("corrupt state")) }
+    let head = lines[0].split(" ")
+    let st = State { next: num(head[1]), jobs: [] }
+    for i in 1..lines.len() {
+        st.jobs.push(parse_job(lines[i]))
+    }
+    .ok(st)
+}
+
+fn save(st: State) !alloc !fs -> Result(unit) {
+    let out = "next ${st.next}\n"
+    for j in st.jobs {
+        out += fmt_job(j) + "\n"
+    }
+    fs.write_atomic(DB, out.bytes())?
+    .ok
+}
+
+fn available(j: Job, now: i64) -> bool {
+    j.worker == NONE || now >= j.expiry
+}
+
+// ---- actions ----
+
+fn do_add(text: str) !alloc !fs -> Result(str) {
+    if !valid_text(text) { return .err(error("ERR")) }
+    let st = load()?
+    let id = st.next
+    st.next += 1
+    st.jobs.push(Job { id: id, worker: NONE, expiry: 0, text: text })
+    save(st)?
+    .ok("${id}")
+}
+
+fn do_take(worker: str, secs: str, now: str) !alloc !fs -> Result(str) {
+    if !valid_worker(worker) || !valid_number(secs, 1) || !valid_number(now, 0) {
+        return .err(error("ERR"))
+    }
+    let st = load()?
+    let n = num(now)
+    let found: i64 = -1
+    for i in 0..st.jobs.len() {
+        if found < 0 && available(st.jobs[i], n) {
+            found = i
+        }
+    }
+    if found < 0 { return .ok("EMPTY") }
+    let idx = found
+    st.jobs[idx].worker = worker
+    st.jobs[idx].expiry = n + num(secs)
+    let line = "${st.jobs[idx].id} ${st.jobs[idx].text}"
+    save(st)?
+    .ok(line)
+}
+
+fn do_done(id: str, worker: str, now: str) !alloc !fs -> Result(str) {
+    if !valid_number(id, 1) || !valid_worker(worker) || !valid_number(now, 0) {
+        return .err(error("ERR"))
+    }
+    let st = load()?
+    let k = num(id)
+    let n = num(now)
+    let found: i64 = -1
+    for i in 0..st.jobs.len() {
+        if found < 0 && st.jobs[i].id == k {
+            found = i
+        }
+    }
+    if found < 0 { return .err(error("ERR")) }
+    let idx = found
+    if st.jobs[idx].worker != worker || n >= st.jobs[idx].expiry {
+        return .err(error("ERR"))
+    }
+    let _ = st.jobs.remove(idx)
+    save(st)?
+    .ok("OK")
+}
+
+fn do_list(now: str) !alloc !fs -> Result(str) {
+    if !valid_number(now, 0) { return .err(error("ERR")) }
+    let st = load()?
+    let n = num(now)
+    let lines: Vec(str) = []
+    for j in st.jobs {
+        if available(j, n) {
+            lines.push("${j.id} READY ${j.text}")
+        } else {
+            lines.push("${j.id} ${j.worker} ${j.expiry} ${j.text}")
+        }
+    }
+    .ok(lines.join("\n"))
+}

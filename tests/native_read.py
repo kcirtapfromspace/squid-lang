@@ -394,8 +394,8 @@ def frame(head, bodies, main):
         p = run(REAL, "build", "--emit-c", source, "-o", base, env=dict(os.environ, SQUID_CACHE=str(WORK / "cache")))
         if p.returncode: sys.exit(p.stderr)
     text = base.read_text()
-    return text[: text.index("\n// types\n")] + head + bodies + "static void init_constants(void) {\n}\n\n" + (
-        "int main(int argc, char **argv) {\n    sq_confine();\n    sq_start(argc, argv);\n    init_constants();\n    sq_leaks_from_here();\n" + main + "    return sq_finish(0);\n}\n"
+    return text[: text.index("\n// types\n")] + head + bodies + "static void sq_init_constants(void) {\n}\n\n" + (
+        "int main(int argc, char **argv) {\n    sq_confine();\n    sq_start(argc, argv);\n    sq_init_constants();\n    sq_leaks_from_here();\n" + main + "    return sq_finish(0);\n}\n"
         "const uint32_t sq_may = 0;\nconst SqTraceName sq_trace_names[] = {\n    {0, 0}\n};\n")
 
 

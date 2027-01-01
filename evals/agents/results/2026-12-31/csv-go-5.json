@@ -1,0 +1,19 @@
+{
+ "task": "csv",
+ "language": "go",
+ "run": 5,
+ "model": "claude-haiku-5-5",
+ "said": "finished",
+ "stopped": "success",
+ "built": true,
+ "passed": 18,
+ "of": 18,
+ "failed": [],
+ "minutes": 0.68,
+ "turns": 7,
+ "usd": 0.0079,
+ "output_tokens": 8747,
+ "compiled": 3,
+ "manual": 0,
+ "lines": 204
+}

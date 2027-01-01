@@ -324,6 +324,7 @@ def main():
         for name in re.findall(r"^(?:pub )?extern fn ([\w.]+)", module.read_text(), re.M):
             emitted.add("sqx_" + prefix + name.replace(".", "_"))
     emitted.discard("sqx_net__tls")
+    emitted.discard("sq_init_constants")  # a function of each program, not of the runtime
     emitted.update("sqx_line_" + t for t in "bool i64 u64 str f64".split())
     emitted.add("sq_t_f64")
     emitted.update("sq_show_" + t for t in "i64 u64 f64".split())

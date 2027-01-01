@@ -1,0 +1,220 @@
+import "std/io"
+
+// Largest balance and amount, in cents: 90000000000000.00
+const LIMIT: i64 = 9000000000000000
+
+// One remembered balance, so a failed batch can be undone.
+struct Undo {
+    name: str
+    had: bool
+    bal: i64
+}
+
+struct State {
+    accounts: HashMap(str, i64)
+    log: Vec(Undo)
+}
+
+fn valid_name(s: str) -> bool {
+    if s.len() < 1 || s.len() > 16 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        if !ok { return false }
+    }
+    true
+}
+
+// Parses D+ "." DD into cents. Returns none for anything else, or for zero or above the limit.
+fn parse_amount(s: str) -> Option(i64) {
+    let n = s.len()
+    if n < 4 || s.byte(n - 3) != '.' { return .none }
+    let v: i64 = 0
+    for i in 0..n {
+        if i == n - 3 { continue }
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return .none }
+        v = v * 10 + (c - '0').to_i64()
+        if v > LIMIT { return .none }
+    }
+    if v == 0 { return .none }
+    .some(v)
+}
+
+// Unsigned decimal integer no greater than max.
+fn parse_uint(s: str, max: i64) -> Option(i64) {
+    if s.len() == 0 { return .none }
+    let v: i64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return .none }
+        v = v * 10 + (c - '0').to_i64()
+        if v > max { return .none }
+    }
+    .some(v)
+}
+
+fn fmt_amount(c: i64) !alloc -> str {
+    let f = "${c % 100}".pad_start(2, "0")
+    "${c / 100}.${f}"
+}
+
+// Every balance change goes through here, so it can be undone.
+fn set_bal(mut st: State, name: str, bal: i64) !alloc {
+    let had = st.accounts.contains(name)
+    let old = st.accounts.get(name) ?? 0
+    st.log.push(Undo { name: name, had: had, bal: old })
+    st.accounts[name] = bal
+}
+
+fn rollback(mut st: State) !alloc {
+    let i = st.log.len()
+    while i > 0 {
+        i -= 1
+        let u = st.log[i]
+        if u.had {
+            st.accounts[u.name] = u.bal
+        } else {
+            let _ = st.accounts.remove(u.name)
+        }
+    }
+    st.log = []
+}
+
+// Every check happens before the first change, so a failure changes nothing.
+fn do_open(mut st: State, t: Vec(str)) !alloc -> bool {
+    if t.len() != 2 || !valid_name(t[1]) || st.accounts.contains(t[1]) { return false }
+    set_bal(mut st, t[1], 0)
+    true
+}
+
+fn do_deposit(mut st: State, t: Vec(str)) !alloc -> bool {
+    if t.len() != 3 || !valid_name(t[1]) || !st.accounts.contains(t[1]) { return false }
+    let .some(amt) = parse_amount(t[2]) else { return false }
+    let cur = st.accounts[t[1]]
+    if cur + amt > LIMIT { return false }
+    set_bal(mut st, t[1], cur + amt)
+    true
+}
+
+fn do_transfer(mut st: State, t: Vec(str)) !alloc -> bool {
+    if t.len() != 4 || !valid_name(t[1]) || !valid_name(t[2]) || t[1] == t[2] { return false }
+    if !st.accounts.contains(t[1]) || !st.accounts.contains(t[2]) { return false }
+    let .some(amt) = parse_amount(t[3]) else { return false }
+    let a = st.accounts[t[1]]
+    let b = st.accounts[t[2]]
+    if a < amt || b + amt > LIMIT { return false }
+    set_bal(mut st, t[1], a - amt)
+    set_bal(mut st, t[2], b + amt)
+    true
+}
+
+fn do_split(mut st: State, t: Vec(str)) !alloc -> bool {
+    if t.len() < 4 { return false }
+    let .some(n) = parse_uint(t[3], 100) else { return false }
+    if n < 1 || t.len() != 4 + n { return false }
+    let src = t[1]
+    if !valid_name(src) || !st.accounts.contains(src) { return false }
+    let .some(amt) = parse_amount(t[2]) else { return false }
+    for i in 0..n {
+        let name = t[4 + i]
+        if !valid_name(name) || name == src || !st.accounts.contains(name) { return false }
+        for j in 0..i {
+            if t[4 + j] == name { return false }
+        }
+    }
+    let src_bal = st.accounts[src]
+    if src_bal < amt { return false }
+    let q = amt / n
+    let r = amt % n
+    for i in 0..n {
+        let name = t[4 + i]
+        let share = q + (if i < r { 1 } else { 0 })
+        if st.accounts[name] + share > LIMIT { return false }
+    }
+    set_bal(mut st, src, src_bal - amt)
+    for i in 0..n {
+        let name = t[4 + i]
+        let share = q + (if i < r { 1 } else { 0 })
+        let cur = st.accounts[name]
+        set_bal(mut st, name, cur + share)
+    }
+    true
+}
+
+fn do_fee(mut st: State, t: Vec(str)) !alloc -> bool {
+    if t.len() != 3 || !valid_name(t[1]) || !st.accounts.contains(t[1]) { return false }
+    let .some(rate) = parse_uint(t[2], 10000) else { return false }
+    let bal = st.accounts[t[1]]
+    // bal * rate / 10000, rounded half up, without overflowing
+    let qb = bal / 10000
+    let rb = bal % 10000
+    let fee = qb * rate + (rb * rate + 5000) / 10000
+    set_bal(mut st, t[1], bal - fee)
+    true
+}
+
+// Only the five state-changing commands. `balance`, `begin` and `end` are not here.
+fn run_cmd(mut st: State, t: Vec(str)) !alloc -> bool {
+    if t.len() == 0 { return false }
+    let c = t[0]
+    if c == "open" { return do_open(mut st, t) }
+    if c == "deposit" { return do_deposit(mut st, t) }
+    if c == "transfer" { return do_transfer(mut st, t) }
+    if c == "split" { return do_split(mut st, t) }
+    if c == "fee" { return do_fee(mut st, t) }
+    false
+}
+
+fn main() !io !alloc {
+    let text = io.read_all()
+    let body = if text.ends_with("\n") { text[0..text.len() - 1] } else { text }
+    let lines: Vec(str) = []
+    if text.len() > 0 { lines = body.split("\n") }
+    let n = lines.len()
+    let st = State { accounts: HashMap.new(), log: [] }
+    let i = 0
+    while i < n {
+        let line = lines[i]
+        i += 1
+        if line == "begin" {
+            let batch: Vec(str) = []
+            let closed = false
+            while i < n && !closed {
+                if lines[i] == "end" { closed = true } else { batch.push(lines[i]) }
+                i += 1
+            }
+            if !closed {
+                print("ERR")
+            } else {
+                st.log = []
+                let ok = true
+                let j = 0
+                while ok && j < batch.len() {
+                    let t = batch[j].split(" ")
+                    ok = run_cmd(mut st, t)
+                    j += 1
+                }
+                if ok {
+                    print("OK")
+                } else {
+                    rollback(mut st)
+                    print("ERR")
+                }
+                st.log = []
+            }
+        } else {
+            let t = line.split(" ")
+            if t.len() >= 1 && t[0] == "balance" {
+                if t.len() == 2 && valid_name(t[1]) && st.accounts.contains(t[1]) {
+                    print(fmt_amount(st.accounts[t[1]]))
+                } else {
+                    print("ERR")
+                }
+            } else {
+                st.log = []
+                if run_cmd(mut st, t) { print("OK") } else { print("ERR") }
+            }
+        }
+    }
+}

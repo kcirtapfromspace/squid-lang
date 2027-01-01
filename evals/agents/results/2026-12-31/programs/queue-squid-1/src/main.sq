@@ -1,0 +1,176 @@
+import "std/fs"
+import "std/env"
+
+// State lives in queue.dat: a header line "next N", then one line per job:
+// "ID WORKER EXPIRY TEXT" (WORKER is "-" and EXPIRY 0 when never leased).
+// Every action holds an exclusive flock on queue.lock (released by the kernel
+// even on SIGKILL) and commits by atomically replacing queue.dat.
+const STATE = "queue.dat"
+const LOCK = "queue.lock"
+
+struct Job {
+    id: i64
+    text: str
+    worker: str
+    expiry: i64
+}
+
+struct Queue {
+    next: i64
+    jobs: Vec(Job)
+}
+
+fn parse_num(s: str) -> Option(i64) {
+    if s.len() == 0 || s.len() > 10 { return .none }
+    if s.len() > 1 && s.byte(0) == '0' { return .none }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return .none }
+    }
+    s.to_i64()
+}
+
+fn num_arg(s: str) -> Result(i64) {
+    parse_num(s).ok_or(error("bad number"))
+}
+
+fn pos_arg(s: str) -> Result(i64) {
+    let n = num_arg(s)?
+    if n < 1 { return .err(error("not positive")) }
+    .ok(n)
+}
+
+fn worker_ok(s: str) -> bool {
+    if s.len() < 1 || s.len() > 20 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if !letter { return false }
+    }
+    true
+}
+
+fn text_ok(s: str) -> bool {
+    if s.len() < 1 || s.len() > 200 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < ' ' || c > '~' { return false }
+    }
+    true
+}
+
+fn available(j: Job, now: i64) -> bool {
+    j.worker == "-" || now >= j.expiry
+}
+
+fn load() !fs !alloc -> Result(Queue) {
+    if !fs.exists(STATE) { return .ok(Queue { next: 1, jobs: [] }) }
+    let content = fs.read_text(STATE)?
+    let lines = content.split("\n")
+    let header = lines[0].split(" ")
+    if header.len() != 2 || header[0] != "next" { return .err(error("bad state")) }
+    let next = header[1].to_i64().ok_or(error("bad state"))?
+    let jobs: Vec(Job) = []
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.len() == 0 { continue }
+        let parts = line.split(" ")
+        if parts.len() < 4 { return .err(error("bad state")) }
+        let id = parts[0].to_i64().ok_or(error("bad state"))?
+        let expiry = parts[2].to_i64().ok_or(error("bad state"))?
+        let body = parts[3..parts.len()].join(" ")
+        jobs.push(Job { id: id, text: body, worker: parts[1], expiry: expiry })
+    }
+    .ok(Queue { next: next, jobs: jobs })
+}
+
+fn save(q: Queue) !fs !alloc -> Result(unit) {
+    let out = "next ${q.next}\n"
+    for j in q.jobs {
+        out += "${j.id} ${j.worker} ${j.expiry} ${j.text}\n"
+    }
+    fs.write_atomic(STATE, out.bytes())?
+    .ok
+}
+
+// Returns the lines to print. An error means ERR and no state change.
+fn execute(args: Vec(str)) !fs !alloc -> Result(Vec(str)) {
+    if args.len() == 0 { return .err(error("no action")) }
+    let action = args[0]
+
+    if action == "add" && args.len() == 2 && text_ok(args[1]) {
+        let q = load()?
+        let id = q.next
+        q.jobs.push(Job { id: id, text: args[1], worker: "-", expiry: 0 })
+        q.next += 1
+        save(q)?
+        return .ok(["${id}"])
+    }
+
+    if action == "take" && args.len() == 4 && worker_ok(args[1]) {
+        let secs = pos_arg(args[2])?
+        let now = num_arg(args[3])?
+        let q = load()?
+        let found = -1
+        for i in 0..q.jobs.len() {
+            if found < 0 && available(q.jobs[i], now) { found = i }
+        }
+        if found < 0 { return .ok(["EMPTY"]) }
+        q.jobs[found].worker = args[1]
+        q.jobs[found].expiry = now + secs
+        let job = q.jobs[found]
+        save(q)?
+        return .ok(["${job.id} ${job.text}"])
+    }
+
+    if action == "done" && args.len() == 4 && worker_ok(args[2]) {
+        let id = pos_arg(args[1])?
+        let now = num_arg(args[3])?
+        let q = load()?
+        let found = -1
+        for i in 0..q.jobs.len() {
+            if q.jobs[i].id == id { found = i }
+        }
+        if found < 0 { return .err(error("no such job")) }
+        let job = q.jobs[found]
+        if job.worker != args[2] || now >= job.expiry { return .err(error("not leased")) }
+        let _ = q.jobs.remove(found)
+        save(q)?
+        return .ok(["OK"])
+    }
+
+    if action == "list" && args.len() == 2 {
+        let now = num_arg(args[1])?
+        let q = load()?
+        let lines: Vec(str) = []
+        for j in q.jobs {
+            if available(j, now) {
+                lines.push("${j.id} READY ${j.text}")
+            } else {
+                lines.push("${j.id} ${j.worker} ${j.expiry} ${j.text}")
+            }
+        }
+        return .ok(lines)
+    }
+
+    .err(error("unknown or invalid action"))
+}
+
+fn main() !io !fs !env !alloc !time -> Result(unit) {
+    let args = env.args()
+    let result = match fs.lock(LOCK, 30000) {
+        .ok(guard) => {
+            let r = execute(args)
+            let _ = guard
+            r
+        }
+        .err(_) => .err(error("lock failed"))
+    }
+    match result {
+        .ok(lines) => {
+            for line in lines { print(line) }
+        }
+        .err(_) => print("ERR")
+    }
+    .ok
+}

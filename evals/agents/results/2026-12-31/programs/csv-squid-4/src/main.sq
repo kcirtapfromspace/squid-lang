@@ -1,0 +1,239 @@
+import "std/io"
+
+// One parsed record: where the next one starts, whether this one had a
+// syntax violation, and its fields (raw bytes, quotes already removed).
+struct Record {
+    next: i64
+    bad: bool
+    fields: Vec(Vec(u8))
+}
+
+// Index after the next LF at or after `from`, or the end of the data.
+fn skip_line(data: Vec(u8), from: i64) -> i64 {
+    let n = data.len()
+    let p = from
+    while p < n && data[p] != '\n' {
+        p += 1
+    }
+    if p < n { p + 1 } else { n }
+}
+
+fn is_crlf(data: Vec(u8), p: i64) -> bool {
+    p + 1 < data.len() && data[p] == '\r' && data[p + 1] == '\n'
+}
+
+fn parse_record(data: Vec(u8), start: i64) !alloc -> Record {
+    let n = data.len()
+    let fields: Vec(Vec(u8)) = []
+    let p = start
+    let more = true
+    while more {
+        let field: Vec(u8) = []
+        if p < n && data[p] == '"' {
+            p += 1
+            let closed = false
+            while !closed {
+                if p >= n {
+                    // EOF inside quotes: the unfinished record is rejected.
+                    return Record { next: n, bad: true, fields: [] }
+                }
+                if data[p] == '"' && p + 1 < n && data[p + 1] == '"' {
+                    field.push('"')
+                    p += 2
+                } else if data[p] == '"' {
+                    closed = true
+                    p += 1
+                } else {
+                    field.push(data[p])
+                    p += 1
+                }
+            }
+        } else {
+            while p < n && data[p] != ',' && data[p] != '\n' && !is_crlf(data, p) {
+                if data[p] == '"' {
+                    return Record { next: skip_line(data, p), bad: true, fields: [] }
+                }
+                field.push(data[p])
+                p += 1
+            }
+        }
+        fields.push(field)
+        if p >= n {
+            more = false
+        } else if data[p] == ',' {
+            p += 1
+        } else if data[p] == '\n' {
+            return Record { next: p + 1, bad: false, fields: fields }
+        } else if is_crlf(data, p) {
+            return Record { next: p + 2, bad: false, fields: fields }
+        } else {
+            // A closing quote followed by something other than a separator or line end.
+            return Record { next: skip_line(data, p), bad: true, fields: [] }
+        }
+    }
+    Record { next: n, bad: false, fields: fields }
+}
+
+fn is_cont(c: u8) -> bool {
+    c >= 0x80 && c <= 0xBF
+}
+
+// Strict UTF-8: no overlong forms, no surrogates, nothing above U+10FFFF.
+fn utf8_ok(b: Vec(u8)) -> bool {
+    let n = b.len()
+    let i = 0
+    let ok = true
+    while ok && i < n {
+        let c = b[i]
+        let w = 1
+        if c < 0x80 {
+            w = 1
+        } else if c >= 0xC2 && c <= 0xDF {
+            w = 2
+        } else if c >= 0xE0 && c <= 0xEF {
+            w = 3
+        } else if c >= 0xF0 && c <= 0xF4 {
+            w = 4
+        } else {
+            ok = false
+        }
+        if ok && i + w > n {
+            ok = false
+        }
+        if ok && w > 1 {
+            let lo: u8 = 0x80
+            let hi: u8 = 0xBF
+            if c == 0xE0 { lo = 0xA0 }
+            if c == 0xED { hi = 0x9F }
+            if c == 0xF0 { lo = 0x90 }
+            if c == 0xF4 { hi = 0x8F }
+            if b[i + 1] < lo || b[i + 1] > hi {
+                ok = false
+            }
+            let k = 2
+            while ok && k < w {
+                if !is_cont(b[i + k]) {
+                    ok = false
+                }
+                k += 1
+            }
+        }
+        i += w
+    }
+    ok
+}
+
+// The number in b from `from` to the end: only ASCII digits, at least one.
+// Values above 10^12 are capped, which keeps the arithmetic safe.
+fn digits(b: Vec(u8), from: i64) -> Option(i64) {
+    if from >= b.len() {
+        return .none
+    }
+    let v: i64 = 0
+    let i = from
+    while i < b.len() {
+        let c = b[i]
+        if c < '0' || c > '9' {
+            return .none
+        }
+        if v < 1000000000000 {
+            v = v * 10 + (c - '0').to_i64()
+        }
+        i += 1
+    }
+    .some(v)
+}
+
+// The id as a number, or 0 when it is not valid (valid ids are 1 .. 2147483647).
+fn id_value(b: Vec(u8)) -> i64 {
+    match digits(b, 0) {
+        .some(v) => if v >= 1 && v <= 2147483647 { v } else { 0 }
+        .none => 0
+    }
+}
+
+// The quantity as a signed number, or .none when it is out of range.
+fn qty_value(b: Vec(u8)) -> Option(i64) {
+    let neg = b.len() > 0 && b[0] == '-'
+    let from = if neg { 1 } else { 0 }
+    match digits(b, from) {
+        .some(v) => {
+            if neg {
+                if v <= 2147483648 { .some(0 - v) } else { .none }
+            } else if v <= 2147483647 {
+                .some(v)
+            } else {
+                .none
+            }
+        }
+        .none => .none
+    }
+}
+
+fn qty_ok(b: Vec(u8)) -> bool {
+    match qty_value(b) {
+        .some(_) => true
+        .none => false
+    }
+}
+
+// "" when the record is acceptable, otherwise the reason code.
+fn check(r: Record, raw_ok: bool, seen: HashMap(i64, bool)) -> str {
+    if r.bad {
+        return "SYNTAX"
+    }
+    if !raw_ok {
+        return "UTF8"
+    }
+    if r.fields.len() != 3 {
+        return "COUNT"
+    }
+    let id = id_value(r.fields[0])
+    if id == 0 {
+        return "ID"
+    }
+    if !qty_ok(r.fields[2]) {
+        return "QTY"
+    }
+    if seen.contains(id) {
+        return "DUP"
+    }
+    ""
+}
+
+fn escape(label: str) !alloc -> str {
+    label.replace("\\", "\\\\").replace("\r", "\\r").replace("\n", "\\n")
+}
+
+fn main() !io !alloc {
+    let data = io.read_bytes()
+    let n = data.len()
+    let pos = 0
+    if n >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
+        pos = 3
+    }
+    let seen: HashMap(i64, bool) = HashMap.new()
+    let rec = 0
+    let accepted = 0
+    let rejected = 0
+    while pos < n {
+        rec += 1
+        let start = pos
+        let r = parse_record(data, start)
+        pos = r.next
+        let raw_ok = r.bad || utf8_ok(data[start..r.next])
+        let reason = check(r, raw_ok, seen)
+        if reason == "" {
+            let id = id_value(r.fields[0])
+            let q = qty_value(r.fields[2]) ?? 0
+            let label = str.from_utf8_lossy(r.fields[1])
+            seen[id] = true
+            accepted += 1
+            print("OK ${rec} ${id} ${q} ${escape(label)}")
+        } else {
+            rejected += 1
+            print("ERR ${rec} ${reason}")
+        }
+    }
+    print("END ${accepted} ${rejected}")
+}

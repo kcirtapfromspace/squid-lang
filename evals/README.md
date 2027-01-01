@@ -1,7 +1,7 @@
 # Trials
 
 Five parts are measured: [speed](speed/README.md) with two sets that nobody had tuned for, [one](heldout/README.md) and [another](heldout2/README.md), [compression](compression/README.md), [safety](safety/README.md),
-[security](security/README.md) and [a package that turns hostile](supply/README.md). A sixth, [coding models](agents/README.md), is a design that nobody has run.
+[security](security/README.md) and [a package that turns hostile](supply/README.md). A sixth, [coding models](agents/README.md), has had a first small round.
 
 See the [speed and compression trial notes](TRIAL.md) for the rule critique, setup, input checks and profiles. Run `python3 evals/fetch.py` and inspect the downloaded sources before starting the trials.
 

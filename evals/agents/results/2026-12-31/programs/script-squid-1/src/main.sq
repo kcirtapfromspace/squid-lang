@@ -1,0 +1,529 @@
+import "std/io"
+import "std/proc"
+
+const MAX_I = 9223372036854775807
+
+enum Value {
+    I(i64),
+    S(str),
+}
+
+enum Tok {
+    Word(str),
+    Num(i64),
+    Text(str),
+    Sym(str),
+}
+
+enum Expr {
+    Lit(Value),
+    Var(str),
+    Call(str, Vec(Expr)),
+    Bin(str, Expr, Expr),
+}
+
+enum Stmt {
+    Decl(str, Expr, i64),
+    Assign(str, Expr, i64),
+    Print(Expr, i64),
+    Branch(Expr, Vec(Stmt), Vec(Stmt), i64),
+    Loop(Expr, Vec(Stmt), i64),
+    Back(Expr, i64),
+}
+
+enum Flow {
+    Normal,
+    Returned(Value),
+}
+
+struct Func {
+    params: Vec(str),
+    body: Vec(Stmt),
+    end_line: i64,
+}
+
+struct Line {
+    ln: i64,
+    toks: Vec(Tok),
+}
+
+struct Parser {
+    lines: Vec(Line),
+    pos: i64,
+}
+
+struct Cur {
+    toks: Vec(Tok),
+    pos: i64,
+}
+
+struct Binding {
+    name: str,
+    value: Value,
+    scope: i64,
+}
+
+struct Machine {
+    vars: Vec(Binding),
+    funcs: HashMap(str, Func),
+    base: i64,
+    counter: i64,
+}
+
+fn fail(ln: i64) !io !alloc !proc -> never {
+    let _ = io.write_error("ERROR ${ln}\n".bytes())
+    proc.exit(2)
+}
+
+fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+fn is_letter(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+fn is_word(c: u8) -> bool {
+    is_letter(c) || is_digit(c) || c == '_'
+}
+
+fn tokenize(line: str) !alloc -> Vec(Tok) {
+    let toks: Vec(Tok) = []
+    let n = line.len()
+    let i = 0
+    while i < n {
+        let c = line.byte(i)
+        let nx = i + 1
+        if c == ' ' {
+            i += 1
+        } else if c == '"' {
+            let j = nx
+            while j < n && line.byte(j) != '"' {
+                j += 1
+            }
+            toks.push(Tok.Text(line[nx..j]))
+            i = j + 1
+        } else if is_digit(c) || (c == '-' && nx < n && is_digit(line.byte(nx))) {
+            let start = i
+            i += 1
+            while i < n && is_digit(line.byte(i)) {
+                i += 1
+            }
+            toks.push(Tok.Num(line[start..i].to_i64() ?? 0))
+        } else if is_letter(c) {
+            let start = i
+            while i < n && is_word(line.byte(i)) {
+                i += 1
+            }
+            toks.push(Tok.Word(line[start..i]))
+        } else if c == '=' {
+            toks.push(Tok.Sym("=="))
+            i += 2
+        } else if c == '(' || c == ')' || c == '+' || c == '-' || c == '*' || c == '/' || c == '<' {
+            toks.push(Tok.Sym(line[i..nx]))
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    toks
+}
+
+fn first_word(line: Line) -> str {
+    match line.toks[0] {
+        .Word(w) => w
+        _ => ""
+    }
+}
+
+fn word_at(toks: Vec(Tok), k: i64) -> str {
+    match toks[k] {
+        .Word(w) => w
+        _ => ""
+    }
+}
+
+fn is_stop(line: Line) -> bool {
+    let h = first_word(line)
+    h == "end" || h == "else"
+}
+
+fn is_close(c: Cur) -> bool {
+    match c.toks[c.pos] {
+        .Sym(s) => s == ")"
+        _ => false
+    }
+}
+
+fn parse_expr(mut c: Cur) !alloc -> Expr {
+    let t = c.toks[c.pos]
+    c.pos += 1
+    match t {
+        .Num(v) => Expr.Lit(Value.I(v))
+        .Text(s) => Expr.Lit(Value.S(s))
+        .Word(w) => Expr.Var(w)
+        .Sym(_) => {
+            let is_call = match c.toks[c.pos] {
+                .Word(kw) => kw == "call"
+                _ => false
+            }
+            if is_call {
+                c.pos += 1
+                let name = word_at(c.toks, c.pos)
+                c.pos += 1
+                let args: Vec(Expr) = []
+                while !is_close(c) {
+                    let a = parse_expr(mut c)
+                    args.push(a)
+                }
+                c.pos += 1
+                Expr.Call(name, args)
+            } else {
+                let left = parse_expr(mut c)
+                let op = match c.toks[c.pos] {
+                    .Sym(s) => s
+                    _ => ""
+                }
+                c.pos += 1
+                let right = parse_expr(mut c)
+                c.pos += 1
+                Expr.Bin(op, left, right)
+            }
+        }
+    }
+}
+
+fn parse_stmt(mut p: Parser) !alloc -> Stmt {
+    let line = p.lines[p.pos]
+    p.pos += 1
+    let ln = line.ln
+    let head = first_word(line)
+    let toks = line.toks
+    if head == "let" || head == "set" {
+        let name = word_at(toks, 1)
+        let c = Cur { toks: toks, pos: 2 }
+        let e = parse_expr(mut c)
+        if head == "let" {
+            return Stmt.Decl(name, e, ln)
+        }
+        return Stmt.Assign(name, e, ln)
+    }
+    if head == "print" {
+        let c = Cur { toks: toks, pos: 1 }
+        let e = parse_expr(mut c)
+        return Stmt.Print(e, ln)
+    }
+    if head == "return" {
+        let c = Cur { toks: toks, pos: 1 }
+        let e = parse_expr(mut c)
+        return Stmt.Back(e, ln)
+    }
+    let c = Cur { toks: toks, pos: 1 }
+    let e = parse_expr(mut c)
+    if head == "while" {
+        let body = parse_block(mut p)
+        p.pos += 1
+        return Stmt.Loop(e, body, ln)
+    }
+    let then_b = parse_block(mut p)
+    let else_b: Vec(Stmt) = []
+    if p.pos < p.lines.len() && first_word(p.lines[p.pos]) == "else" {
+        p.pos += 1
+        else_b = parse_block(mut p)
+    }
+    p.pos += 1
+    Stmt.Branch(e, then_b, else_b, ln)
+}
+
+fn parse_block(mut p: Parser) !alloc -> Vec(Stmt) {
+    let out: Vec(Stmt) = []
+    while p.pos < p.lines.len() && !is_stop(p.lines[p.pos]) {
+        let st = parse_stmt(mut p)
+        out.push(st)
+    }
+    out
+}
+
+fn lookup(m: Machine, name: str) -> i64 {
+    let i = m.vars.len() - 1
+    while i >= m.base {
+        if m.vars[i].name == name {
+            return i
+        }
+        i -= 1
+    }
+    if m.base > 0 {
+        let g = 0
+        while g < m.vars.len() && m.vars[g].scope == 0 {
+            if m.vars[g].name == name {
+                return g
+            }
+            g += 1
+        }
+    }
+    -1
+}
+
+fn drop_to(mut m: Machine, n: i64) !alloc {
+    while m.vars.len() > n {
+        let _ = m.vars.pop()
+    }
+}
+
+fn int_of(v: Value, ln: i64) !io !alloc !proc -> i64 {
+    match v {
+        .I(n) => n
+        .S(_) => fail(ln)
+    }
+}
+
+fn add_overflows(a: i64, b: i64) -> bool {
+    let lo = -9223372036854775807 - 1
+    (b > 0 && a > MAX_I - b) || (b < 0 && a < lo - b)
+}
+
+fn sub_overflows(a: i64, b: i64) -> bool {
+    let lo = -9223372036854775807 - 1
+    (b < 0 && a > MAX_I + b) || (b > 0 && a < lo + b)
+}
+
+fn mul_overflows(a: i64, b: i64) -> bool {
+    let lo = -9223372036854775807 - 1
+    if a == 0 || b == 0 {
+        return false
+    }
+    if a > 0 {
+        if b > 0 {
+            return a > MAX_I / b
+        }
+        return b < lo / a
+    }
+    if b > 0 {
+        return a < lo / b
+    }
+    a < MAX_I / b
+}
+
+fn int_op(op: str, a: i64, b: i64, ln: i64) !io !alloc !proc -> Value {
+    let lo = -9223372036854775807 - 1
+    if op == "+" {
+        if add_overflows(a, b) {
+            fail(ln)
+        }
+        return Value.I(a + b)
+    }
+    if op == "-" {
+        if sub_overflows(a, b) {
+            fail(ln)
+        }
+        return Value.I(a - b)
+    }
+    if op == "*" {
+        if mul_overflows(a, b) {
+            fail(ln)
+        }
+        return Value.I(a * b)
+    }
+    if op == "/" {
+        if b == 0 || (a == lo && b == -1) {
+            fail(ln)
+        }
+        return Value.I(a / b)
+    }
+    if op == "<" {
+        return Value.I(if a < b { 1 } else { 0 })
+    }
+    if op == "==" {
+        return Value.I(if a == b { 1 } else { 0 })
+    }
+    fail(ln)
+}
+
+fn str_op(op: str, a: str, b: str, ln: i64) !io !alloc !proc -> Value {
+    if op == "+" {
+        return Value.S(a + b)
+    }
+    if op == "==" {
+        return Value.I(if a == b { 1 } else { 0 })
+    }
+    fail(ln)
+}
+
+fn binop(op: str, x: Value, y: Value, ln: i64) !io !alloc !proc -> Value {
+    match x {
+        .I(a) => match y {
+            .I(b) => int_op(op, a, b, ln)
+            .S(_) => fail(ln)
+        }
+        .S(a) => match y {
+            .S(b) => str_op(op, a, b, ln)
+            .I(_) => fail(ln)
+        }
+    }
+}
+
+fn call_fn(mut m: Machine, name: str, args: Vec(Value), ln: i64) !io !alloc !proc -> Value {
+    let f = match m.funcs.get(name) {
+        .some(f) => f
+        .none => fail(ln)
+    }
+    if args.len() != f.params.len() {
+        fail(ln)
+    }
+    let saved = m.base
+    let start = m.vars.len()
+    m.counter += 1
+    let id = m.counter
+    m.base = start
+    for k in 0..args.len() {
+        m.vars.push(Binding { name: f.params[k], value: args[k], scope: id })
+    }
+    let flow = run_stmts(mut m, f.body, id)
+    drop_to(mut m, start)
+    m.base = saved
+    match flow {
+        .Returned(v) => v
+        .Normal => fail(f.end_line)
+    }
+}
+
+fn eval(mut m: Machine, e: Expr, ln: i64) !io !alloc !proc -> Value {
+    match e {
+        .Lit(v) => v
+        .Var(name) => {
+            let i = lookup(m, name)
+            if i < 0 {
+                fail(ln)
+            }
+            m.vars[i].value
+        }
+        .Call(name, args) => {
+            let vals: Vec(Value) = []
+            for a in args {
+                let v = eval(mut m, a, ln)
+                vals.push(v)
+            }
+            call_fn(mut m, name, vals, ln)
+        }
+        .Bin(op, a, b) => {
+            let x = eval(mut m, a, ln)
+            let y = eval(mut m, b, ln)
+            binop(op, x, y, ln)
+        }
+    }
+}
+
+fn exec_block(mut m: Machine, stmts: Vec(Stmt)) !io !alloc !proc -> Flow {
+    m.counter += 1
+    let id = m.counter
+    let start = m.vars.len()
+    let f = run_stmts(mut m, stmts, id)
+    drop_to(mut m, start)
+    f
+}
+
+fn run_stmts(mut m: Machine, stmts: Vec(Stmt), id: i64) !io !alloc !proc -> Flow {
+    for st in stmts {
+        let f = exec_stmt(mut m, st, id)
+        if let .Returned(v) = f {
+            return .Returned(v)
+        }
+    }
+    .Normal
+}
+
+fn exec_stmt(mut m: Machine, st: Stmt, id: i64) !io !alloc !proc -> Flow {
+    match st {
+        .Decl(name, e, ln) => {
+            let v = eval(mut m, e, ln)
+            let i = m.vars.len() - 1
+            while i >= 0 && m.vars[i].scope == id {
+                if m.vars[i].name == name {
+                    fail(ln)
+                }
+                i -= 1
+            }
+            m.vars.push(Binding { name: name, value: v, scope: id })
+            .Normal
+        }
+        .Assign(name, e, ln) => {
+            let v = eval(mut m, e, ln)
+            let i = lookup(m, name)
+            if i < 0 {
+                fail(ln)
+            }
+            m.vars[i].value = v
+            .Normal
+        }
+        .Print(e, ln) => {
+            let v = eval(mut m, e, ln)
+            match v {
+                .I(n) => print("${n}")
+                .S(s) => print(s)
+            }
+            .Normal
+        }
+        .Branch(c, then_b, else_b, ln) => {
+            let v = eval(mut m, c, ln)
+            let n = int_of(v, ln)
+            if n != 0 {
+                exec_block(mut m, then_b)
+            } else {
+                exec_block(mut m, else_b)
+            }
+        }
+        .Loop(c, body, ln) => {
+            let v = eval(mut m, c, ln)
+            while int_of(v, ln) != 0 {
+                let f = exec_block(mut m, body)
+                if let .Returned(r) = f {
+                    return .Returned(r)
+                }
+                v = eval(mut m, c, ln)
+            }
+            .Normal
+        }
+        .Back(e, ln) => {
+            let v = eval(mut m, e, ln)
+            .Returned(v)
+        }
+    }
+}
+
+fn main() !io !alloc !proc {
+    let text = io.read_all()
+    let raw = text.split("\n")
+    let lines: Vec(Line) = []
+    let ln = 0
+    for raw_line in raw {
+        ln += 1
+        let toks = tokenize(raw_line)
+        if toks.len() > 0 {
+            lines.push(Line { ln: ln, toks: toks })
+        }
+    }
+    let p = Parser { lines: lines, pos: 0 }
+    let funcs: HashMap(str, Func) = HashMap.new()
+    let top: Vec(Stmt) = []
+    while p.pos < p.lines.len() {
+        let line = p.lines[p.pos]
+        if first_word(line) == "fn" {
+            p.pos += 1
+            let name = word_at(line.toks, 1)
+            let params: Vec(str) = []
+            for k in 2..line.toks.len() {
+                params.push(word_at(line.toks, k))
+            }
+            let body = parse_block(mut p)
+            let end_line = p.lines[p.pos].ln
+            p.pos += 1
+            funcs[name] = Func { params: params, body: body, end_line: end_line }
+        } else {
+            let st = parse_stmt(mut p)
+            top.push(st)
+        }
+    }
+    let m = Machine { vars: [], funcs: funcs, base: 0, counter: 0 }
+    let _ = run_stmts(mut m, top, 0)
+    let _ = io.flush()
+}

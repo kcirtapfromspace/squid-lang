@@ -1,0 +1,197 @@
+import "std/io"
+
+// Amounts are kept as whole cents. The largest balance is 90000000000000.00.
+const LIMIT = 9000000000000000
+
+// True when s is 1 to 16 ASCII letters.
+fn valid_name(s: str) -> bool {
+    if s.len() < 1 || s.len() > 16 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let letter = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        if !letter { return false }
+    }
+    true
+}
+
+// Unsigned decimal integer, leading zeros allowed. Returns -1 when invalid or too large.
+fn parse_uint(s: str) -> i64 {
+    if s.len() == 0 { return -1 }
+    let v = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 48 || c > 57 { return -1 }
+        v = v * 10 + (c - 48).to_i64()
+        if v > 1000000000000000 { return -1 }
+    }
+    v
+}
+
+// Amount with exactly two fractional digits, returned in cents. Returns -1 when invalid.
+fn parse_amount(s: str) -> i64 {
+    if s.len() < 4 { return -1 }
+    let p = s.len() - 3
+    if s.byte(p) != 46 { return -1 }
+    let whole = parse_uint(s[0..p])
+    let frac = parse_uint(s[p + 1..s.len()])
+    if whole < 0 || frac < 0 { return -1 }
+    let cents = whole * 100 + frac
+    if cents <= 0 || cents > LIMIT { return -1 }
+    cents
+}
+
+fn show(c: i64) !alloc -> str {
+    let whole = c / 100
+    let f = "${c % 100}".pad_start(2, "0")
+    "${whole}.${f}"
+}
+
+// Runs one non-balance command. Every check happens before anything changes,
+// so a false result leaves accts as it was.
+fn exec(mut accts: HashMap(str, i64), toks: Vec(str)) !alloc -> bool {
+    let cmd = toks[0]
+    let n = toks.len()
+
+    if cmd == "open" {
+        if n != 2 || !valid_name(toks[1]) || accts.contains(toks[1]) { return false }
+        accts[toks[1]] = 0
+        return true
+    }
+
+    if cmd == "deposit" {
+        if n != 3 || !valid_name(toks[1]) || !accts.contains(toks[1]) { return false }
+        let amt = parse_amount(toks[2])
+        if amt < 0 { return false }
+        let new_bal = accts[toks[1]] + amt
+        if new_bal > LIMIT { return false }
+        accts[toks[1]] = new_bal
+        return true
+    }
+
+    if cmd == "transfer" {
+        if n != 4 || !valid_name(toks[1]) || !valid_name(toks[2]) { return false }
+        if toks[1] == toks[2] || !accts.contains(toks[1]) || !accts.contains(toks[2]) { return false }
+        let amt = parse_amount(toks[3])
+        if amt < 0 { return false }
+        let from_bal = accts[toks[1]]
+        let to_bal = accts[toks[2]]
+        if from_bal < amt || to_bal + amt > LIMIT { return false }
+        accts[toks[1]] = from_bal - amt
+        accts[toks[2]] = to_bal + amt
+        return true
+    }
+
+    if cmd == "split" {
+        if n < 4 || !valid_name(toks[1]) || !accts.contains(toks[1]) { return false }
+        let amt = parse_amount(toks[2])
+        let k = parse_uint(toks[3])
+        if amt < 0 || k < 1 || k > 100 || n != 4 + k { return false }
+        let src = toks[1]
+        let src_bal = accts[src]
+        if src_bal < amt { return false }
+        let q = amt / k
+        let r = amt % k
+        for i in 0..k {
+            let name = toks[4 + i]
+            if !valid_name(name) || name == src || !accts.contains(name) { return false }
+            for j in 0..i {
+                if toks[4 + j] == name { return false }
+            }
+        }
+        for i in 0..k {
+            let share = if i < r { q + 1 } else { q }
+            if accts[toks[4 + i]] + share > LIMIT { return false }
+        }
+        accts[src] = src_bal - amt
+        for i in 0..k {
+            let share = if i < r { q + 1 } else { q }
+            let name = toks[4 + i]
+            accts[name] = accts[name] + share
+        }
+        return true
+    }
+
+    if cmd == "fee" {
+        if n != 3 || !valid_name(toks[1]) || !accts.contains(toks[1]) { return false }
+        let rate = parse_uint(toks[2])
+        if rate < 0 || rate > 10000 { return false }
+        let bal = accts[toks[1]]
+        // bal * rate / 10000 rounded half up, split so that the product cannot overflow
+        let fee = (bal / 10000) * rate + ((bal % 10000) * rate + 5000) / 10000
+        accts[toks[1]] = bal - fee
+        return true
+    }
+
+    false
+}
+
+fn main() !io !alloc {
+    let text = io.read_all()
+    let raw = text.split("\n")
+    let total = if text.len() == 0 {
+        0
+    } else if text.ends_with("\n") {
+        raw.len() - 1
+    } else {
+        raw.len()
+    }
+
+    let accts: HashMap(str, i64) = HashMap.new()
+    let i = 0
+    while i < total {
+        let line = raw[i]
+        if line == "begin" {
+            let j = i + 1
+            let closed = false
+            let ops: Vec(str) = []
+            while j < total {
+                if raw[j] == "end" {
+                    closed = true
+                    break
+                }
+                ops.push(raw[j])
+                j += 1
+            }
+            let ok = closed
+            for op in ops {
+                let c = op.split(" ")[0]
+                if !(c == "open" || c == "deposit" || c == "transfer" || c == "split" || c == "fee") {
+                    ok = false
+                }
+            }
+            if !ok {
+                print("ERR")
+            } else {
+                let saved = accts
+                let good = true
+                for op in ops {
+                    if !exec(mut accts, op.split(" ")) {
+                        good = false
+                        break
+                    }
+                }
+                if good {
+                    print("OK")
+                } else {
+                    accts = saved
+                    print("ERR")
+                }
+            }
+            i = j + 1
+        } else {
+            let toks = line.split(" ")
+            if toks[0] == "balance" {
+                if toks.len() == 2 && valid_name(toks[1]) && accts.contains(toks[1]) {
+                    print(show(accts[toks[1]]))
+                } else {
+                    print("ERR")
+                }
+            } else if exec(mut accts, toks) {
+                print("OK")
+            } else {
+                print("ERR")
+            }
+            i += 1
+        }
+    }
+}
