@@ -54,6 +54,12 @@ with tempfile.TemporaryDirectory() as tmp:
     check("from a folder below", squidc("run", cwd=app / "src") == "hello, world\n")
     check("tests", "1 passed" in squidc("test", cwd=app))
     squidc("new", "app", cwd=tmp, want=2)
+    # A folder that is there is fine, and what is in it stays. Its name is the project's, so it needs one.
+    (tmp / "there/src").mkdir(parents=True)
+    (tmp / "there/AGENTS.md").write_text("ours")
+    squidc("new", "there", cwd=tmp)
+    check("new in a folder that is there", "hello, world" in squidc("run", "there", cwd=tmp) and (tmp / "there/AGENTS.md").read_text() == "ours")
+    check("new without a name", "needs a name" in squidc("new", ".", cwd=tmp, want=2))
     old = os.umask(0o027)
     squidc("build", "-o", "shared", cwd=app)
     os.umask(old)

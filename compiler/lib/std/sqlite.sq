@@ -80,7 +80,8 @@ pub fn Db.query_one<T>(self: Db, sql: str, params: Vec(Param)) !db !alloc -> Res
 pub fn Db.last_id(self: Db) !db -> i64 { _id(self._h) }
 
 /// Holds the connection throughout f. Commits on success and rolls back on error.
-/// May nest. Keep transaction control SQL out of f.
+/// May nest. Keep transaction control SQL out of f. Another process can still write until f does so first: where f reads and then
+/// writes what it read, and several processes use the file, begin with `db.script("BEGIN IMMEDIATE")` and end with `COMMIT` instead.
 pub fn Db.transaction<T>(self: Db, f: fn() !any -> Result(T, DbError)) !db !alloc -> Result(T, DbError) {
     _lock(self._h)
     defer _unlock(self._h)

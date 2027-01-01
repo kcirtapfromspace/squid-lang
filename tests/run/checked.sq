@@ -1,0 +1,29 @@
+// Where the operator stops the program, these say so, and nowhere else. Compared with numbers that have room for every answer.
+import "std/bigint"
+
+fn same(name: str, a: i64, b: i64, got: Option(i64), wanted: bigint.Int) !io !alloc {
+    let right = wanted.to_i64()
+    if got != right { print("${a} ${name} ${b}: ${got}, and not ${right}") }
+}
+
+fn main() !io !alloc !panic {
+    let least = -9223372036854775807 - 1
+    let most = 9223372036854775807
+    let numbers = [0, 1, -1, 2, -2, 3, 7, -10, 3037000499, 3037000500, -3037000500, 4294967296, -4294967296, most / 2, most / 2 + 1, least / 2, least / 2 - 1, most - 1, most, least + 1, least]
+    let count = 0
+    for a in numbers {
+        for b in numbers {
+            let x = bigint.from(a)
+            let y = bigint.from(b)
+            same("+", a, b, a.checked_add(b), x.add(y))
+            same("-", a, b, a.checked_sub(b), x.sub(y))
+            same("*", a, b, a.checked_mul(b), x.mul(y))
+            if b != 0 { same("/", a, b, a.checked_div(b), x.divmod(y).unwrap().q) } else { assert(a.checked_div(b).is_none()) }
+            count += 4
+        }
+    }
+    print(count)
+    print(most.checked_add(1))
+    print(least.checked_div(-1))
+    print(6.checked_mul(7))
+}

@@ -217,7 +217,7 @@ pub fn str.strip_suffix(self: str, suffix: str) -> Option(str) {
     if self.ends_with(suffix) { .some(self[0..self.len() - suffix.len()]) } else { .none }
 }
 
-/// Always at least one part. An empty separator gives the characters.
+/// Always at least one part. Two separators in a row, or one at an edge, have an empty part between or beside them. An empty separator gives the characters.
 pub fn str.split(self: str, separator: str) !alloc -> Vec(str) {
     if separator.is_empty() { return self.chars() }
     let out: Vec(str) = []
@@ -296,7 +296,7 @@ extern fn str._uint(self: str) -> u64 from "squid"
 extern fn str._is_float(self: str) -> bool from "squid"
 extern fn str._float(self: str) -> f64 from "squid"
 
-/// The whole text must be digits, with `-` in front at most: no spaces, no `+`.
+/// The whole text must be digits, with `-` in front at most: no spaces, no `+`. Zeros in front do not matter. `.none` also if the number does not fit.
 pub fn str.to_i64(self: str) -> Option(i64) {
     let value = 0
     if self._parse_int(mut value) { .some(value) } else { .none }
@@ -355,6 +355,33 @@ pub fn i64.mod(self: i64, n: i64) -> i64 {
 pub fn i64.div_floor(self: i64, n: i64) -> i64 {
     let r = self % n
     if r != 0 && (r < 0) != (n < 0) { self / n - 1 } else { self / n }
+}
+
+/// `self + x`, or `.none` where `+` would stop the program.
+pub fn i64.checked_add(self: i64, x: i64) -> Option(i64) {
+    let sum = self.wrapping_add(x)
+    if (self ^ sum) & (x ^ sum) < 0 { .none } else { .some(sum) }
+}
+
+/// `self - x`, or `.none` where `-` would stop the program.
+pub fn i64.checked_sub(self: i64, x: i64) -> Option(i64) {
+    let rest = self.wrapping_sub(x)
+    if (self ^ x) & (self ^ rest) < 0 { .none } else { .some(rest) }
+}
+
+/// `self * x`, or `.none` where `*` would stop the program.
+pub fn i64.checked_mul(self: i64, x: i64) -> Option(i64) {
+    if self == 0 { return .some(0) }
+    if self == -1 { return 0.checked_sub(x) }
+    let product = self.wrapping_mul(x)
+    if product / self == x { .some(product) } else { .none }
+}
+
+/// `self / x`, or `.none` where `/` would stop the program: for `x` zero, and for the smallest number divided by -1.
+pub fn i64.checked_div(self: i64, x: i64) -> Option(i64) {
+    if x == 0 { return .none }
+    if x == -1 { return 0.checked_sub(self) }
+    .some(self / x)
 }
 
 pub extern fn i64.wrapping_add(self: i64, x: i64) -> i64 from "squid"

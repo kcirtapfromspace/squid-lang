@@ -103,8 +103,8 @@ fn numbers() !panic !alloc {
     assert_eq([9.0.sqrt(), 2.0.pow(3.0), 0.0.exp(), 1.0.ln(), 8.0.log2(), 1000.0.log10(), 7.5.rem(2.0), (-7.5).rem(2.0)], [3.0, 8.0, 1.0, 0.0, 3.0, 3.0, 1.5, -1.5])
     assert_eq([0.0.sin(), 0.0.cos(), 0.0.tan(), 0.0.asin(), 1.0.acos(), 0.0.atan(), 0.0.atan2(1.0)], [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
     assert_eq([1.0.asin().to_fixed(4), (-1.0).acos().to_fixed(4), 1.0.atan2(-1.0).to_fixed(4)], ["1.5708", "3.1416", "2.3562"])
-    assert_eq([0.0.sinh(), 0.0.cosh(), 0.0.tanh(), 0.0.asinh(), 1.0.acosh(), 0.0.atanh(), 0.0.exp_m1(), 0.0.ln_1p(), (-27.0).cbrt()], [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -3.0])
-    assert_eq([1.0.sinh().to_fixed(4), 1.0.cosh().to_fixed(4), 1.0.tanh().to_fixed(4), 1.0.asinh().to_fixed(4), 2.0.acosh().to_fixed(4), 0.5.atanh().to_fixed(4)], ["1.1752", "1.5431", "0.7616", "0.8814", "1.3170", "0.5493"])
+    assert_eq([0.0.sinh(), 0.0.cosh(), 0.0.tanh(), 0.0.asinh(), 1.0.acosh(), 0.0.atanh(), 0.0.exp_m1(), 0.0.ln_1p()], [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    assert_eq([1.0.sinh().to_fixed(4), 1.0.cosh().to_fixed(4), 1.0.tanh().to_fixed(4), 1.0.asinh().to_fixed(4), 2.0.acosh().to_fixed(4), 0.5.atanh().to_fixed(4), (-27.0).cbrt().to_fixed(4)], ["1.1752", "1.5431", "0.7616", "0.8814", "1.3170", "0.5493", "-3.0000"])
     // Where adding or taking away 1 would lose all digits.
     assert_eq([1e-20.exp_m1(), 1e-20.ln_1p()], [1e-20, 1e-20])
     assert_eq([1.5.to_f32_bits(), (-0.0).to_f32_bits(), 0.1.to_f32_bits(), 1e300.to_f32_bits()], [0x3fc00000, 0x80000000, 0x3dcccccd, 0x7f800000])

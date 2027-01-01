@@ -228,7 +228,7 @@ fn right(mut d: Vec(u32), bits: i64) !alloc requires bits > 0 && bits < 32 {
 /// Quotient and remainder, with |r| < |divisor| and r having the dividend's sign or zero.
 pub struct Division { q: Int, r: Int }
 
-/// Divide once for both answers in at most quadratic time. Zero divisor is an error.
+/// Divide once for both answers in at most quadratic time. The quotient is cut off towards zero, as with `/`, and the rest has the sign of `self`. Zero divisor is an error.
 pub fn Int.divmod(self: Int, b: Int) !alloc -> Result(Division, IntError) {
     let n = b._d.len()
     if n == 0 { return .err(IntError { message: "division by zero" }) }

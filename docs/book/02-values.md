@@ -47,6 +47,24 @@ main.sq:5:11: trap: integer overflow
   in main
 ```
 
+Where an overflow is something that your program has to answer for, such as a calculator, ask first: `checked_add`, `checked_sub`,
+`checked_mul` and `checked_div` of an `i64` give `.none` where the operator would stop the program.
+
+```squid
+fn main() !io {
+    let most = 9223372036854775807
+    print(most.checked_add(1) ?? 0)
+    print(most.checked_sub(1) ?? 0)
+    print(7.checked_div(0).is_none())
+}
+```
+
+```output
+0
+9223372036854775806
+true
+```
+
 ## Text
 
 A `str` is always valid UTF-8 and cannot be modified in place. Methods that measure or locate positions, such as

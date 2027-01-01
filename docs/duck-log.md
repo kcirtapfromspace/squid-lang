@@ -20695,3 +20695,17 @@ where its points are, and not from the left edge.
 Codex would not look for files that stop a reader. 20 million damaged ones (JPEG, WebP, GIF, fonts) did not find any, and none took longer than 0.4 s.
 
 What it says about us: `Vec.filled` had been slow since the first day, and no benchmark had a vector long enough to show it. And a comparison is only as good as the other side: five fonts agreed with fontTools in every point.
+
+**Brought together** with what had changed here in the meantime: five files in conflict, two of them generated. Linux found what the Mac could not: glibc gives the cube root of -27 as -3.0000000000000004, so the test asked for more than a C library promises.
+
+## Round 38: what a newcomer stumbled over, 2026-12-31
+
+For the trial with models, each of its four tasks needs a solution in Squid. Codex wrote them in a folder with nothing but `squidc`, from `squidc guide`, `squidc guide TOPIC` and `squidc doc` alone: 451 lines, and all 87 hidden tests pass. It was asked to write down what misled it or was missing. The trial runs with the compiler as it
+was before, and after that:
+
+1. An interpreter has to report an overflow with a line, and `+` stops the program. It went through `std/bigint`. Now an `i64` has `checked_add`, `checked_sub`, `checked_mul` and `checked_div`, which give `.none`; 1,764 pairs around every border agree with `std/bigint`.
+2. `squidc new NAME` refused a folder that was there, without a way out. It refuses only when there is a project in it now, and leaves alone what somebody has put there.
+3. `str.split` did not say what becomes of separators next to each other, `str.to_i64` not what it does with zeros in front, `Int.divmod` not which way it rounds.
+4. `db.transaction` begins as a reader. Two processes that both read and then write get in each other's way; the chapter on databases says how to wait for the turn to write.
+
+Left for now: `std/csv` gives all or nothing. Whoever wants the good records of a broken file has to read it himself.
