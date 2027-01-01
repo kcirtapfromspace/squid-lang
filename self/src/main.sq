@@ -429,8 +429,9 @@ fn App.by_c(mut self, f: Program, out: codegen.Output, options: codegen.Options)
                 lean.push("-Wl,--gc-sections") // Only when linking: `zig cc -c` would leave out everything.
             }
         }
-        if self.thread_sanitize { flags.extend(["-g", "-DSQ_TSAN", "-fsanitize=thread"]) }
-        if self.sanitize { flags.extend(["-g", "-DSQ_LEAKS", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"]) }
+        // The reports need the lines. With all about the variables too, Clang on Linux took 40 seconds for a program that now takes 6.
+        if self.thread_sanitize { flags.extend(["-g1", "-DSQ_TSAN", "-fsanitize=thread"]) }
+        if self.sanitize { flags.extend(["-g1", "-DSQ_LEAKS", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"]) }
         if options.debug { flags.push("-DSQ_DEBUG") }
         if options.lines { flags.extend(["-g", "-DSQ_PROFILE", "-fno-optimize-sibling-calls"]) }
         // The sanitizers and the profiler open files and start programs themselves.

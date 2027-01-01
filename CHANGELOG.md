@@ -40,6 +40,7 @@
 - Fixed: a module that needs one that WebAssembly does not have, such as `std/png`, is refused with the reason. It ended in errors of the C compiler or the linker before.
 - Fixed: generic code calls the method of the trait, also where the type has one of the same name by itself. Such a program may print something else now.
 - Fixed: an answer of `http.stream` with the status 205 could have a body.
+- `--sanitize` builds faster where C compilers were slow with long functions: 6 seconds instead of 40 for one of our tests, with Clang on Linux. The reports name the same functions and lines.
 
 ## 0.2.1 (2026-12-31)
 

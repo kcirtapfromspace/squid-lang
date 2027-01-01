@@ -315,8 +315,9 @@ const App = struct {
                     try link.append(app.a, "-Wl,--gc-sections"); // Only here: `zig cc -c` would leave out everything.
                 }
             };
-            if (app.thread_sanitize) try argv.appendSlice(app.a, &.{ "-g", "-DSQ_TSAN", "-fsanitize=thread" });
-            if (app.sanitize) try argv.appendSlice(app.a, &.{ "-g", "-DSQ_LEAKS", "-fsanitize=address,undefined", "-fno-sanitize-recover=all" });
+            // The reports need the lines. With all about the variables too, Clang on Linux took 40 seconds for a program that now takes 6.
+            if (app.thread_sanitize) try argv.appendSlice(app.a, &.{ "-g1", "-DSQ_TSAN", "-fsanitize=thread" });
+            if (app.sanitize) try argv.appendSlice(app.a, &.{ "-g1", "-DSQ_LEAKS", "-fsanitize=address,undefined", "-fno-sanitize-recover=all" });
             if (options.lines) try argv.appendSlice(app.a, &.{ "-g", "-DSQ_PROFILE", "-fno-optimize-sibling-calls" });
             // The sanitizers and the profiler open files and start programs themselves.
             if (app.unconfined or options.lines or app.sanitize or app.thread_sanitize) try argv.append(app.a, "-DSQ_UNCONFINED");

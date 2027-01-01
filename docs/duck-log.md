@@ -20730,3 +20730,13 @@ What the tasks' solutions in Squid had turned up was changed after the round, no
 
 In part: the age of a claim is still a line that we keep by hand, and the text says so now. `squidc new` still goes through a folder `src` that is a link, as whoever made it will want that. And the workflow keeps a permission that the signing action asks for in its manual.
 
+## Round 40: three red tests, and one of them was right, 2026-12-31
+
+GitHub's machines refused the branch, and `v1` too after the last merge. Three causes:
+
+- `tests/run/other_readers.sq` did not get through in two minutes on Linux. The program runs in 0.02 s; Clang needed 40 s **to build it** with the sanitizers, and more than 120 on GitHub's machines with three other tests next to it. Without debug information it takes 6 s. The sanitizers need lines and functions for their reports, and nothing
+  about variables, so both compilers now ask for `-g1`: 5.5 s, with GCC 5.7 instead of 8.8. A double `free` from C is still reported with function and line, by both. The easy way out was a longer limit or a smaller test, and everybody with a long `main` would have waited on.
+- `sqlite_turns` was tried in WebAssembly, where there is no SQLite. It had been added after the last full round here.
+- HTTP/3, `refused`: the test takes a UDP port and expects that the server complains about it. Somebody else had the same port of TCP, so the server complained about that first. It tries another port now, and with a TCP port that we took on purpose it gets through at the second try.
+
+All three came from a push after the last complete round on this machine. The rule from the retro, that a change goes to `v1` only after GitHub is green, held for #1, and its merge was red all the same: the port was luck. A test that needs luck is a broken test.

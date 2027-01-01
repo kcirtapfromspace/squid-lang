@@ -1027,11 +1027,14 @@ def refused(root):
     r = subprocess.run([https.project(root, source, "limited3")[0]], cwd=root, input=b"", capture_output=True)
     assert r.returncode == 1 and b"HTTP/3 is not there in a program with a limited network" in r.stderr, r
     # Somebody else has that port of UDP. For one that the system chooses, `worse` looks at that.
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        s.bind(("127.0.0.1", 0))
-        source = https.HELD.replace("certificate: .some(c)", "certificate: .some(c), http3: true").replace("port: 0", f"port: {s.getsockname()[1]}")
-        r = subprocess.run([https.build(root, source, "taken")], input=b"---next---\n".join((root / x).read_bytes() for x in ("chain.pem", "server.key")), capture_output=True)
-        assert r.returncode == 1 and b"HTTP/3: Address already in use" in r.stderr, r
+    for _ in range(5):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.bind(("127.0.0.1", 0))
+            source = https.HELD.replace("certificate: .some(c)", "certificate: .some(c), http3: true").replace("port: 0", f"port: {s.getsockname()[1]}")
+            r = subprocess.run([https.build(root, source, "taken")], input=b"---next---\n".join((root / x).read_bytes() for x in ("chain.pem", "server.key")), capture_output=True)
+        # The same port of TCP is not ours, and the suites next to this one open many.
+        if b"listen: Address already in use" not in r.stderr: break
+    assert r.returncode == 1 and b"HTTP/3: Address already in use" in r.stderr, r
 
 
 def own_client(root, port):
