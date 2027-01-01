@@ -20647,3 +20647,51 @@ Tried by hand afterwards: a broken test, a module that nobody imports, a fault i
 
 **The guarantee is there.** `claims.py guarantee` writes `GUARANTEE.json` for the files of a release: by hash, what was tried on exactly those compilers, with the proofs, the faults that the checks miss, and what we say without a check. It refuses when a claim did not hold, when a system is missing,
 or when a record comes from another commit or another compiler. A tag goes through every test before there is a draft; until now it went through `pack` alone. GitHub signs the files. One gap is written into the file: on the Intel Mac only `closed` is tried, as GitHub has no libpq for it.
+
+The next two rounds were done in another clone at the same time, for our first large program, and were numbered 26 and 27 there.
+
+## Round 36 - 2026-12-31: what a program with a window needs from C
+
+The first program that opens a window of the Mac without a line of C or Objective-C asked for four things that `extern fn` did not have.
+
+1. **Structs of numbers cross to C and back, by value.** A point or a rectangle of the system is one. Only structs made of numbers, `bool`, `ptr` and such structs, not generic and not empty: everything else has a count or a layout that is ours.
+2. **`str` and lists of numbers go as a pointer and a length.** Text did that already. The list is only lent for the call, and C may only read it. A list as a result stays an error, as C cannot make one.
+3. **One symbol under several names**, `extern fn put(...) from "c" as "memcpy"`. `objc_msgSend` has another signature at each call. Before, a second signature for the same symbol silently used the first one; now each signature has a C name of its own.
+4. **`from "AppKit.framework"`** links a framework of the Mac.
+
+Our own machine code still calls no C but the runtime's: such a program is built by C, by itself, as before. The debugger shows a `ptr` as `<ptr>` and not as `<not readable>`.
+
+Both compilers write the same C (472 of 472), and stages 2 and 3 are identical. `tests/run/to_c.sq` and `to_c_structs.sq` run with both; `tests/errors/to_c.sq` has what stays forbidden. They are left out on WebAssembly, where a size in C has 32 bits.
+
+Codex found three mistakes, the same in both compilers. The C name of a second signature could be that of a local variable (`x2_send`). An alias could mean a function that the compiler writes itself, and then the call went there: names with `sq_` are refused now, and that function has such a name. And a library of somebody else whose name begins with `squid` was taken for ours, so that nothing of this round worked with it. It also said that `cabs` takes a `double _Complex` and no struct, so the test uses functions that do.
+
+On this Mac two suites fail with the compiler from before this round as well: `https` (the client of the tests gets "no application protocol") and `libs_packing` (it makes a git tag, and this machine signs tags).
+
+## Round 37 - 2026-12-31: what a browser needs from the library
+
+Real pages asked for more than `std` could read.
+
+1. **WebP and GIF** (`std/webp`, `std/gif`; `std/image` recognizes both). WebP, lossy, lossless and with transparency, is the same bit for bit as libwebp on 256 files; GIF is like ImageMagick on 46. 15,120 damaged WebP files stop nothing; the
+   first try found a stream that begins with byte 255, for which the arithmetic decoder shifted too far.
+2. **Variable fonts.** `Face.at("wght", 700.0)` moves the outlines and the widths, `Face.axes()` lists what can be moved. `gap` had become a public field of `Face`; `tests/kept.py` pointed out that this breaks whoever builds or matches one, so it is a method.
+3. **JPEG in a tenth of the time.** The decoder read one bit at a time and multiplied two 8x8 matrices of floats for each block. It reads up to eight bytes at once now, looks codes up, and uses the integer transform of libjpeg, so the pixels can be
+   compared: 304 of 304 are the same as those of djpeg, with and without smooth colors. Of 3,000 damaged files it takes and refuses the same as before, but for those with 16-bit tables, which are new.
+4. **`Vec.filled` copied its element once for each place.** The profiler showed half of the time of the new decoder there. Values that hold nothing shared are now set with `memset` or copied in steps that double: 4 MB of bytes went from 6.3 ms to
+   0.07 ms. Four numbers take as long as before.
+5. **`image.size`** reads only the size, so a page can be laid out before anything is decoded.
+6. **`unicode.upper` and `unicode.lower`**, from the same tables as `fold`. The test goes through every code point.
+7. **Every struct of more than 64 bytes goes to a function by its address.** So far only those with an array in them did. A method of a large struct copied all of it for each call: laying out a large page took a tenth longer for it. Nobody can
+   notice, as parameters are read-only, and a value that a later argument changes was copied before anyway (`tests/run/by_value_large.sq`). With 16 or 32 bytes as the limit the same page is 1 or 2% faster, which is not worth taking small
+   structs out of the registers.
+
+Codex compared the readers with libwebp, ImageMagick, libjpeg-turbo, HarfBuzz and FreeType, and found 16 files that came out differently. 15 were mistakes, and are fixed: in WebP the hint about transparency was taken as an order, and groups
+of codes with gaps in their numbers were refused; in GIF the transparency of one picture reached the next; in JPEG pictures of fewer than five columns were smoothed, RGB without conversion was converted, and a table that is replaced
+between two scans was refused; in fonts an outline did not start at its left edge, a glyph did not take over the width of its part, places on an axis were not rounded to steps of 1/16384, a point that is named twice moved once, half a unit was
+rounded the wrong way, and `avar` had no second version. `image.size` and `image.read` disagreed in three cases. The 16th stays: GIF can name a background color, which no browser paints. All 16 are in `tests/run/other_readers.sq`.
+
+After that 3,613 of 3,622 glyphs of 16 fonts, at up to 27 places each, have the box and the width that HarfBuzz gives them. In the other nine the width is exactly between two numbers. fontTools had been the wrong judge: it draws an outline
+where its points are, and not from the left edge.
+
+Codex would not look for files that stop a reader. 20 million damaged ones (JPEG, WebP, GIF, fonts) did not find any, and none took longer than 0.4 s.
+
+What it says about us: `Vec.filled` had been slow since the first day, and no benchmark had a vector long enough to show it. And a comparison is only as good as the other side: five fonts agreed with fontTools in every point.

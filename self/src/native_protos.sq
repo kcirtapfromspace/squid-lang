@@ -273,6 +273,15 @@ pub const PROTOS = """
     double sqx_f64_exp(double x);
     double sqx_f64_ln(double x);
     double sqx_f64_log2(double x);
+    double sqx_f64_sinh(double x);
+    double sqx_f64_cosh(double x);
+    double sqx_f64_tanh(double x);
+    double sqx_f64_asinh(double x);
+    double sqx_f64_acosh(double x);
+    double sqx_f64_atanh(double x);
+    double sqx_f64_exp_m1(double x);
+    double sqx_f64_ln_1p(double x);
+    double sqx_f64_cbrt(double x);
     double sqx_f64_log10(double x);
     double sqx_f64_sin(double x);
     double sqx_f64_cos(double x);
@@ -286,6 +295,8 @@ pub const PROTOS = """
     bool sqx_f64_is_finite(double x);
     uint64_t sqx_f64_to_bits(double x);
     double sqx_f64_from_bits(uint64_t n);
+    uint32_t sqx_f64_to_f32_bits(double x);
+    double sqx_f64_from_f32_bits(uint32_t n);
     SqStr sqx_f64_to_fixed(double x, int64_t digits);
     SqStr sq_decimal(char *start, uint64_t n, bool neg);
     void sq_ten_note(int i, const uint32_t *x, int n, bool exact);

@@ -6,7 +6,7 @@
 ///         .ok
 ///     }
 ///
-/// Reads baseline and progressive Huffman coding with 8-bit quantizers,
+/// Reads baseline, extended and progressive Huffman coding with eight bits a channel,
 /// sampling factors 1 or 2, up to 64 MiB, 1024 markers and 64 scans.
 /// Profiles are ignored. The default limit is 64 million pixels.
 
@@ -26,17 +26,6 @@ pub struct JpegError { message: str }
 pub fn JpegError.show(self: JpegError) -> str { self.message }
 
 fn valid(w: i64, h: i64) -> bool { w > 0 && h > 0 && w <= 65535 && h <= 65535 && w * h <= 64000000 }
-
-fn zigzag() !alloc -> Vec(i64) {
-    let z: Vec(i64) = []
-    for d in 0..15 {
-        for i in max(0, d - 7)..min(8, d + 1) {
-            let y = if d % 2 == 0 { d - i } else { i }
-            z.push(y * 8 + d - y)
-        }
-    }
-    z
-}
 
 fn basis(inverse: bool) !alloc -> Vec(f64) {
     let a = Vec.filled(64, 0.0)
@@ -66,7 +55,12 @@ fn transform(mut v: Vec(f64), matrix: Vec(f64), mut work: Vec(f64)) !alloc
     }
 }
 
-struct Stream { data: Vec(u8), pos: i64 = 2, bits: i64 = 0, left: i64 = 0, skip: i64 = 0 }
+const ZIGZAG: [i64; 64] = [0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63]
+
+const ZEROS: [i64; 64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+// The next `left` bits are at the top of `bits`. `skip` counts the blocks that a progressive scan leaves as they are.
+struct Stream { data: Vec(u8), pos: i64 = 2, bits: u64 = 0, left: i64 = 0, skip: i64 = 0 }
 fn Stream.byte(mut self: Stream) -> Option(i64) {
     let x = self.data.get(self.pos)?
     self.pos += 1
@@ -78,26 +72,75 @@ fn Stream.word(mut self: Stream) -> Option(i64) {
     .some(a * 256 + self.byte()?)
 }
 
+// As many bits as fit, but none behind the next marker: `pos` stays in front of it.
+fn Stream.fill(mut self: Stream) {
+    while self.left <= 56 {
+        let b = self.data.get(self.pos) ?? return
+        if b == 255 {
+            if (self.data.get(self.pos + 1) ?? 1) != 0 { return }
+            self.pos += 1
+        }
+        self.pos += 1
+        self.bits = self.bits | b.to_u64() << (56 - self.left)
+        self.left += 8
+    }
+}
+
 fn Stream.take(mut self: Stream, n: i64) -> Option(i64)
     requires n >= 0 && n <= 15
 {
-    let x = 0
-    for _i in 0..n {
-        if self.left == 0 {
-            let b = self.byte()?
-            if b == 255 && self.byte()? != 0 { return .none }
-            self.left = 8
-            self.bits = b
-        }
-        self.left -= 1
-        x = x * 2 + self.bits / 128
-        self.bits = self.bits % 128 * 2
+    if n == 0 { return .some(0) }
+    if self.left < n {
+        self.fill()
+        if self.left < n { return .none }
     }
+    let x = (self.bits >> (64 - n)).to_i64()
+    self.bits = self.bits << n
+    self.left -= n
     .some(x)
 }
 
-struct Table { counts: Vec(i64) = [], values: Vec(i64) = [] }
+// The end of a scan or of a part of it: what is left of the last byte is ones.
+fn Stream.is_done(mut self: Stream) -> bool {
+    self.fill()
+    if self.skip != 0 || self.left >= 8 { return false }
+    let rest = self.bits
+    self.bits = 0
+    let n = self.left
+    self.left = 0
+    n == 0 || rest >> (64 - n) == (1 << n) - 1
+}
+
+// `quick` has the length and the symbol of each code of at most nine bits, for all that may follow it. 0 stands for a longer one.
+struct Table { counts: Vec(i64) = [], values: Vec(i64) = [], quick: Vec(i64) = [] }
+fn Table.prepare(mut self: Table) !alloc {
+    self.quick = Vec.filled(512, 0)
+    let code = 0
+    let index = 0
+    for i, count in self.counts {
+        if i >= 9 { break }
+        for _j in 0..count {
+            let first = code << (8 - i)
+            for k in first..first + (1 << (8 - i)) { self.quick[k] = (i + 1) << 8 | self.values[index] }
+            code += 1
+            index += 1
+        }
+        code = code * 2
+    }
+}
+
 fn Stream.symbol(mut self: Stream, t: Table) -> Option(i64) {
+    if self.left < 16 { self.fill() }
+    let found = t.quick.get((self.bits >> 55).to_i64())?
+    let n = found >> 8
+    if n == 0 { return self.long_symbol(t) }
+    if n > self.left { return .none }
+    self.bits = self.bits << n
+    self.left -= n
+    .some(found & 255)
+}
+
+fn Stream.long_symbol(mut self: Stream, t: Table) -> Option(i64) {
     let index = 0
     let code = 0
     for n in t.counts {
@@ -120,58 +163,116 @@ fn Stream.signed(mut self: Stream, n: i64) -> Option(i64)
     .some(if v * 2 < power(n) { v + 1 - power(n) } else { v })
 }
 
+// `coeff` holds the blocks of a progressive picture until its last scan. `pixels` are rows of `cols * 8`.
 struct Plane {
     id: i64, h: i64, v: i64, q: i64, cols: i64 = 0, dc: i64 = 0
     levels: Vec(i64), coeff: Vec(i16) = [], pixels: Vec(u8) = []
+    // The table as it was at the first scan. A later one with the same number is for other planes.
+    quant: Vec(i64) = []
 }
-struct Scan { lo: i64, hi: i64, ah: i64, al: i64, dc: Table, ac: Table }
+struct Scan { lo: i64, hi: i64, ah: i64, al: i64, dc: Table, ac: Table, quant: Vec(i64) }
 
-fn block(mut r: Stream, mut p: Plane, s: Scan, base: i64) !alloc -> Option(bool) {
-    if base < 0 || base > p.coeff.len() - 64 { return .none }
-    let bit = power(s.al)
-    // A refinement scan adds one bit to each existing coefficient.
-    // The zero run counts only positions which are still zero.
-    if s.lo == 0 {
-        if s.ah == 0 {
-            let n = r.symbol(s.dc)?
-            if n > 11 { return .none }
-            p.dc += r.signed(n)?
-            if p.dc.abs() > 32768 { return .none }
-            if (p.dc * bit).abs() > 32767 { return .none }
-            p.coeff[base] = (p.dc * bit).to_i16()
-        } else if r.take(1)? == 1 { p.coeff[base] = p.coeff[base] | bit.to_i16() }
+fn Plane.next_dc(mut self: Plane, mut r: Stream, s: Scan) -> Option(i64) {
+    let n = r.symbol(s.dc)?
+    if n > 11 { return .none }
+    self.dc += r.signed(n)?
+    if self.dc.abs() > 32768 { return .none }
+    let value = self.dc * power(s.al)
+    if value.abs() > 32767 { return .none }
+    .some(value)
+}
+
+// A block of a picture that is not progressive goes to its place at once. `v` is all zeros before and after.
+fn whole_block(mut r: Stream, mut p: Plane, s: Scan, base: i64, mut v: [i64; 64]) !alloc -> Option(bool) {
+    v[0] = p.next_dc(mut r, s)? * s.quant[0]
+    let k = 1
+    let last = 0
+    while k < 64 {
+        let sym = r.symbol(s.ac)?
+        let n = sym & 15
+        k += sym >> 4
+        if n == 0 {
+            if sym == 0 { break }
+            // Sixteen zeros, all of them inside.
+            if sym != 240 || k > 63 { return .none }
+            k += 1
+            continue
+        }
+        if n > 10 || k > 63 { return .none }
+        v[ZIGZAG[k]] = r.signed(n)? * s.quant[k]
+        last = k
+        k += 1
     }
-    let k = max(1, s.lo)
-    while k <= s.hi
-        invariant 1 <= k && k <= 64
-    {
+    p.place(base, last == 0, mut v)
+    .some(true)
+}
+
+// The first scan for these coefficients: all of them are still zero.
+fn first_bits(mut r: Stream, mut p: Plane, s: Scan, base: i64) !alloc -> Option(bool) {
+    if s.lo == 0 {
+        p.coeff[base] = p.next_dc(mut r, s)?.to_i16()
+        return .some(true)
+    }
+    if r.skip > 0 {
+        r.skip -= 1
+        return .some(true)
+    }
+    let k = s.lo
+    while k <= s.hi {
+        let sym = r.symbol(s.ac)?
+        let n = sym & 15
+        let run = sym >> 4
+        if n > 10 { return .none }
+        if n == 0 && run != 15 {
+            r.skip = power(run) + r.take(run)? - 1
+            break
+        }
+        k += run
+        if k > s.hi { return .none }
+        if n > 0 {
+            let value = r.signed(n)? * power(s.al)
+            if value.abs() > 32767 { return .none }
+            p.coeff[base + k] = value.to_i16()
+        }
+        k += 1
+    }
+    .some(true)
+}
+
+// A refinement scan adds one bit to each existing coefficient.
+// The zero run counts only positions which are still zero.
+fn more_bits(mut r: Stream, mut p: Plane, s: Scan, base: i64) !alloc -> Option(bool) {
+    let bit = power(s.al)
+    if s.lo == 0 {
+        if r.take(1)? == 1 { p.coeff[base] = p.coeff[base] | bit.to_i16() }
+        return .some(true)
+    }
+    let k = s.lo
+    while k <= s.hi {
         let run = 64
         let value = 0
         if r.skip == 0 {
             let sym = r.symbol(s.ac)?
-            run = sym / 16
-            let n = sym % 16
-            if s.lo == 0 && n == 0 && run != 0 && run != 15 { return .none }
-            if n > 10 || s.ah != 0 && n > 1 { return .none }
-            if n != 0 { value = r.signed(n)? * bit }
-            else if run != 15 {
+            run = sym >> 4
+            let n = sym & 15
+            if n > 1 { return .none }
+            if n != 0 { value = r.signed(n)? * bit } else if run != 15 {
                 r.skip = power(run) + r.take(run)?
                 run = 64
             }
         }
         let placed = false
-        while k <= s.hi
-            invariant 1 <= k && k <= 64
-        {
+        while k <= s.hi {
             let at = base + k
             let x = p.coeff[at].to_i64()
             k += 1
             if x != 0 {
-                if r.take(1)? == 1 { if x.abs() + bit > 32767 { return .none }
-                    p.coeff[at] = (x + (if x < 0 { -bit } else { bit })).to_i16() }
+                if r.take(1)? == 1 {
+                    if x.abs() + bit > 32767 { return .none }
+                    p.coeff[at] = (x + (if x < 0 { -bit } else { bit })).to_i16()
+                }
             } else if run == 0 {
                 placed = true
-                if value.abs() > 32767 { return .none }
                 p.coeff[at] = value.to_i16()
                 break
             } else { run -= 1 }
@@ -182,8 +283,78 @@ fn block(mut r: Stream, mut p: Plane, s: Scan, base: i64) !alloc -> Option(bool)
     .some(true)
 }
 
+fn level(x: i64) -> u8 { clamp(x, 0, 255).to_u8() }
+
+// One direction of the inverse transform of Loeffler, Ligtenberg and Moschytz, with 13 bits after the point as in the "islow" of the
+// Independent JPEG Group: every decoder that follows it gives the same pixels.
+fn turn(mut v: [i64; 64], at: i64, step: i64, shift: i64)
+    requires at >= 0 && step >= 1 && at + 7 * step <= 63 && shift >= 1 && shift <= 18
+{
+    let a = v[at]
+    let b = v[at + step]
+    let c = v[at + 2 * step]
+    let d = v[at + 3 * step]
+    let e = v[at + 4 * step]
+    let f = v[at + 5 * step]
+    let g = v[at + 6 * step]
+    let h = v[at + 7 * step]
+    let half = 1 << (shift - 1)
+    if b | c | d | e | f | g | h == 0 {
+        let x = (a * 8192 + half) >> shift
+        for i in 0..8 { v[at + i * step] = x }
+        return
+    }
+    let even = (c + g) * 4433
+    let t2 = even - g * 15137
+    let t3 = even + c * 6270
+    let t0 = (a + e) * 8192 + half
+    let t1 = (a - e) * 8192 + half
+    let p0 = t0 + t3
+    let p3 = t0 - t3
+    let p1 = t1 + t2
+    let p2 = t1 - t2
+    let z5 = (h + d + f + b) * 9633
+    let z1 = (h + b) * -7373
+    let z2 = (f + d) * -20995
+    let z3 = (h + d) * -16069 + z5
+    let z4 = (f + b) * -3196 + z5
+    let q0 = h * 2446 + z1 + z3
+    let q1 = f * 16819 + z2 + z4
+    let q2 = d * 25172 + z2 + z3
+    let q3 = b * 12299 + z1 + z4
+    v[at] = (p0 + q3) >> shift
+    v[at + 7 * step] = (p0 - q3) >> shift
+    v[at + step] = (p1 + q2) >> shift
+    v[at + 6 * step] = (p1 - q2) >> shift
+    v[at + 2 * step] = (p2 + q1) >> shift
+    v[at + 5 * step] = (p2 - q1) >> shift
+    v[at + 3 * step] = (p3 + q0) >> shift
+    v[at + 4 * step] = (p3 - q0) >> shift
+}
+
+// The pixels of block number `n` from its coefficients, which are zero again afterwards. `flat`: all but the first are.
+fn Plane.place(mut self: Plane, n: i64, flat: bool, mut v: [i64; 64]) !alloc {
+    let wide = self.cols * 8
+    let at = n / self.cols * 8 * wide + n % self.cols * 8
+    if flat {
+        let x = level(((v[0] * 4 + 16) >> 5) + 128)
+        v[0] = 0
+        for y in 0..8 { for i in 0..8 { self.pixels[at + y * wide + i] = x } }
+        return
+    }
+    for i in 0..8 { turn(mut v, i, 8, 11) }
+    for y in 0..8 {
+        turn(mut v, y * 8, 1, 18)
+        let row = at + y * wide
+        for i in 0..8 {
+            self.pixels[row + i] = level(v[y * 8 + i] + 128)
+            v[y * 8 + i] = 0
+        }
+    }
+}
+
 struct Decoder {
-    options: ReadOptions, restart: i64 = 0, adobe: i64 = -1, orientation: i64 = 1
+    options: ReadOptions, restart: i64 = 0, adobe: i64 = -1, jfif: bool = false, orientation: i64 = 1
     w: i64 = 0, h: i64 = 0, mx: i64 = 1, my: i64 = 1, progressive: bool = false
     planes: Vec(Plane) = [], quant: Vec(Vec(i64)), tables: Vec(Table)
 }
@@ -204,7 +375,7 @@ fn Decoder.header(mut self: Decoder, mut r: Stream, progressive: bool) !alloc ->
         let id = r.byte()?
         let hv = r.byte()?
         let q = r.byte()?
-        if self.planes.map(|p| p.id).contains(id) || n == 3 && id != i + 1 || q > 3 || ![17, 18, 33, 34].contains(hv) { return .none }
+        if self.planes.map(|p| p.id).contains(id) || q > 3 || ![17, 18, 33, 34].contains(hv) { return .none }
         self.mx = max(self.mx, hv / 16)
         self.my = max(self.my, hv % 16)
         self.planes.push(Plane { id, h: hv / 16, v: hv % 16, q, levels: Vec.filled(64, -1) })
@@ -220,7 +391,7 @@ fn Decoder.header(mut self: Decoder, mut r: Stream, progressive: bool) !alloc ->
     if blocks > r.data.len() * 8 + 65536 || blocks > 4100000 { return .none }
     for i in 0..n {
         let count = self.planes[i].cols * div8(self.h, self.my) * self.planes[i].v
-        self.planes[i].coeff = Vec.filled(count * 64, 0)
+        if progressive { self.planes[i].coeff = Vec.filled(count * 64, 0) } else { self.planes[i].pixels = Vec.filled(count * 64, 0) }
     }
     .some(true)
 }
@@ -260,92 +431,164 @@ fn Decoder.scan(mut self: Decoder, mut r: Stream, end: i64) !alloc -> Option(boo
             if self.planes[j].levels[k] != (if ah == 0 { -1 } else { ah }) { return .none }
             self.planes[j].levels[k] = al
         }
-        if self.quant[self.planes[j].q].len() != 64 { return .none }
+        if self.planes[j].quant.is_empty() { self.planes[j].quant = self.quant[self.planes[j].q] }
+        if self.planes[j].quant.len() != 64 { return .none }
         let t = selectors[i]
-        scans.push(Scan { lo, hi, ah, al, dc: self.tables[t / 16], ac: self.tables[4 + t % 16] })
+        scans.push(Scan { lo, hi, ah, al, dc: self.tables[t / 16], ac: self.tables[4 + t % 16], quant: self.planes[j].quant })
     }
     r.left = 0
+    r.bits = 0
+    let v: [i64; 64] = ZEROS
     let rst = 0
     for y in 0..rows {
         for x in 0..cols {
             let mcu = y * cols + x
             if self.restart > 0 && mcu > 0 && mcu % self.restart == 0 {
-                if r.skip != 0 || r.bits != 256 - power(8 - r.left) || r.byte()? != 255 { return .none }
+                if !r.is_done() || r.byte()? != 255 { return .none }
                 let tag = r.byte()?
                 while tag == 255 { tag = r.byte()? }
                 if tag != 208 + rst { return .none }
                 rst = (rst + 1) % 8
-                r.left = 0
                 for j in ids { self.planes[j].dc = 0 }
             }
             for i, j in ids {
-                let h = if n == 1 { 1 } else { self.planes[j].h }
-                let v = if n == 1 { 1 } else { self.planes[j].v }
-                for dy in 0..v {
-                    for dx in 0..h {
-                        let base = ((y * v + dy) * self.planes[j].cols + x * h + dx) * 64
-                        let _ = block(mut r, mut self.planes[j], scans[i], base)?
+                let wide = if n == 1 { 1 } else { self.planes[j].h }
+                let high = if n == 1 { 1 } else { self.planes[j].v }
+                for dy in 0..high {
+                    for dx in 0..wide {
+                        let at = (y * high + dy) * self.planes[j].cols + x * wide + dx
+                        let _ = if !self.progressive { whole_block(mut r, mut self.planes[j], scans[i], at, mut v)? } else if ah == 0 { first_bits(mut r, mut self.planes[j], scans[i], at * 64)? } else { more_bits(mut r, mut self.planes[j], scans[i], at * 64)? }
                     }
                 }
             }
         }
     }
-    if r.skip != 0 || r.bits != 256 - power(8 - r.left) { return .none }
-    .some(true)
+    if r.is_done() { .some(true) } else { .none }
 }
 
 fn sample(v: f64) -> u8 { min(255.0, max(0.0, v.round())).to_u8() }
-fn Decoder.render(mut self: Decoder) !alloc -> Option(Frame) {
-    let matrix = basis(true)
-    let z = zigzag()
-    let v = Vec.filled(64, 0.0)
-    let work = Vec.filled(64, 0.0)
-    for i in 0..self.planes.len() {
-        let q = self.quant[self.planes[i].q]
-        if q.len() != 64 || self.planes[i].levels[0] < 0 { return .none }
-        for j in 0..self.planes[i].coeff.len() / 64 {
-            for k in 0..64 { v[z[k]] = (self.planes[i].coeff[64 * j + k].to_i64() * q[k]).to_f64() }
-            transform(mut v, matrix, mut work)
-            for h in 0..64 { self.planes[i].pixels.push(sample(v[h] + 128.0)) }
+
+// The pixels of a progressive picture, once all of its scans are there.
+fn Plane.finish(mut self: Plane, quant: Vec(i64)) !alloc {
+    let coeff = self.coeff
+    self.coeff = []
+    self.pixels = Vec.filled(coeff.len(), 0)
+    let v: [i64; 64] = ZEROS
+    for n in 0..coeff.len() / 64 {
+        let any = 0
+        for k in 1..64 {
+            let x = coeff[64 * n + k].to_i64() * quant[k]
+            any = any | x
+            v[ZIGZAG[k]] = x
         }
-        self.planes[i].coeff = []
+        v[0] = coeff[64 * n].to_i64() * quant[0]
+        self.place(n, any == 0, mut v)
     }
-    let o = self.orientation
-    let w = if o >= 5 { self.h } else { self.w }
-    let h = if o >= 5 { self.w } else { self.h }
-    let rgb: Vec(u8) = Vec.filled(w * h * 3, 0)
-    let c = Vec.filled(4, 0.0)
-    let four = self.planes.len() == 4
-    if four && self.adobe != 0 && self.adobe != 2 { return .none }
-    for y in 0..self.h {
-        for x in 0..self.w {
-            for i, p in self.planes {
-                let u = x * p.h / self.mx
-                let t = y * p.v / self.my
-                let value = p.at(u, t)?
-                if self.options.smooth && (p.h < self.mx || p.v < self.my) {
-                    let a = if p.h == self.mx { u } else { min((self.w - 1) / 2, max(0, u + 2 * (x % 2) - 1)) }
-                    let b = if p.v == self.my { t } else { min((self.h - 1) / 2, max(0, t + 2 * (y % 2) - 1)) }
-                    value = (9.0 * value + 3.0 * p.at(a, t)? + 3.0 * p.at(u, b)? + p.at(a, b)?) / 16.0
-                }
-                c[i] = value - 128.0
-            }
-            let u = if o == 2 || o == 3 || o == 7 || o == 8 { self.w - 1 - x } else { x }
-            let t = if o == 3 || o == 4 || o == 6 || o == 7 { self.h - 1 - y } else { y }
-            let j = 3 * (if o >= 5 { u * w + t } else { t * w + u })
-            let k = if four { (c[3] + 128.0) / 255.0 } else { 1.0 }
-            for i in 0..3 {
-                let channel = c[0] + 128.0 + match i { 0 => 1.402 * c[2], 1 => -0.344136 * c[1] - 0.714136 * c[2], _ => 1.772 * c[1] }
-                let ink = if !four { channel } else if self.adobe == 0 { c[i] + 128.0 } else { 255.0 - channel }
-                rgb[j + i] = sample(sample(ink).to_f64() * k)
-            }
-        }
-    }
-    .some(Frame { width: w, height: h, rgb })
 }
 
-fn Plane.at(self: Plane, x: i64, y: i64) -> Option(f64) {
-    .some(self.pixels.get((y / 8 * self.cols + x / 8) * 64 + y % 8 * 8 + x % 8)?.to_f64())
+// Row `y` of the picture from a plane that may be half as wide or half as high. `smooth` weighs in the nearest neighbors, 9 : 3 : 3 : 1.
+fn Decoder.row(self: Decoder, i: i64, y: i64, mut out: Vec(u8)) !alloc {
+    let p = self.planes[i]
+    let wide = p.cols * 8
+    let half_x = p.h < self.mx
+    let half_y = p.v < self.my
+    let t = if half_y { y / 2 } else { y }
+    let at = t * wide
+    let n = (self.w + 1) / 2
+    // Nothing is weighed in across fewer than three columns, as with libjpeg.
+    if !self.options.smooth || !(half_x || half_y) || half_x && n < 3 {
+        if half_x { for x in 0..self.w { out[x] = p.pixels[at + x / 2] } } else { for x in 0..self.w { out[x] = p.pixels[at + x] } }
+        return
+    }
+    let other = if half_y { clamp(t + 2 * (y % 2) - 1, 0, (self.h - 1) / 2) * wide } else { at }
+    if !half_x {
+        let more = 1 + y % 2
+        for x in 0..self.w { out[x] = ((3 * p.pixels[at + x].to_i64() + p.pixels[other + x].to_i64() + more) >> 2).to_u8() }
+        return
+    }
+    // Both ways, the sum of the two rows first. One way, the row counts for all four parts.
+    let sum = |x: i64| 3 * p.pixels[at + x].to_i64() + p.pixels[other + x].to_i64()
+    let before = sum(0)
+    let here = before
+    let low = if half_y { 8 } else { 4 }
+    let high = if half_y { 7 } else { 8 }
+    for x in 0..n {
+        let next = if x + 1 < n { sum(x + 1) } else { here }
+        out[2 * x] = ((3 * here + before + low) >> 4).to_u8()
+        if 2 * x + 1 < self.w { out[2 * x + 1] = ((3 * here + next + high) >> 4).to_u8() }
+        before = here
+        here = next
+    }
+}
+
+fn Decoder.render(mut self: Decoder) !alloc -> Option(Frame) {
+    let count = self.planes.len()
+    for i in 0..count {
+        let q = self.planes[i].quant
+        if q.len() != 64 || self.planes[i].levels[0] < 0 { return .none }
+        if self.progressive { self.planes[i].finish(q) }
+    }
+    if count == 4 && self.adobe != 0 && self.adobe != 2 { return .none }
+    // Red, green and blue as they are, and not brightness and two differences: said by Adobe's marker, or by the names of the planes.
+    let as_is = count == 3 && !self.jfif && (self.adobe == 0 || self.adobe < 0 && self.planes.map(|p| p.id) == [82, 71, 66])
+    let w = self.w
+    let rgb: Vec(u8) = Vec.filled(w * self.h * 3, 0)
+    let light: Vec(u8) = Vec.filled(w, 0)
+    let blue = light
+    let red = light
+    let black = light
+    for y in 0..self.h {
+        self.row(0, y, mut light)
+        let j = 3 * y * w
+        if count == 1 {
+            for x in 0..w { for i in 0..3 { rgb[j + 3 * x + i] = light[x] } }
+            continue
+        }
+        self.row(1, y, mut blue)
+        self.row(2, y, mut red)
+        if count == 4 { self.row(3, y, mut black) }
+        if as_is {
+            for x in 0..w {
+                rgb[j + 3 * x] = light[x]
+                rgb[j + 3 * x + 1] = blue[x]
+                rgb[j + 3 * x + 2] = red[x]
+            }
+            continue
+        }
+        let plain = count == 4 && self.adobe == 0
+        for x in 0..w {
+            let l = light[x].to_i64()
+            let b = blue[x].to_i64() - 128
+            let r = red[x].to_i64() - 128
+            let at = j + 3 * x
+            rgb[at] = level(l + ((91881 * r + 32768) >> 16))
+            rgb[at + 1] = level(l + ((32768 - 22554 * b - 46802 * r) >> 16))
+            rgb[at + 2] = level(l + ((116130 * b + 32768) >> 16))
+            if count == 4 {
+                let k = black[x].to_f64() / 255.0
+                let raw = [light[x], blue[x], red[x]]
+                for i in 0..3 { rgb[at + i] = sample((if plain { raw[i] } else { 255 - rgb[at + i] }).to_f64() * k) }
+            }
+        }
+    }
+    .some(self.turned(rgb))
+}
+
+// As the camera was held.
+fn Decoder.turned(self: Decoder, rgb: Vec(u8)) !alloc -> Frame {
+    let o = self.orientation
+    if o == 1 { return Frame { width: self.w, height: self.h, rgb } }
+    let w = if o >= 5 { self.h } else { self.w }
+    let out: Vec(u8) = Vec.filled(rgb.len(), 0)
+    for y in 0..self.h {
+        for x in 0..self.w {
+            let u = if o == 2 || o == 3 || o == 7 || o == 8 { self.w - 1 - x } else { x }
+            let t = if o == 3 || o == 4 || o == 6 || o == 7 { self.h - 1 - y } else { y }
+            let to = 3 * (if o >= 5 { u * w + t } else { t * w + u })
+            for i in 0..3 { out[to + i] = rgb[3 * (y * self.w + x) + i] }
+        }
+    }
+    Frame { width: w, height: if o >= 5 { self.w } else { self.h }, rgb: out }
 }
 
 fn short(b: Vec(u8), i: i64, le: bool) -> Option(i64) {
@@ -370,6 +613,13 @@ fn exif(b: Vec(u8)) !alloc -> Option(i64) {
     .none
 }
 
+fn Stream.marker(mut self: Stream) -> Option(i64) {
+    if self.byte()? != 255 { return .none }
+    let m = self.byte()?
+    while m == 255 { m = self.byte()? }
+    .some(m)
+}
+
 fn decode(data: Vec(u8), options: ReadOptions) !alloc -> Option(Frame) {
     if data.len() > 67108864 || bytes.read_u16_be(data, 0)? != 65496 { return .none }
     let r = Stream { data }
@@ -377,24 +627,26 @@ fn decode(data: Vec(u8), options: ReadOptions) !alloc -> Option(Frame) {
     let d = Decoder { options, tables: Vec.filled(8, Table {}), quant: Vec.filled(4, empty) }
     let scans = 0
     for _i in 0..1024 {
-        if r.byte()? != 255 { return .none }
-        let marker = r.byte()?
-        while marker == 255 { marker = r.byte()? }
+        let marker = r.marker()?
         if marker == 217 && scans > 0 { return d.render() }
         let size = r.word()?
         let end = r.pos + size - 2
         if size < 2 || end > data.len() { return .none }
         match marker {
             221 => { d.restart = r.word()? }
+            224 => {
+                if end - r.pos >= 5 && data[r.pos..r.pos + 5] == [74, 70, 73, 70, 0] { d.jfif = true }
+                r.pos = end
+            }
             225 => {
-                if options.orient { d.orientation = exif(data[r.pos..end]) ?? d.orientation }
+                if options.orient && scans == 0 { d.orientation = exif(data[r.pos..end]) ?? d.orientation }
                 r.pos = end
             }
             238 => {
                 if end - r.pos >= 12 && data[r.pos..r.pos + 5] == "Adobe".bytes() { d.adobe = data[r.pos + 11].to_i64() }
                 r.pos = end
             }
-            192 | 194 => { let _ = d.header(mut r, marker == 194)? }
+            192 | 193 | 194 => { let _ = d.header(mut r, marker == 194)? }
             218 => {
                 scans += 1
                 if scans > 64 { return .none }
@@ -403,10 +655,12 @@ fn decode(data: Vec(u8), options: ReadOptions) !alloc -> Option(Frame) {
             }
             219 => {
                 while r.pos < end {
-                    let q = r.byte()?
-                    if q > 3 || !d.quant[q].is_empty() { return .none }
+                    let kind = r.byte()?
+                    let q = kind & 15
+                    if kind > 19 || q > 3 { return .none }
+                    d.quant[q] = []
                     for _j in 0..64 {
-                        let x = r.byte()?
+                        let x = if kind >= 16 { r.word()? } else { r.byte()? }
                         if x == 0 { return .none }
                         d.quant[q].push(x)
                     }
@@ -428,10 +682,11 @@ fn decode(data: Vec(u8), options: ReadOptions) !alloc -> Option(Frame) {
                     }
                     if count > 256 { return .none }
                     for _j in 0..count { t.values.push(r.byte()?) }
+                    t.prepare()
                     d.tables[id / 16 * 4 + id % 16] = t
                 }
             }
-            _ if marker >= 224 && marker <= 239 || marker == 254 => { r.pos = end }
+            _ if marker >= 226 && marker <= 239 || marker == 254 => { r.pos = end }
             _ => { return .none }
         }
         if r.pos != end { return .none }
@@ -439,7 +694,28 @@ fn decode(data: Vec(u8), options: ReadOptions) !alloc -> Option(Frame) {
     .none
 }
 
-/// Decode a JPEG interchange stream. Requires EOI and component IDs 1,2,3 for color.
+/// Width and height as the file says them, without decoding it. With `orient`, as they are once it is turned the way the camera was held.
+pub fn size(data: Vec(u8), orient: bool) !alloc -> Option([i64; 2]) {
+    let found: Option([i64; 2]) = .none
+    let orientation = 1
+    let r = Stream { data }
+    // How it was held can also be said after the size, up to the first scan.
+    for _i in 0..1024 {
+        let .some(marker) = r.marker() else { break }
+        if marker == 218 || marker == 217 { break }
+        let .some(size) = r.word() else { break }
+        let end = r.pos + size - 2
+        if size < 2 || end > data.len() { break }
+        if marker == 225 { orientation = exif(data[r.pos..end]) ?? orientation }
+        if marker >= 192 && marker <= 194 && size >= 7 { found = .some([bytes.read_u16_be(data, r.pos + 3)?.to_i64(), bytes.read_u16_be(data, r.pos + 1)?.to_i64()]) }
+        r.pos = end
+        if found.is_some() && !orient { break }
+    }
+    let f = found?
+    .some(if orient && orientation >= 5 { [f[1], f[0]] } else { f })
+}
+
+/// Decode a JPEG interchange stream. Requires EOI.
 pub fn read(data: Vec(u8)) !alloc -> Result(Frame, JpegError) {
     read_with(data, ReadOptions {})
 }
@@ -593,13 +869,12 @@ pub fn write_with(frame: Frame, options: WriteOptions) !alloc -> Result(Vec(u8),
         }
     }
     let scale = if components == 3 && options.subsample { 2 } else { 1 }
-    let z = zigzag()
     let dst = Writer {}
     let tables = [codes(), codes(), codes(), codes()]
     let q = [quant(options.quality, false), quant(options.quality, true)]
     for i in 0..min(2, components) {
         let data = [i.to_u8()]
-        for j in z { data.push(q[i][j].to_u8()) }
+        for j in ZIGZAG { data.push(q[i][j].to_u8()) }
         dst.segment(219, data)
     }
     let header: Vec(u8) = [8]
@@ -667,7 +942,7 @@ pub fn write_with(frame: Frame, options: WriteOptions) !alloc -> Result(Vec(u8),
                     dc[c] = current
                     let run = 0
                     for k in 1..64 {
-                        let value = (v[z[k]] / q[t][z[k]].to_f64()).round().to_i64()
+                        let value = (v[ZIGZAG[k]] / q[t][ZIGZAG[k]].to_f64()).round().to_i64()
                         if value == 0 { run += 1
                             continue }
                         while run >= 16 {

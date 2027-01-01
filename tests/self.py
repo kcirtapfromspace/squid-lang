@@ -83,6 +83,8 @@ PROBES = {
     "hash": "sha256([])", "html": 'escape("")', "http": 'get("")', "io": "read_line()",
     "image": 'read([])',
     "jpeg": 'read([])',
+    "gif": 'read([])',
+    "webp": 'read([])',
     "json": 'parse("")', "log": 'info("")', "math": "hypot(1.0, 2.0)",
     "net": 'connect("", 0, 0.0)', "parquet": 'read([])', "path": 'name("")', "postgres": 'open("")',
     "noise": 'ease(.linear,0.0)',

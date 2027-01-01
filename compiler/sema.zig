@@ -803,10 +803,13 @@ pub const Sema = struct {
                 if (!right and !s.anyErr(fun)) s.diags.err("TYP_SHOW", fun.decl.name.span, "`show` says how a value is printed, so it is always `fn {s}.show(self: {s}) !alloc -> str`; pick another name for anything else", .{ f.owner.?.text, s.showPlain(self_default) });
             }
             if ((f.trusted or fun.is_extern) and !pkg.trusted) s.diags.err("PKG_NOT_TRUSTED", fun.decl.name.span, "the package `{s}` uses `{s}`, which the program's squid.toml does not allow; add `trusted = true` to the dependency if you trust it", .{ pkg.name, if (f.trusted) "trusted" else "extern" });
+            if (f.symbol) |x| {
+                if (!isCName(x.text)) s.diags.err("FFI_SYMBOL", x.span, "C has no names like this; letters, digits and `_` work", .{}) else if (std.mem.startsWith(u8, x.text, "sq_") or std.mem.startsWith(u8, x.text, "sqx_")) s.diags.err("FFI_SYMBOL", x.span, "names that begin with `sq_` belong to Squid itself", .{});
+            }
             if (fun.is_extern and !pkg.is_std) {
                 if (fun.effects & types.effect("ffi").? == 0) s.diags.err("EFF_EXTERN_NEEDS_FFI", fun.decl.name.span, "an `extern fn` needs `!ffi`", .{});
-                for (fun.params) |p| if (!s.crossesC(p.ty) or p.is_mut) s.diags.err("FFI_TYPE", p.span, "{s} cannot be passed to C; numbers, `bool`, `ptr` and `str` can", .{s.show(p.ty)});
-                if (fun.ret != .unit and (fun.ret == .str or !s.crossesC(fun.ret))) s.diags.err("FFI_TYPE", f.sig_span, "C cannot return {s} here; numbers, `bool` and `ptr` work", .{s.show(fun.ret)});
+                for (fun.params) |p| if (!(s.crossesC(p.ty) or p.ty == .str or s.isNumbers(p.ty)) or p.is_mut) s.diags.err("FFI_TYPE", p.span, "{s} cannot be passed to C; numbers, `bool`, `ptr`, structs of these, `str` and lists of numbers can", .{s.show(p.ty)});
+                if (fun.ret != .unit and !s.crossesC(fun.ret)) s.diags.err("FFI_TYPE", f.sig_span, "C cannot return {s} here; numbers, `bool`, `ptr` and structs of these work", .{s.show(fun.ret)});
             }
             if (pkg.allowed) |ok| if (fun.effects & ~ok != 0) s.diags.err("PKG_EFFECT", fun.decl.name.span, "the package `{s}` may not use {s}; the program's squid.toml limits it", .{ pkg.name, s.showEffects(fun.effects & ~ok) });
             s.fns.items[i] = fun;
@@ -815,8 +818,28 @@ pub const Sema = struct {
         for (s.modules[m].ast.decls) |*d| if (d.kind == .impl_) try s.resolveImpl(m, &d.kind.impl_, d);
     }
 
-    fn crossesC(_: *const Sema, t: Type) bool {
-        return t.isNumber() or t == .bool_ or t == .ptr or t == .str or t == .err;
+    /// What C has too: numbers, `bool`, `ptr`, and structs of nothing else.
+    fn crossesC(s: *const Sema, t: Type) bool {
+        if (t.isNumber() or t == .bool_ or t == .ptr or t == .err) return true;
+        const o = s.adtOf(t) orelse return false;
+        const a = s.adts.items[o.id];
+        if (a.is_enum or o.args.len > 0 or a.fields.len == 0) return false;
+        for (a.fields) |x| if (x.ty == t or !s.crossesC(x.ty)) return false;
+        return true;
+    }
+
+    fn isNumbers(s: *const Sema, t: Type) bool {
+        return switch (s.types.kind(t)) {
+            .vec => |e| e.isNumber(),
+            else => false,
+        };
+    }
+
+    /// Whether C could have something of this name.
+    fn isCName(x: []const u8) bool {
+        if (x.len == 0 or std.ascii.isDigit(x[0])) return false;
+        for (x) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
+        return true;
     }
 
     /// Files `fn Owner.name` under its type. Returns what `self` is.
@@ -960,7 +983,7 @@ pub const Sema = struct {
                 if (bit == bound_ord) return false;
                 if ((seen.getOrPut(s.arena, ty) catch @panic("out of memory")).found_existing) return true;
                 const d = &s.adts.items[a.id];
-                if (bit == bound_show and d.methods.get("show") != null) return true;
+                if (bit == bound_show) if (d.methods.get("show")) |m| if (s.showTypes(m, ty) != null) return true;
                 for (d.fields) |f| if (!s.structural(s.types.subst(f.ty, a.args), bit, seen)) return false;
                 for (d.variants) |v| for (v.payload) |p| if (!s.structural(s.types.subst(p, a.args), bit, seen)) return false;
                 return true;
@@ -989,6 +1012,18 @@ pub const Sema = struct {
     }
 
     // ---- instances
+
+    /// The type arguments with which the `show` that a type declares fits a value of type `ty`. Its own type parameters can be in another order than
+    /// those of the type, and it can be for some of its types only, as in `fn Pair.show(self: Pair(str, i64))`.
+    pub fn showTypes(s: *Sema, show_: u32, ty: Type) ?[]const Type {
+        const f = s.fns.items[show_];
+        if (f.params.len != 1) return null;
+        const slots = s.arena.alloc(Type, f.type_params.len) catch @panic("out of memory");
+        @memset(slots, .hole);
+        s.types.infer(f.params[0].ty, ty, slots);
+        if (std.mem.indexOfScalar(Type, slots, .hole) != null or s.types.subst(f.params[0].ty, slots) != ty) return null;
+        return slots;
+    }
 
     pub fn inst(s: *Sema, fn_: u32, args: []const Type) u32 {
         const key = s.diags.print("{d}:{any}", .{ fn_, args });

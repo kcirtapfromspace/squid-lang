@@ -44,6 +44,7 @@ fn main() -> Result(unit) {
             "g" => print(unicode.graphemes(s).map(|x| bytes.hex(x.bytes())).join("/"))
             "n" => print(bytes.hex(unicode.nfc(s).bytes()) + "/" + bytes.hex(unicode.nfd(s).bytes()))
             "f" => print(bytes.hex(unicode.fold(s).bytes()))
+            "u" => print(bytes.hex(unicode.upper(s).bytes()) + "/" + bytes.hex(unicode.lower(s).bytes()))
             "c" => print(unicode.category(s.code_at(0)))
             _ => {
                 let big = "é🇨🇦界".repeat(75000)
@@ -71,6 +72,19 @@ fn main() -> Result(unit) {
     for c, status, mapping, *_ in rows("CaseFolding"):
         if status in ("C", "F"):
             cases["f" + encoded(chr(int(c, 16)))] = encoded("".join(map(chr, codes(mapping))))
+    # Every character, a thousand at a time. What depends on the neighbors is left out.
+    simple = {}
+    for key, _, _, _, _, _, *rest in rows("UnicodeData"):
+        c = int(key, 16)
+        simple[c] = [chr(int(rest[i], 16)) if rest[i] else chr(c) for i in (6, 7)]
+    for key, low, _, up, *when in rows("SpecialCasing"):
+        if not any(when):
+            simple[int(key, 16)] = ["".join(map(chr, codes(up))), "".join(map(chr, codes(low)))]
+    letters = [c for c in range(1, 0x110000) if c != 10 and not 0xD800 <= c < 0xE000]
+    for i in range(0, len(letters), 1000):
+        part = letters[i : i + 1000]
+        values = [encoded("".join(simple.get(c, (chr(c),) * 2)[k] for c in part)) for k in (0, 1)]
+        cases["u" + encoded("".join(map(chr, part)))] = "/".join(values)
     rng = random.Random(16)
     for _ in range(1000):
         c = chr(rng.randrange(0x110000))

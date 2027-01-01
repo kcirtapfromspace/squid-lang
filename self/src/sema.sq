@@ -848,10 +848,13 @@ fn Sema.resolve_fn(mut self, m: i64, i: i64) !alloc !panic {
     if (f.is_trusted || fun.is_extern) && !pkg.is_trusted {
         self.diags.err("PKG_NOT_TRUSTED", at, "the package `${pkg.name}` uses `${if f.is_trusted { "trusted" } else { "extern" }}`, which the program's squid.toml does not allow; add `trusted = true` to the dependency if you trust it")
     }
+    if let .some(s) = f.symbol {
+        if !is_c_name(s.text) { self.diags.err("FFI_SYMBOL", s.span, "C has no names like this; letters, digits and `_` work") } else if s.text.starts_with("sq_") || s.text.starts_with("sqx_") { self.diags.err("FFI_SYMBOL", s.span, "names that begin with `sq_` belong to Squid itself") }
+    }
     if fun.is_extern && !pkg.is_std {
         if fun.effects & types.FFI == 0 { self.diags.err("EFF_EXTERN_NEEDS_FFI", at, "an `extern fn` needs `!ffi`") }
-        for p in fun.params { if !crosses_c(p.ty) || p.is_mut { self.diags.err("FFI_TYPE", p.span, "${self.show_type(p.ty)} cannot be passed to C; numbers, `bool`, `ptr` and `str` can") } }
-        if fun.ret != types.UNIT && (fun.ret == types.STR || !crosses_c(fun.ret)) { self.diags.err("FFI_TYPE", f.sig_span, "C cannot return ${self.show_type(fun.ret)} here; numbers, `bool` and `ptr` work") }
+        for p in fun.params { if !(self.crosses_c(p.ty) || p.ty == types.STR || self.is_numbers(p.ty)) || p.is_mut { self.diags.err("FFI_TYPE", p.span, "${self.show_type(p.ty)} cannot be passed to C; numbers, `bool`, `ptr`, structs of these, `str` and lists of numbers can") } }
+        if fun.ret != types.UNIT && !self.crosses_c(fun.ret) { self.diags.err("FFI_TYPE", f.sig_span, "C cannot return ${self.show_type(fun.ret)} here; numbers, `bool`, `ptr` and structs of these work") }
     }
     if let .some(ok) = pkg.allowed && fun.effects & ~ok != 0 {
         self.diags.err("PKG_EFFECT", at, "the package `${pkg.name}` may not use ${show_effects(fun.effects & ~ok)}; the program's squid.toml limits it")
@@ -860,7 +863,27 @@ fn Sema.resolve_fn(mut self, m: i64, i: i64) !alloc !panic {
     if f.owner.is_none() && fun.name == "main" && m == self.root { self.main = .some(i) }
 }
 
-fn crosses_c(t: i64) -> bool { types.is_number(t) || t == types.BOOL || t == types.PTR || t == types.STR || t == types.ERR }
+/// What C has too: numbers, `bool`, `ptr`, and structs of nothing else.
+fn Sema.crosses_c(self, t: i64) -> bool {
+    if types.is_number(t) || t == types.BOOL || t == types.PTR || t == types.ERR { return true }
+    let .some(o) = self.adt_of(t) else { return false }
+    let a = self.adts[o.id]
+    if a.is_enum || !o.args.is_empty() || a.fields.is_empty() { return false }
+    for f in a.fields { if f.ty == t || !self.crosses_c(f.ty) { return false } }
+    true
+}
+
+fn Sema.is_numbers(self, t: i64) -> bool { if let .vec(e) = self.types.kind(t) { types.is_number(e) } else { false } }
+
+/// Whether C could have something of this name.
+fn is_c_name(s: str) -> bool {
+    if s.is_empty() || (s.byte(0) >= '0' && s.byte(0) <= '9') { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') { return false }
+    }
+    true
+}
 
 /// Files `fn Owner.name` under its type. Returns what `self` is.
 fn Sema.attach(mut self, m: i64, owner: tree.Name, fun: Fn, args: Vec(i64), id: i64) !alloc -> i64 {
@@ -1005,6 +1028,16 @@ fn Sema.holds(mut self, t: i64, target: i64, mut seen: HashSet(i64)) !alloc -> b
     false
 }
 
+/// The type arguments with which the `show` that a type declares fits a value of type `ty`. Its own type parameters can be in another order than those
+/// of the type, and it can be for some of its types only, as in `fn Pair.show(self: Pair(str, i64))`.
+pub fn Sema.show_types(mut self, show: i64, ty: i64) !alloc -> Option(Vec(i64)) {
+    if self.fns[show].params.len() != 1 { return .none }
+    let slots = Vec.filled(self.fns[show].type_params.len(), types.HOLE)
+    let p = self.fns[show].params[0].ty
+    self.types.infer(p, ty, mut slots)
+    if slots.contains(types.HOLE) || self.types.subst(p, slots) != ty { .none } else { .some(slots) }
+}
+
 /// The number of this function with these type arguments; new ones are checked later.
 pub fn Sema.inst(mut self, func: i64, args: Vec(i64)) !alloc -> i64 {
     let key = InstKey { func, args }
@@ -1054,7 +1087,7 @@ fn Sema.structural(mut self, ty: i64, bit: i64, mut seen: HashSet(i64)) !alloc -
             if seen.contains(ty) { return true }
             seen.insert(ty)
             let d = self.adts[id]
-            if bit == SHOW && d.methods.contains("show") { return true }
+            if bit == SHOW && let .some(m) = d.methods.get("show") && self.show_types(m, ty).is_some() { return true }
             for f in d.fields {
                 let x = self.types.subst(f.ty, args)
                 if !self.structural(x, bit, mut seen) { return false }

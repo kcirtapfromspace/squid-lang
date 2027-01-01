@@ -23,6 +23,8 @@ def program(path):
     err = p.stderr.decode(errors="replace")
     got = p.stdout.decode(errors="replace") + err + (f"exit {p.returncode}\n" if p.returncode else "")
     # C may put a function into its caller, and then the trap does not name it. Ours names all.
+    # It calls no C but the runtime's.
+    if path.stem.startswith("to_c"): return "" if "no machine code of ours" in err else "it was to be refused"
     if got == want: return ""
     if "no machine code of ours" in err: return err.strip()[:300]
     a, b = want.splitlines() + ["(end)"], got.splitlines() + ["(end)"]

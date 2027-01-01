@@ -44,6 +44,8 @@ pub struct Fn {
     body: Option(Block) = .none
     is_trusted: bool = false
     extern_lib: Option(Name) = .none
+    /// `as "name"`: what C calls it, if not the same.
+    symbol: Option(Name) = .none
     sig_span: Span
     /// Where another effect would be written.
     effects_end: i64

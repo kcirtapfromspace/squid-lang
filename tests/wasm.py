@@ -26,8 +26,8 @@ def run(cmd, *, cwd=ROOT, env=None, stdin=None, timeout=180):
 
 def test_run_suite():
     bad = []
-    # There are no threads.
-    files = [p for p in sorted((HERE / "run").glob("*.sq")) if "task.spawn(" not in p.read_text()]
+    # There are no threads and no zlib for pictures and no locks, and a size in C has 32 bits.
+    files = [p for p in sorted((HERE / "run").glob("*.sq")) if "task.spawn(" not in p.read_text() and p.stem not in ("to_c", "to_c_structs", "other_readers", "fold_release")]
 
     def one(path):
         # Native callers do not appear on WebAssembly.

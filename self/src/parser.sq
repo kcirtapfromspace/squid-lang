@@ -297,11 +297,17 @@ fn Parser.function(mut self, start: i64, is_pub: bool, doc: str, wants_body: boo
     if self.is(.bang) { return .err(self.fail("PRS_EFFECT_PLACE", self.here(), "effects go between the parameters and `->`: `fn ${nm.text}(...) !io -> T`")) }
     let sig_span = self.from(start)
     let extern_lib: Option(tree.Name) = .none
+    let symbol: Option(tree.Name) = .none
     if is_extern {
         if !self.word("from") { return .err(self.fail("PRS_EXPECTED", self.here(), "expected `from` and the C library's name, found ${self.describe(self.tok())}")) }
         let _ = self.next()
         let l = self.expect(.string, "the C library's name in quotes")?
         extern_lib = .some(tree.Name { text: self.inside(l), span: self.span(l) })
+        if self.is(.kw_as) {
+            let _ = self.next()
+            let c = self.expect(.string, "the name in C in quotes")?
+            symbol = .some(tree.Name { text: self.inside(c), span: self.span(c) })
+        }
     }
     let contracts: Vec(tree.Contract) = []
     while self.is(.kw_requires) || self.is(.kw_ensures) {
@@ -317,7 +323,7 @@ fn Parser.function(mut self, start: i64, is_pub: bool, doc: str, wants_body: boo
     let body: Option(tree.Block) = if wants_body && !is_extern { .some(self.block()?) } else { .none }
     let f = tree.Fn {
         owner, type_params, params, effects, ret, contracts, proved, body,
-        is_trusted, extern_lib, sig_span, effects_end,
+        is_trusted, extern_lib, symbol, sig_span, effects_end,
     }
     .ok(tree.Decl { span: self.from(start), name: nm, is_pub, doc, kind: .func(f) })
 }

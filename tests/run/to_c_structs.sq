@@ -1,0 +1,19 @@
+// Structs of numbers go to C by value and come back.
+struct Division { quot: i64, rem: i64 }
+/// `struct in_addr`
+struct Address { bytes: u32 }
+
+extern fn lldiv(a: i64, b: i64) !ffi -> Division from "c"
+extern fn inet_addr(text: ptr) !ffi -> u32 from "c"
+extern fn inet_ntoa(a: Address) !ffi -> ptr from "c"
+extern fn inet_makeaddr(net: u32, host: u32) !ffi -> Address from "c"
+extern fn strlen(p: ptr) !ffi -> i64 from "c"
+
+fn main() !alloc !ffi !io {
+    let d = lldiv(-17, 5)
+    print("${d.quot} ${d.rem}")
+    print(lldiv(100, 7))
+    let there = inet_makeaddr(127, 1)
+    print(inet_addr(inet_ntoa(there)) == there.bytes)
+    print(strlen(inet_ntoa(there)))
+}

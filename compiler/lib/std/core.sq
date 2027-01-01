@@ -399,6 +399,18 @@ pub extern fn f64.acos(self: f64) -> f64 from "squid"
 pub extern fn f64.atan(self: f64) -> f64 from "squid"
 /// The angle of the point (x, self).
 pub extern fn f64.atan2(self: f64, x: f64) -> f64 from "squid"
+pub extern fn f64.sinh(self: f64) -> f64 from "squid"
+pub extern fn f64.cosh(self: f64) -> f64 from "squid"
+pub extern fn f64.tanh(self: f64) -> f64 from "squid"
+pub extern fn f64.asinh(self: f64) -> f64 from "squid"
+pub extern fn f64.acosh(self: f64) -> f64 from "squid"
+pub extern fn f64.atanh(self: f64) -> f64 from "squid"
+/// `self.exp() - 1.0`, exact also close to zero.
+pub extern fn f64.exp_m1(self: f64) -> f64 from "squid"
+/// `(1.0 + self).ln()`, exact also close to zero.
+pub extern fn f64.ln_1p(self: f64) -> f64 from "squid"
+/// The cube root.
+pub extern fn f64.cbrt(self: f64) -> f64 from "squid"
 pub fn f64.is_nan(self: f64) -> bool { self != self }
 pub extern fn f64.is_finite(self: f64) -> bool from "squid"
 /// The remainder of the division, with the sign of `self`.
@@ -407,6 +419,10 @@ pub extern fn f64.rem(self: f64, x: f64) -> f64 from "squid"
 pub extern fn f64.to_fixed(self: f64, digits: i64) !alloc -> str from "squid"
 pub extern fn f64.to_bits(self: f64) -> u64 from "squid"
 pub extern fn f64.from_bits(bits: u64) -> f64 from "squid"
+/// The bits of the closest number with 32 bits, as files and other languages keep them.
+pub extern fn f64.to_f32_bits(self: f64) -> u32 from "squid"
+/// The number with 32 bits that has these bits.
+pub extern fn f64.from_f32_bits(bits: u32) -> f64 from "squid"
 
 // ---- Vec
 

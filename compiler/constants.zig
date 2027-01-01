@@ -234,7 +234,7 @@ const Walk = struct {
             },
             .adt => |a| {
                 const d = w.s.adts.items[a.id];
-                if (d.methods.get("show")) |m| return w.function(w.s.inst(m, a.args));
+                if (d.methods.get("show")) |m| if (w.s.showTypes(m, t)) |types_| return w.function(w.s.inst(m, types_));
                 for (d.fields) |f| w.show(w.s.types.subst(f.ty, a.args));
                 for (d.variants) |v| for (v.payload) |p| w.show(w.s.types.subst(p, a.args));
             },

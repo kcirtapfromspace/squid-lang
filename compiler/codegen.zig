@@ -86,6 +86,9 @@ const Gen = struct {
     libs: std.StringArrayHashMapUnmanaged(void) = .empty,
     /// The program calls C that is not ours, or can start other programs, which C says with `!proc` in its own signature: for `may`.
     foreign: bool = false,
+    /// The names of C's functions here, by signature, and how many a symbol has.
+    foreigns: std.StringHashMapUnmanaged([]const u8) = .empty,
+    symbols: std.StringHashMapUnmanaged(u32) = .empty,
     spawns: bool = false,
     /// The calls of `std/limits` that are in the program, as bits of `sq_may`.
     narrows: u32 = 0,
@@ -217,7 +220,7 @@ const Gen = struct {
 
     /// Whether a function gets it as a pointer.
     fn byPointer(g: *Gen, t: Type) bool {
-        return g.wide(t) and g.s.sizeOf(t).bytes > 64;
+        return g.s.sizeOf(t).bytes > 64;
     }
 
     /// The C type of a parameter.
@@ -270,6 +273,18 @@ const Gen = struct {
 
     fn once(g: *Gen, name: []const u8) bool {
         return !(g.helpers.getOrPut(g.a, name) catch oom()).found_existing;
+    }
+
+    /// A symbol of C has one type there. Each signature that it has in Squid gets a name of its own.
+    fn foreignName(g: *Gen, symbol_: []const u8, ret: []const u8, params: []const u8) []const u8 {
+        const key = g.fmt("{s} {s}({s})", .{ ret, symbol_, params });
+        if (g.foreigns.get(key)) |name| return name;
+        const n = (g.symbols.get(symbol_) orelse 0) + 1;
+        g.symbols.put(g.a, symbol_, n) catch oom();
+        const name = if (n == 1) g.fmt("x_{s}", .{symbol_}) else g.fmt("xf{d}_{s}", .{ n, symbol_ });
+        g.foreigns.put(g.a, key, name) catch oom();
+        g.put(&g.protos, "extern {s} {s}({s}) __asm__(SQ_SYMBOL({s}));\n", .{ ret, name, params, symbol_ });
+        return name;
     }
 
     /// `struct B12 { header, value }`, and how to free one. What is in it may hold the type that is being
@@ -456,8 +471,8 @@ const Gen = struct {
             .adt => |a| {
                 const d = g.s.adts.items[a.id];
                 g.inlineDesc(t, &b);
-                if (d.methods.get("show")) |m| if (g.s.fns.items[m].params.len == 1 and g.s.fns.items[m].ret == .str and !g.s.fns.items[m].params[0].is_mut) {
-                    const f = g.function(g.s.inst(m, a.args));
+                if (d.methods.get("show")) |m| if (g.s.showTypes(m, t)) |types_| if (g.s.fns.items[m].params.len == 1 and g.s.fns.items[m].ret == .str and !g.s.fns.items[m].params[0].is_mut) {
+                    const f = g.function(g.s.inst(m, types_));
                     g.put(&g.protos, "static SqStr show_T{d}(const void *);\n", .{id});
                     g.put(&g.bodies, "static SqStr show_T{d}(const void *p) {{ return {s}({s}(const {s} *)p); }}\n", .{ id, f, if (g.byPointer(t)) "" else "*", c });
                     g.put(&b, ".show = show_T{d}, ", .{id});
@@ -874,14 +889,14 @@ const Gen = struct {
                 const src = s.diags.files.items[t.decl.span.file].source[t.decl.span.start..t.decl.span.end];
                 g.put(&table, "    {{{s}, {s}, run_{d}, {s}}},\n", .{ g.cString(t.title), g.cString(g.fmt("{s}:{d}", .{ s.diags.files.items[t.decl.span.file].path, p.line })), i, if (b.params.len == 0) "0" else g.cString(src) });
             }
-            g.put(&main, "static const SqTest tests[] = {{\n{s}    {{0, 0, 0}},\n}};\n\nint main(int argc, char **argv) {{\n    sq_start(argc, argv);\n    init_constants();\n    return sq_run_tests(tests, (int)(sizeof tests / sizeof *tests) - 1);\n}}\n", .{table.items});
+            g.put(&main, "static const SqTest tests[] = {{\n{s}    {{0, 0, 0}},\n}};\n\nint main(int argc, char **argv) {{\n    sq_start(argc, argv);\n    sq_init_constants();\n    return sq_run_tests(tests, (int)(sizeof tests / sizeof *tests) - 1);\n}}\n", .{table.items});
         } else if (o.target == .web) {
             g.webProgram(&main);
         } else {
             const id = s.inst(s.main.?, &.{});
             const name = g.function(id);
             const ret = s.fns.items[s.main.?].ret;
-            g.put(&main, "int main(int argc, char **argv) {{\n{s}    sq_start(argc, argv);\n    init_constants();\n    sq_leaks_from_here();\n", .{if (o.target == .native) "    sq_confine();\n" else ""});
+            g.put(&main, "int main(int argc, char **argv) {{\n{s}    sq_start(argc, argv);\n    sq_init_constants();\n    sq_leaks_from_here();\n", .{if (o.target == .native) "    sq_confine();\n" else ""});
             if (ret == .i64) {
                 g.put(&main, "    int64_t r = {s}();\n    return sq_finish(r >= 0 && r <= 255 ? (int)r : 255);\n", .{name});
             } else if (s.adtOf(ret)) |a| {
@@ -912,8 +927,8 @@ const Gen = struct {
             }
             g.drain();
         }
-        g.put(&g.protos, "static void init_constants(void);\n", .{});
-        g.put(&g.bodies, "static void init_constants(void) {{\n{s}}}\n\n{s}", .{ init.items, main.items });
+        g.put(&g.protos, "static void sq_init_constants(void);\n", .{});
+        g.put(&g.bodies, "static void sq_init_constants(void) {{\n{s}}}\n\n{s}", .{ init.items, main.items });
     }
 
     /// What the kernel lets the program do, for runtime/confine.c: what `main` says. `!proc` also stands for signals and for leaving early,
@@ -959,7 +974,7 @@ const Gen = struct {
             \\__attribute__((export_name("sq_web_init"))) void sq_web_init(void) {
             \\    setvbuf(stdout, 0, _IOLBF, 1024); // It is no terminal, but its lines are wanted as they come.
             \\    sq_start(0, 0);
-            \\    init_constants();
+            \\    sq_init_constants();
             \\}
             \\__attribute__((export_name("sq_web_alloc"))) uint32_t sq_web_alloc(uint32_t n) {
             \\    return (uint32_t)(uintptr_t)sq_alloc(n ? n : 1);
@@ -2850,7 +2865,6 @@ const Fun = struct {
         if (info.module == 0 and std.mem.eql(u8, info.full_name, "Vec.fold") and args[2].node.kind == .lambda and g.managed(n.ty)) fold: {
             const b = args[2].node.kind.lambda;
             const total = takesFirst(b) orelse break :fold;
-            if (g.byPointer(n.ty) or g.byPointer(in.args[0])) break :fold;
             // The total is the closure's own, so a map or a list grows in place.
             var xs = f.steady(args[0].node, f.expr(args[0].node), &.{ args[1].node, args[2].node });
             if (!xs.cheap) xs = f.alias(xs);
@@ -2872,7 +2886,12 @@ const Fun = struct {
             const i = f.temp();
             f.line("int64_t {s} = sq_vec_len({s});", .{ len, xs.code });
             f.line("{s} *{s} = sq_vec_data({s});", .{ e, data, xs.code });
-            f.line("for (int64_t {s} = 0; {s} < {s}; {s}++) {s} = (({s} (*)(SqEnv *, {s}, {s})){s}.fn)({s}.env, {s}, {s}[{s}]);", .{ i, i, len, i, all, c, c, e, step.code, step.code, all, data, i });
+            // Large ones go by address, and the closure takes the total out of its place.
+            const pt = g.paramType(n.ty, false);
+            const pe = g.paramType(in.args[0], false);
+            const at = if (g.byPointer(n.ty)) "&" else "";
+            const of = if (g.byPointer(in.args[0])) "&" else "";
+            f.line("for (int64_t {s} = 0; {s} < {s}; {s}++) {s} = (({s} (*)(SqEnv *, {s}, {s})){s}.fn)({s}.env, {s}{s}, {s}{s}[{s}]);", .{ i, i, len, i, all, c, pt, pe, step.code, step.code, at, all, of, data, i });
             f.own(all, n.ty);
             return .{ .code = all, .ty = n.ty, .owned = true, .cheap = true };
         }
@@ -2890,8 +2909,8 @@ const Fun = struct {
         const g = f.g;
         const lib = info.f.extern_lib.?.text;
         var out: Buf = .empty;
-        if (!std.mem.startsWith(u8, lib, "squid")) {
-            // Plain C: text goes as a pointer and a length.
+        if (!std.mem.eql(u8, lib, "squid") and !std.mem.startsWith(u8, lib, "squid:")) {
+            // Plain C: text and lists go as a pointer and a length.
             g.foreign = true;
             if (info.effects & types.effect("proc").? != 0) g.spawns = true;
             if (!std.mem.eql(u8, lib, "c") and lib.len > 0) g.libs.put(g.a, lib, {}) catch oom();
@@ -2906,13 +2925,17 @@ const Fun = struct {
                     const v = f.alias(plain(.str, code));
                     g.put(&ps, "const char *, int64_t", .{});
                     g.put(&out, "{s}.ptr, {s}.len", .{ v.code, v.code });
+                } else if (g.s.types.kind(a.node.ty) == .vec) {
+                    const v = f.alias(plain(a.node.ty, code));
+                    g.put(&ps, "const {s} *, int64_t", .{g.cType(g.s.types.kind(a.node.ty).vec)});
+                    g.put(&out, "sq_vec_data({s}), sq_vec_len({s})", .{ v.code, v.code });
                 } else {
                     g.put(&ps, "{s}", .{g.cType(a.node.ty)});
-                    g.put(&out, "{s}", .{code});
+                    g.put(&out, "{s}{s}", .{ if (g.byPointer(a.node.ty)) "*" else "", code });
                 }
             }
-            if (g.once(g.fmt("extern {s}", .{info.name}))) g.put(&g.protos, "extern {s} x_{s}({s}) __asm__(SQ_SYMBOL({s}));\n", .{ g.retType(n.ty), info.name, if (ps.items.len == 0) "void" else ps.items, info.name });
-            return f.result(n, g.fmt("x_{s}({s})", .{ info.name, out.items }));
+            const name = g.foreignName(if (info.f.symbol) |x| x.text else info.name, g.retType(n.ty), if (ps.items.len == 0) "void" else ps.items);
+            return f.result(n, g.fmt("{s}({s})", .{ name, out.items }));
         }
         if (std.mem.indexOf(u8, lib, ":spawn") != null) g.spawns = true;
         if (std.mem.eql(u8, lib, "squid:files")) g.narrows |= 256;

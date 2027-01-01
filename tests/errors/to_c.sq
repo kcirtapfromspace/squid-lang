@@ -1,0 +1,31 @@
+struct Named { name: str, n: i64 }
+struct Holder(T) { x: T }
+enum Way { up, down }
+
+extern fn a(xs: Vec(str)) !ffi from "c" //~ FFI_TYPE
+extern fn b(xs: Vec(Vec(i64))) !ffi from "c" //~ FFI_TYPE
+extern fn c(x: Named) !ffi from "c" //~ FFI_TYPE
+extern fn d(x: Holder(i64)) !ffi from "c" //~ FFI_TYPE
+extern fn e(x: Way) !ffi from "c" //~ FFI_TYPE
+extern fn f(mut xs: Vec(i64)) !ffi from "c" //~ FFI_TYPE
+extern fn g() !ffi -> Vec(u8) from "c" //~ FFI_TYPE
+extern fn h() !ffi -> Named from "c" //~ FFI_TYPE
+extern fn i() !ffi from "c" as "two words" //~ FFI_SYMBOL
+extern fn j() !ffi from "c" as "" //~ FFI_SYMBOL
+extern fn k() !ffi from "c" as "sq_init_constants" //~ FFI_SYMBOL
+
+fn main() !alloc !ffi {
+    a([])
+    b([])
+    c(Named { name: "", n: 1 })
+    d(Holder { x: 1 })
+    e(.up)
+    e(.down)
+    let xs = [1]
+    f(mut xs)
+    let _ = g()
+    let _ = h()
+    i()
+    j()
+    k()
+}

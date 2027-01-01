@@ -285,8 +285,8 @@ fn Walk.show_of(mut self, mut s: sema.Sema, ty: i64) !alloc !panic {
         }
         .adt(id, args) => {
             let d = s.adts[id]
-            if let .some(m) = d.methods.get("show") {
-                self.function(mut s, s.inst(m, args))
+            if let .some(m) = d.methods.get("show") && let .some(types_) = s.show_types(m, ty) {
+                self.function(mut s, s.inst(m, types_))
                 return
             }
             for f in d.fields { self.show_of(mut s, s.types.subst(f.ty, args)) }

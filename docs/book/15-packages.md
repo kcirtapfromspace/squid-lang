@@ -171,6 +171,39 @@ fn main() !io { print(distance(-7)) }
 7
 ```
 
+Text goes to C as two arguments, where it begins and how many bytes there are, and nothing marks its end. A list
+of numbers does the same with the number of its elements. A struct with nothing in it but numbers, `bool`, `ptr` and
+other such structs is the same struct in C, and can also be what a function gives back.
+
+```squid
+struct Division { quot: i64, rem: i64 }
+
+extern fn lldiv(a: i64, b: i64) !ffi -> Division from "c"
+extern fn calloc(count: i64, size: i64) !ffi -> ptr from "c"
+extern fn put(to: ptr, bytes: Vec(u8)) !ffi -> ptr from "c" as "memcpy"
+extern fn number(text: ptr, end: i64, base: i32) !ffi -> i64 from "c" as "strtoll"
+extern fn free(p: ptr) !ffi from "c"
+
+fn main() !alloc !ffi !io {
+    print(lldiv(47, 10))
+    let digits = calloc(16, 1)
+    let _ = put(digits, "250".bytes())
+    print(number(digits, 0, 10))
+    free(digits)
+}
+```
+
+```output
+Division { quot: 4, rem: 7 }
+250
+```
+
+`as` gives the name in C when you want another one in Squid. Two functions may name the same symbol with different
+arguments. The list belongs to Squid and C may only read it, during the call. `size_t` and `long` of C are `i64`
+here, on every machine that Squid builds for except WebAssembly, where they have 32 bits.
+
+On a Mac, `from "CoreGraphics.framework"` links a framework.
+
 On a `trusted fn` the compiler takes your word for the effects. Here the caller sees a function with no
 effects, though the body calls C. A dependency that contains either kind of declaration needs permission
 in the program's `squid.toml`, even if the program never calls that function.

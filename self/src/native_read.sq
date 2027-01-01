@@ -370,7 +370,7 @@ const WORDS = [
     "SQ_DEF", "SQ_MINE", "SQ_ENTRY", "SQ_BY_VALUE", "SQ_UNUSED", "__asm__", "SQ_SYMBOL",
     "if", "else", "for", "switch", "case", "break", "continue", "return", "goto",
     "sizeof", "offsetof", "SQ_UNLIKELY", "__builtin_unreachable", "memset", "sqx_Vec_push",
-    "void", "main", "init_constants", "sq_trace_names", "sq_may", "sq_limits", "SQ_WHOLE", "SQ_NAMELESS", "?"
+    "void", "main", "sq_init_constants", "sq_trace_names", "sq_may", "sq_limits", "SQ_WHOLE", "SQ_NAMELESS", "?"
 ]
 const W_STRUCT = 256
 const W_UNION = 257

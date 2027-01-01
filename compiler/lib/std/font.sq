@@ -9,7 +9,7 @@
 ///     }
 ///
 /// Reads up to 32 MiB, Unicode cmap 4 and 12, and horizontal pair advances.
-/// Uses the default variable instance. No shaping, hinting, CFF or point-attached composites.
+/// A variable font has its default look until `at` moves it. No shaping, hinting, CFF or point-attached composites.
 
 //! OpenType with quadratic outlines.
 import "std/bytes"
@@ -26,9 +26,25 @@ fn bad() -> FontError { FontError { message: "invalid or unsupported TrueType fo
 /// A face with horizontal metrics in font units.
 pub struct Face {
     units: i64, ascent: i64, descent: i64
+    _gap: i64
     _names: Vec(u8), _gpos: Vec(u8), _lookups: Vec(Vec(i64))
     _count: i64, _metrics: i64, _cmap: Vec(u8), _hmtx: Vec(u8)
     _offsets: Vec(i64), _glyf: Vec(u8), _pairs: HashMap(i64, i64)
+    _fvar: Vec(u8), _avar: Vec(u8), _gvar: Vec(u8), _hvar: Vec(u8)
+    // What `at` was told for each axis, where that is, from -1 to 1, and how much each region of HVAR counts there. Empty at the default.
+    _told: Vec(f64) = [], _place: Vec(f64) = [], _regions: Vec(f64) = []
+    // How wide each glyph is there, for fonts that do not have HVAR.
+    _wide: Vec(f64) = []
+}
+/// What can be varied in a font: `wght` is weight, `wdth` width, `opsz` the size it is made for, `slnt` slant.
+pub struct Axis {
+    tag: str
+    /// The least value.
+    low: f64
+    /// Where the font is unless it is moved.
+    usual: f64
+    /// The greatest value.
+    high: f64
 }
 fn u(b: Vec(u8), i: i64) -> Option(i64) { .some(bytes.read_u16_be(b, i)?.to_i64()) }
 fn signed(x: i64) -> i64 { if x >= 32768 { x - 65536 } else { x } }
@@ -294,7 +310,8 @@ fn load(data: Vec(u8), index: i64) !alloc -> Option(Face) {
     let gpos = tables.get("GPOS") ?? []
     .some(Face {
         _names: tables.get("name") ?? [], _gpos: gpos, _lookups: positioning(gpos) ?? [],
-        units, ascent: signed(u(hhea, 4)?), descent: signed(u(hhea, 6)?),
+        units, ascent: signed(u(hhea, 4)?), descent: signed(u(hhea, 6)?), _gap: signed(u(hhea, 8)?),
+        _fvar: tables.get("fvar") ?? [], _avar: tables.get("avar") ?? [], _gvar: tables.get("gvar") ?? [], _hvar: tables.get("HVAR") ?? [],
         _count: count, _metrics: metrics, _cmap: cmap(tables.get("cmap")?)?, _hmtx: hmtx,
         _offsets: offsets, _glyf: glyf, _pairs: kerning(tables.get("kern") ?? [])?
     })
@@ -313,10 +330,359 @@ pub fn Face.glyph(self: Face, code: u32) -> Result(i64, FontError) {
     .ok(g)
 }
 
+// ---- variable fonts
+
+fn fixed(b: Vec(u8), i: i64) -> Option(f64) { .some((signed(u(b, i)?) * 65536 + u(b, i + 2)?).to_f64() / 65536.0) }
+fn fraction(b: Vec(u8), i: i64) -> Option(f64) { .some(signed(u(b, i)?).to_f64() / 16384.0) }
+
+fn axes(b: Vec(u8)) !alloc -> Option(Vec(Axis)) {
+    let out: Vec(Axis) = []
+    let from = u(b, 4)?
+    let size = u(b, 10)?
+    let count = u(b, 8)?
+    if count > 64 { return .none }
+    for i in 0..count {
+        let p = from + i * size
+        let a = Axis { tag: str.from_utf8(part(b, p, 4)?)?, low: fixed(b, p + 4)?, usual: fixed(b, p + 8)?, high: fixed(b, p + 12)? }
+        if a.low > a.usual || a.usual > a.high { return .none }
+        out.push(a)
+    }
+    .some(out)
+}
+
+/// The axes of a variable font, none for others.
+pub fn Face.axes(self: Face) !alloc -> Vec(Axis) { axes(self._fvar) ?? [] }
+
+// avar bends an axis: straight lines between the points that it names.
+fn bend(b: Vec(u8), axis: i64, x: f64) -> Option(f64) {
+    if axis >= u(b, 6)? { return .none }
+    let p = 8
+    for _i in 0..axis { p += 2 + 4 * u(b, p)? }
+    let n = u(b, p)?
+    for i in 1..n {
+        let to = fraction(b, p + 2 + 4 * i)?
+        if x > to { continue }
+        let from = fraction(b, p + 4 * i - 2)?
+        let low = fraction(b, p + 4 * i)?
+        let high = fraction(b, p + 4 + 4 * i)?
+        return .some(if to > from { low + (high - low) * (x - from) / (to - from) } else { high })
+    }
+    .none
+}
+
+fn step(x: f64) -> f64 { (x * 16384.0).round() / 16384.0 }
+
+// The second version of avar lets the axes move each other.
+fn pull(b: Vec(u8), place: Vec(f64)) !alloc -> Option(Vec(f64)) {
+    if u(b, 0)? < 2 { return .none }
+    let p = 8
+    for _i in 0..u(b, 6)? { p += 2 + 4 * u(b, p)? }
+    let map = long(b, p)?
+    let store = long(b, p + 4)?
+    if store == 0 { return .none }
+    let counts = regions(b, store, place)?
+    let out: Vec(f64) = []
+    for i, x in place { out.push(clamp(x + (varied(b, store, map, i, counts) ?? 0.0).round() / 16384.0, -1.0, 1.0)) }
+    .some(out)
+}
+
+// How much something counts that is strongest at `peak` and gone at `low` and `high`.
+fn weigh(at: f64, low: f64, peak: f64, high: f64) -> f64 {
+    if peak == 0.0 || at == peak || low > peak || peak > high || (low < 0.0 && high > 0.0) { return 1.0 }
+    if at <= low || at >= high { return 0.0 }
+    if at < peak { (at - low) / (peak - low) } else { (high - at) / (high - peak) }
+}
+
+// How much each region of a store of variations counts at this place.
+fn regions(b: Vec(u8), store: i64, place: Vec(f64)) !alloc -> Option(Vec(f64)) {
+    let list = store + long(b, store + 2)?
+    let n = u(b, list)?
+    if n != place.len() { return .none }
+    let out: Vec(f64) = []
+    for r in 0..u(b, list + 2)? {
+        let k = 1.0
+        for a in 0..n {
+            let p = list + 4 + (r * n + a) * 6
+            k *= weigh(place[a], fraction(b, p)?, fraction(b, p + 2)?, fraction(b, p + 4)?)
+        }
+        out.push(k)
+    }
+    .some(out)
+}
+
+/// The same face somewhere else on one of its axes: `face.at("wght", 700.0)` is bold, and `.at("wdth", 80.0)` after it narrow
+/// as well. A value beyond the axis is the one at its end, and an axis that the font does not have changes nothing.
+pub fn Face.at(self: Face, tag: str, value: f64) !alloc -> Face {
+    let axes = self.axes()
+    let .some(which) = axes.map(|a| a.tag).index_of(tag) else { return self }
+    // Not a number.
+    if value != value { return self }
+    let out = self
+    if out._told.is_empty() { out._told = axes.map(|a| a.usual) }
+    out._told[which] = value
+    out._place = []
+    out._regions = []
+    out._wide = []
+    let moved = false
+    for i, a in axes {
+        let v = clamp(out._told[i], a.low, a.high)
+        let x = if v < a.usual { (v - a.usual) / (a.usual - a.low) } else if v > a.usual { (v - a.usual) / (a.high - a.usual) } else { 0.0 }
+        // Places are steps of 1/16384, before and after.
+        x = step(x)
+        out._place.push(step(bend(self._avar, i, x) ?? x))
+    }
+    out._place = pull(self._avar, out._place) ?? out._place
+    for x in out._place { moved = moved || x != 0.0 }
+    if !moved {
+        out._place = []
+        return out
+    }
+    if self._hvar.is_empty() {
+        for g in 0..self._count {
+            let usual = u(self._hmtx, 4 * min(g, self._metrics - 1)) ?? 0
+            out._wide.push(if let .some(e) = out._edges(g, 0) { e[1] - e[0] } else { usual.to_f64() })
+        }
+    } else { out._regions = regions(self._hvar, long(self._hvar, 4) ?? 0, out._place) ?? [] }
+    out
+}
+
+fn Input.points(mut self: Input) !alloc -> Option(Vec(i64)) {
+    let count = self.take(false)?
+    if count >= 128 { count = (count - 128) * 256 + self.take(false)? }
+    let out: Vec(i64) = []
+    let at = 0
+    while out.len() < count {
+        let run = self.take(false)?
+        for _i in 0..run % 128 + 1 {
+            at += self.take(run >= 128)?
+            out.push(at)
+        }
+    }
+    if out.len() == count { .some(out) } else { .none }
+}
+
+fn Input.shifts(mut self: Input, n: i64) !alloc -> Option(Vec(f64)) {
+    let out: Vec(f64) = []
+    while out.len() < n {
+        let run = self.take(false)?
+        for _i in 0..run % 64 + 1 { out.push(if run >= 128 { 0.0 } else { self.offset(run >= 64)? }) }
+    }
+    if out.len() == n { .some(out) } else { .none }
+}
+
+// Between two points that move, one that was between them stays there in proportion, and one that was outside moves with the nearer.
+fn follow(v: f64, a: f64, b: f64, da: f64, db: f64) -> f64 {
+    if a == b { return if da == db { da } else { 0.0 } }
+    if a > b { return follow(v, b, a, db, da) }
+    if v <= a { da } else if v >= b { db } else { da + (db - da) * (v - a) / (b - a) }
+}
+
+fn fill(mut d: Vec(f64), told: Vec(bool), was: Vec(f64), ends: Vec(i64)) !alloc {
+    let start = 0
+    for end in ends {
+        let first = -1
+        let i = start
+        while i < end && first < 0 {
+            if told[i] { first = i }
+            i += 1
+        }
+        if first >= 0 {
+            // Once around, from one that is told to the next.
+            let a = first
+            while true {
+                let b = a + 1
+                if b == end { b = start }
+                while !told[b] {
+                    b += 1
+                    if b == end { b = start }
+                }
+                let k = a + 1
+                if k == end { k = start }
+                while k != b {
+                    d[k] = follow(was[k], was[a], was[b], d[a], d[b])
+                    k += 1
+                    if k == end { k = start }
+                }
+                a = b
+                if a == first { break }
+            }
+        }
+        start = end
+    }
+}
+
+struct Shifts { x: Vec(f64), y: Vec(f64) }
+
+// How far the points of a glyph move, and after them the four that stand for its edges. `ends` are those of its
+// contours; without any, points do not take others with them.
+fn Face._shifts(self: Face, g: i64, xs: Vec(f64), ys: Vec(f64), ends: Vec(i64)) !alloc -> Option(Shifts) {
+    let total = xs.len() + 4
+    let out = Shifts { x: Vec.filled(total, 0.0), y: Vec.filled(total, 0.0) }
+    let b = self._gvar
+    let n = self._place.len()
+    if b.is_empty() || n == 0 || g >= u(b, 12)? { return .some(out) }
+    if u(b, 4)? != n { return .none }
+    let wide = u(b, 14)? % 2 == 1
+    let from = if wide { long(b, 20 + 4 * g)? } else { 2 * u(b, 20 + 2 * g)? }
+    let to = if wide { long(b, 24 + 4 * g)? } else { 2 * u(b, 22 + 2 * g)? }
+    if from >= to { return .some(out) }
+    let base = long(b, 16)? + from
+    let head = u(b, base)?
+    let data = Input { b, i: base + u(b, base + 2)?, end: long(b, 16)? + to }
+    let common: Vec(i64) = if head >= 32768 { data.points()? } else { [] }
+    let p = base + 4
+    for _i in 0..head % 4096 {
+        let size = u(b, p)?
+        let index = u(b, p + 2)?
+        p += 4
+        let peaks = long(b, 8)? + index % 4096 * 2 * n
+        if (index & 0x8000) != 0 {
+            peaks = p
+            p += 2 * n
+        }
+        let within = (index & 0x4000) != 0
+        let k = 1.0
+        for a in 0..n {
+            let peak = fraction(b, peaks + 2 * a)?
+            let low = if within { fraction(b, p + 2 * a)? } else { min(peak, 0.0) }
+            let high = if within { fraction(b, p + 2 * (n + a))? } else { max(peak, 0.0) }
+            k *= weigh(self._place[a], low, peak, high)
+        }
+        if within { p += 4 * n }
+        let r = Input { b, i: data.i, end: min(data.i + size, data.end) }
+        data.i += size
+        if k == 0.0 { continue }
+        let which = if (index & 0x2000) != 0 { r.points()? } else { common }
+        let dx = r.shifts(if which.is_empty() { total } else { which.len() })?
+        let dy = r.shifts(dx.len())?
+        if !which.is_empty() {
+            let told = Vec.filled(total, false)
+            let ax = Vec.filled(total, 0.0)
+            let ay = Vec.filled(total, 0.0)
+            for i, w in which {
+                if w >= total { continue }
+                told[w] = true
+                // A point can be named twice.
+                ax[w] += dx[i]
+                ay[w] += dy[i]
+            }
+            fill(mut ax, told, xs, ends)
+            fill(mut ay, told, ys, ends)
+            dx = ax
+            dy = ay
+        }
+        for i in 0..total {
+            out.x[i] += k * dx[i]
+            out.y[i] += k * dy[i]
+        }
+    }
+    .some(out)
+}
+
+// The sum that a store of variations has for `item`, through `map` if there is one. `counts` says how much each region counts.
+fn varied(b: Vec(u8), store: i64, map: i64, item: i64, counts: Vec(f64)) -> Option(f64) {
+    let outer = 0
+    let inner = item
+    if map != 0 {
+        let long_count = b.get(map)? == 1
+        let kind = b.get(map + 1)?.to_i64()
+        let count = if long_count { long(b, map + 2)? } else { u(b, map + 2)? }
+        let size = kind / 16 % 4 + 1
+        let at = map + (if long_count { 6 } else { 4 }) + min(item, count - 1) * size
+        let x = 0
+        for i in 0..size { x = x * 256 + b.get(at + i)?.to_i64() }
+        let bits = kind % 16 + 1
+        outer = x >> bits
+        inner = x & ((1 << bits) - 1)
+    }
+    // Neither is a row: nothing varies.
+    if outer == 0xffff && inner == 0xffff { return .some(0.0) }
+    if outer >= u(b, store + 6)? { return .none }
+    let p = store + long(b, store + 8 + 4 * outer)?
+    let words = u(b, p + 2)?
+    let columns = u(b, p + 4)?
+    let large = if words >= 32768 { 2 } else { 1 }
+    words = words % 32768
+    if inner >= u(b, p)? || words > columns { return .none }
+    let at = p + 6 + 2 * columns + inner * (columns + words) * large
+    let sum = 0.0
+    for c in 0..columns {
+        let size = if c < words { 2 * large } else { large }
+        let d = if size == 4 { signed(u(b, at)?) * 65536 + u(b, at + 2)? } else if size == 2 { signed(u(b, at)?) } else {
+            let x = b.get(at)?.to_i64()
+            if x >= 128 { x - 256 } else { x }
+        }
+        at += size
+        sum += d.to_f64() * counts.get(u(b, p + 6 + 2 * c)?)?
+    }
+    .some(sum)
+}
+
+// Where the left and the right edge of a glyph are at this place, in the coordinates of its outline.
+fn Face._edges(self: Face, g: i64, depth: i64) !alloc -> Option([f64; 2]) {
+    let start = self._offsets.get(g)?
+    let filled = self._offsets.get(g + 1)? > start
+    let n = 0
+    if filled {
+        n = signed(u(self._glyf, start)?)
+        if n < 0 {
+            // It can have the edges of one that it is made of.
+            let from = self._lender(g)?
+            if from >= 0 { return if depth < 16 { self._edges(from, depth + 1) } else { .none } }
+        }
+        n = if self._place.is_empty() { 0 } else if n > 0 { u(self._glyf, start + 8 + 2 * n)? + 1 } else if n < 0 { self._parts(g)? } else { 0 }
+    }
+    let wide = u(self._hmtx, 4 * min(g, self._metrics - 1))?.to_f64()
+    // What the outline has to the left of the edge. A font that does not say so has none.
+    let space = if g < self._metrics { u(self._hmtx, 4 * g + 2) } else { u(self._hmtx, 4 * self._metrics + 2 * (g - self._metrics)) }
+    let left = 0.0
+    if filled { if let .some(x) = space { left = (signed(u(self._glyf, start + 2)?) - signed(x)).to_f64() } }
+    if self._place.is_empty() { return .some([left, left + wide]) }
+    let none = Vec.filled(n, 0.0)
+    let s = self._shifts(g, none, none, [])?
+    .some([left + s.x[n], left + wide + s.x[n + 1]])
+}
+
+// The last glyph among those that `g` is made of whose edges are also its own, or -1.
+fn Face._lender(self: Face, g: i64) -> Option(i64) {
+    let i = self._offsets.get(g)? + 10
+    let out = -1
+    while true {
+        let f = u(self._glyf, i)?
+        if (f & 512) != 0 { out = u(self._glyf, i + 2)? }
+        if (f & 32) == 0 { return .some(out) }
+        i += part_size(f)
+    }
+}
+
+// How long the entry of a part is, by its flags.
+fn part_size(f: i64) -> i64 { 4 + (if f % 2 == 1 { 4 } else { 2 }) + (if (f & 8) != 0 { 2 } else if (f & 64) != 0 { 4 } else if (f & 128) != 0 { 8 } else { 0 }) }
+
+// How many others a glyph is made of.
+fn Face._parts(self: Face, g: i64) -> Option(i64) {
+    let i = self._offsets.get(g)? + 10
+    let n = 1
+    while true {
+        let f = u(self._glyf, i)?
+        if (f & 32) == 0 { return .some(n) }
+        i += part_size(f)
+        n += 1
+    }
+}
+
+/// Space between two lines besides ascent and descent.
+pub fn Face.gap(self: Face) -> i64 { self._gap }
+
 /// Horizontal advance of a glyph in font units.
 pub fn Face.advance(self: Face, g: i64) -> Result(i64, FontError) {
     if g < 0 || g >= self._count { return .err(bad()) }
-    u(self._hmtx, 4 * min(g, self._metrics - 1)).ok_or(bad())
+    let usual = u(self._hmtx, 4 * min(g, self._metrics - 1)).ok_or(bad())?
+    if self._place.is_empty() { return .ok(usual) }
+    let wide = if self._hvar.is_empty() { self._wide.get(g) ?? usual.to_f64() } else {
+        let b = self._hvar
+        usual.to_f64() + (varied(b, long(b, 4) ?? 0, long(b, 8) ?? 0, g, self._regions) ?? 0.0)
+    }
+    .ok(clamp(wide.round(), 0.0, 1000000.0).to_i64())
 }
 
 /// Horizontal adjustment between glyphs, zero if absent.
@@ -384,7 +750,7 @@ fn Input.axis(mut self: Input, flags: Vec(i64), mask: i64) !alloc -> Option(Vec(
 struct Outline { commands: Vec(svg.Command) = [], left: i64 = 65536 }
 fn middle(p: svg.Point, q: svg.Point) -> svg.Point { svg.Point { x: (p.x + q.x) / 2.0, y: (p.y + q.y) / 2.0 } }
 
-fn Outline.simple(mut self: Outline, mut r: Input, n: i64, m: svg.Matrix) !alloc -> Option(bool) {
+fn Outline.simple(mut self: Outline, mut r: Input, n: i64, m: svg.Matrix, f: Face, g: i64) !alloc -> Option(bool) {
     let ends: Vec(i64) = []
     let count = 0
     for _i in 0..n {
@@ -405,6 +771,13 @@ fn Outline.simple(mut self: Outline, mut r: Input, n: i64, m: svg.Matrix) !alloc
     }
     let xs = r.axis(flags, 2)?
     let ys = r.axis(flags, 4)?
+    if !f._place.is_empty() {
+        let s = f._shifts(g, xs, ys, ends)?
+        for i in 0..count {
+            xs[i] += s.x[i]
+            ys[i] += s.y[i]
+        }
+    }
     let start = 0
     for end in ends {
         let last = m.apply(svg.Point { x: xs[end - 1], y: ys[end - 1] })
@@ -444,15 +817,22 @@ fn Outline.add(mut self: Outline, f: Face, g: i64, m: svg.Matrix, depth: i64) !a
     let n = signed(u(f._glyf, start)?)
     let r = Input { b: f._glyf, i: start + 10, end }
     if n == 0 { return .some(true) }
-    if n > 0 { return self.simple(mut r, n, m) }
+    if n > 0 { return self.simple(mut r, n, m, f, g) }
     if n != -1 { return .none }
+    let moved = Shifts { x: [], y: [] }
+    if !f._place.is_empty() {
+        let none = Vec.filled(f._parts(g)?, 0.0)
+        moved = f._shifts(g, none, none, [])?
+    }
+    let part_at = 0
     while true {
         let flags = r.take(true)?
         let id = r.take(true)?
         if (flags & 2) == 0 || (flags & 2048) != 0 { return .none }
         let wide = flags % 2 == 1
-        let dx = r.offset(wide)?
-        let dy = r.offset(wide)?
+        let dx = r.offset(wide)? + (moved.x.get(part_at) ?? 0.0)
+        let dy = r.offset(wide)? + (moved.y.get(part_at) ?? 0.0)
+        part_at += 1
         let p = m.apply(svg.Point { x: dx, y: dy })
         let a = 1.0
         let b = 0.0
@@ -485,7 +865,9 @@ pub fn Face.outline(self: Face, text: str, size: f64, origin: svg.Point) !alloc 
         if !text.is_boundary(i) { continue }
         let g = self.glyph(text.code_at(i))?
         x += scale * self.kern(prev, g).to_f64()
-        let m = svg.Matrix { a: scale, d: -scale, e: x, f: origin.y }
+        // An outline is drawn from its left edge, which need not be at zero.
+        let left = if let .some(e) = self._edges(g, 0) { e[0] } else { 0.0 }
+        let m = svg.Matrix { a: scale, d: -scale, e: x - scale * left, f: origin.y }
         let _ = out.add(self, g, m, 0).ok_or(bad())?
         x += scale * self.advance(g)?.to_f64()
         prev = g
@@ -608,4 +990,44 @@ fn subset_data(data: Vec(u8), glyphs: Vec(i64)) !alloc -> Option(Vec(u8)) {
 /// Reduce a standalone TrueType file to the specified outlines and their components.
 pub fn subset(data: Vec(u8), glyphs: Vec(i64)) !alloc -> Result(Vec(u8), FontError) {
     subset_data(data, glyphs).ok_or(bad())
+}
+
+test "variable fonts" {
+    // H, a dot and both together, varied in weight (with avar) and width. The numbers are those of HarfBuzz.
+    let face = read(bytes.from_base64("AAEAAAAMAIAAAwBAYXZhcjAHIAUAAAKsAAAAKGNtYXAAXR65AAABWAAAAERmdmFy9VDe/wAAAtQAAAA4Z2x5ZrCSt3wAAAGoAAAAZmd2YXKrZE4SAAADDAAAAL5oZWFkL1zJXgAAAMwAAAA2aGhlYQUMAUUAAAEEAAAAJGhtdHgF3AAyAAABSAAAABBsb2NhAE8AJwAAAZwAAAAKbWF4cAAOACEAAAEoAAAAIG5hbWWW9JcMAAACEAAAAHtwb3N0AAMAAAAAAowAAAAgAAEAAAABAAAe+5QEXw889QABA+gAAAAA51xCoAAAAADnXEKgAAAAAAGQAz4AAAADAAIAAAAAAAAAAQAAAyD/OABaAfQAAAAUAZAAAQAAAAAAAAAAAAAAAAAAAAQAAQAAAAQADQADABEABAACAAAAAAAAAAAAAAAAAAIAAQH0AAABwgAyAGQAAAHCAAAAAAACAAAAAwAAABQAAwABAAAAFAAEADAAAAAIAAgAAgAAAC4ASB4i//8AAAAuAEgeIv///9T/ueHhAAEAAAAAAAAAAAAAAAAAHAAnADMAAAADADIAAAGQArwAAwAHAAwAADMRMxEzETMRARY2NycyZJZk/tRkZDKWArz9RAK8/UQBLDIyMjIAAAEAAAAAAFAAUAADAAAxNTMVUFBQAP//ADIAAAGQAz4AJgABAAAABwACAMgC7gAAAAAABgBOAAEAAAAAAAEABAAAAAEAAAAAAQAABgAEAAEAAAAAAQEABQAKAAMAAQQJAAEACAAPAAMAAQQJAQAADAAXAAMAAQQJAQEACgAjVGVzdFdlaWdodFdpZHRoAFQAZQBzAHQAVwBlAGkAZwBoAHQAVwBpAGQAdABoAAADAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAIABMAAwAAAAAAAIAAwAEAAQAAAA8AAwAAAAAAAQABAAAABAAAAEAACAAIAFAAAAAx3Z2h0AGQAAAGQAAADhAAAAAABAHdkdGgAMgAAAGQAAABkAAAAAAEBAAEAAAACAAEAAAAeAAQAAAAAACIAAAAAADYAQgBOQAAAAIADACAAGCAAABKAAMAAAAAAIMAAIADAAAAAwABAAAAAAAkIAAICAgMEAQEBA+w84kaBAFCBgwDngw4PDw8PDw8PDw8PDw8PANiBkA4DAwMDAwMDAwMDAwMDAM6BDAcHBwcHBwcHBwcHBweDAIABAAgADgAAAAX29h4eABSBA/YeHvaDAIABAAgACAAABQQBAQEBAQIhAFCBACyDAAAA")?)?
+    assert_eq(face.axes().map(|a| "${a.tag} ${a.low} ${a.usual} ${a.high}"), ["wght 100.0 400.0 900.0", "wdth 50.0 100.0 100.0"])
+    assert_eq(face.gap(), 90)
+    let seen = |f: Face, c: u32| {
+        let xs: Vec(f64) = []
+        let top = 0.0
+        for x in f.outline(str.from_code(c), 1000.0, svg.Point { x: 0.0, y: 0.0 }).unwrap() {
+            if let .move(p) = x {
+                xs.push(p.x)
+                top = min(top, p.y)
+            }
+            if let .line(p) = x {
+                xs.push(p.x)
+                top = min(top, p.y)
+            }
+            if let .quad(_, p) = x { xs.push(p.x) }
+        }
+        "${f.advance(f.glyph(c).unwrap()).unwrap()} ${xs.fold(1e9, |a, b| min(a, b)).round()} ${xs.fold(-1e9, |a, b| max(a, b)).round()} ${-top.round()}"
+    }
+    let heavy = face.at("wght", 5000.0).at("none", 3.0)
+    assert_eq([seen(face, 72), seen(face, 0x1e22)], ["450 50.0 400.0 700.0", "450 0.0 350.0 830.0"])
+    assert_eq([seen(heavy, 72), seen(heavy, 46), seen(heavy, 0x1e22)], ["530 30.0 470.0 700.0", "120 -10.0 110.0 110.0", "530 -20.0 420.0 904.0"])
+    assert_eq([seen(face.at("wght", 200.0), 72), seen(face.at("wght", 650.0).at("wdth", 50.0), 72)], ["423 60.0 410.0 700.0", "485 37.0 454.0 704.0"])
+    assert_eq(seen(heavy.at("wght", 400.0), 72), seen(face, 72))
+}
+
+test "damaged variable fonts" (at: Vec(i64), to: Vec(u8), weight: f64) {
+    let d = bytes.from_base64("AAEAAAAMAIAAAwBAYXZhcjAHIAUAAAKsAAAAKGNtYXAAXR65AAABWAAAAERmdmFy9VDe/wAAAtQAAAA4Z2x5ZrCSt3wAAAGoAAAAZmd2YXKrZE4SAAADDAAAAL5oZWFkL1zJXgAAAMwAAAA2aGhlYQUMAUUAAAEEAAAAJGhtdHgF3AAyAAABSAAAABBsb2NhAE8AJwAAAZwAAAAKbWF4cAAOACEAAAEoAAAAIG5hbWWW9JcMAAACEAAAAHtwb3N0AAMAAAAAAowAAAAgAAEAAAABAAAe+5QEXw889QABA+gAAAAA51xCoAAAAADnXEKgAAAAAAGQAz4AAAADAAIAAAAAAAAAAQAAAyD/OABaAfQAAAAUAZAAAQAAAAAAAAAAAAAAAAAAAAQAAQAAAAQADQADABEABAACAAAAAAAAAAAAAAAAAAIAAQH0AAABwgAyAGQAAAHCAAAAAAACAAAAAwAAABQAAwABAAAAFAAEADAAAAAIAAgAAgAAAC4ASB4i//8AAAAuAEgeIv///9T/ueHhAAEAAAAAAAAAAAAAAAAAHAAnADMAAAADADIAAAGQArwAAwAHAAwAADMRMxEzETMRARY2NycyZJZk/tRkZDKWArz9RAK8/UQBLDIyMjIAAAEAAAAAAFAAUAADAAAxNTMVUFBQAP//ADIAAAGQAz4AJgABAAAABwACAMgC7gAAAAAABgBOAAEAAAAAAAEABAAAAAEAAAAAAQAABgAEAAEAAAAAAQEABQAKAAMAAQQJAAEACAAPAAMAAQQJAQAADAAXAAMAAQQJAQEACgAjVGVzdFdlaWdodFdpZHRoAFQAZQBzAHQAVwBlAGkAZwBoAHQAVwBpAGQAdABoAAADAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAIABMAAwAAAAAAAIAAwAEAAQAAAA8AAwAAAAAAAQABAAAABAAAAEAACAAIAFAAAAAx3Z2h0AGQAAAGQAAADhAAAAAABAHdkdGgAMgAAAGQAAABkAAAAAAEBAAEAAAACAAEAAAAeAAQAAAAAACIAAAAAADYAQgBOQAAAAIADACAAGCAAABKAAMAAAAAAIMAAIADAAAAAwABAAAAAAAkIAAICAgMEAQEBA+w84kaBAFCBgwDngw4PDw8PDw8PDw8PDw8PANiBkA4DAwMDAwMDAwMDAwMDAM6BDAcHBwcHBwcHBwcHBweDAIABAAgADgAAAAX29h4eABSBA/YeHvaDAIABAAgACAAABQQBAQEBAQIhAFCBACyDAAAA")?
+    for i, a in at { d[(a % d.len()).abs()] = to.get(i) ?? 255 }
+    if let .ok(f) = read(d) {
+        let v = f.at("wdth", 60.0).at("wght", weight)
+        for c in ["H", ".", "\u{1e22}"] {
+            let _ = v.outline(c, 10.0, svg.Point { x: 0.0, y: 0.0 })
+            let _ = v.measure(c, 10.0)
+        }
+    }
 }
