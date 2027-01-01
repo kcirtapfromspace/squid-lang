@@ -36,7 +36,16 @@ def functions(b):
         yield name, start, end
 
 
-def inspect(compiler, root):
+def check_scan(name, code):
+    upper = name in ("Distinct.load", "first_high", "high", "first_trap")
+    lower = name in ("low", "below")
+    if upper or lower or name == "rejected_scan":
+        words = {word for word, in struct.iter_unpack("<I", code)}
+        assert (0x6e30aa30 in words) == upper, name
+        assert (0x6e31aa30 in words) == lower, name
+
+
+def inspect(compiler, root, verify=False):
     image = root / "image"
     env = dict(os.environ, SQUID_NATIVE="only", SQUID_CACHE=str(root), SAVE_IMAGE=str(image))
 
@@ -51,6 +60,9 @@ def inspect(compiler, root):
     runner.chmod(0o755)
     runner.with_name("size").write_bytes(struct.pack("<Q", runner.stat().st_size))
     for source, args, wanted in [
+        ("bench/simd/sketch.sq", ["1"], {"Distinct.load"}),
+        ("bench/simd/scan.sq", ["1", "65"], {"first_high"}),
+        ("tests/simd_scan.sq", [], {"high", "low", "below", "first_trap", "rejected_scan"}),
         ("bench/simd/brightness.sq", ["10"], {"brightness"}),
         ("bench/simd/flags.sq", ["10"], {"flags"}),
         ("tests/simd.sq", ["33", "0"], {"masks", "sum", "rejected"}),
@@ -61,6 +73,8 @@ def inspect(compiler, root):
             if name not in wanted:
                 continue
             wanted.remove(name)
+            if verify:
+                check_scan(name, image.read_bytes()[72+start:72+end])
             print(source, name, start, end, flush=True)
             # .incbin keeps the code bytes intact. Labels start at function offset zero.
             (root / "code.s").write_text(f'.text\n.incbin "image",{72+start},{end-start}\n')
@@ -71,4 +85,4 @@ def inspect(compiler, root):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir="tmp") as folder:
-        inspect(sys.argv[1], Path(folder).resolve())
+        inspect(sys.argv[1], Path(folder).resolve(), "--verify" in sys.argv[2:])

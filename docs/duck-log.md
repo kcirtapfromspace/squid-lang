@@ -21752,3 +21752,11 @@ Compared emitted C with 7ba10f4. The table and text examples move one drop ahead
 Changing the guide error message in self rebuilt twelve program objects. Its small function lived in the common header, so every part depended on the text of the message. Keep the prototypes there. Give each release part the inline function instances it reaches, including those called by other small functions. Scan the generated names literally, even in comments and strings, except for the final table of trace names. Follow shared helper references in every part. Keep the existing keys over the actual C bytes and leave development and profile builds alone.
 
 The guide edit now rebuilds one program object, a change to fatal rebuilds five, and a change to the layout of Pos still rebuilds twelve. tests/incremental.py compares the ordered object keys and bytes and the program's behavior with a clean build. It also covers recursive helpers, changes to flags and compiler, failed compiles and links and competing builders. bench/incremental.py times through linking. Independent review and regeneration of the two native version stamps remain for integration.
+
+## squid-r3-simd · 2027-01-01
+
+### Codex design and checks
+
+Distinct.load in std/sketch rejects a snapshot if any rank exceeds 55. Match the vector length, data pointer and zero-based loop together. Read sixteen bytes only when more than sixteen remain. A maximum below or at 55 proves that the whole group passes. The same reasoning with a minimum handles lower bounds. When the test might succeed, leave the index at the start of the group for scalar execution.
+
+The ordinary loop still chooses the first match, including its side effects or trap. A second index operation can introduce another data pointer before the loop and prevent a match. Keep that fallback. tests/simd.py compares each first-hit position for lengths 0 through 81, competing traps, a running sum and the previous reduction cases. bench/simd/disassemble.py --verify checks actual instructions including the rejected scan. bench/simd/time_scan.py separates runner time from compiler overhead. Independent review remains for integration.

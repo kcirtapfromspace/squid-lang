@@ -723,10 +723,32 @@ fn Code.indexed(mut self: Code, insts: Vec(ir.Inst), j: i64, count: i64) !alloc 
     at + 2 - j
 }
 
-// Match a complete counted reduction at its zero initializer. Only one load,
+// An early exit can hide a short allocation. Require Lower.length and
+// .vec_data for the same vector before reading ahead in a scan.
+fn vector_input(f: ir.Func, at: i64, base: i64, limit: i64) -> bool {
+    if at < 2 { return false }
+    let before = f.blocks[at - 2]
+    let length = f.blocks[at - 1]
+    let ops = f.blocks[at].insts
+    if ops.len() != 6 || length.insts.len() != 1 { return false }
+    let .some(.move(n, v)) = before.insts.last() else { return false }
+    let .branch(test, yes, no) = before.last else { return false }
+    let .load(d, ptr, 16, .i64) = length.insts[0] else { return false }
+    let .jump(end) = length.last else { return false }
+    if n != limit || d != limit || ptr != v || test != v || yes != at - 1 || no != at || end != at { return false }
+    let .int(z, 0) = ops[0] else { return false }
+    let .compare(.ne, some, a, b) = ops[1] else { return false }
+    let .int(k, 5) = ops[2] else { return false }
+    let .op(.shl, offset, x, y) = ops[3] else { return false }
+    let .op(.add, data, vec, delta) = ops[4] else { return false }
+    a == v && b == z && x == some && y == k && data == base && vec == v && delta == offset
+}
+
+// Match a complete counted reduction or scan at its zero initializer. Only one load,
 // no stores, no calls. Leave at least one scalar iteration for nonempty inputs:
 // even the loop temporaries then have their original values at the exit.
-fn Code.reduction(mut self: Code, f: ir.Func, entry: ir.Block) !alloc {
+fn Code.vector_loop(mut self: Code, f: ir.Func, at: i64) !alloc {
+    let entry = f.blocks[at]
     let .branch_if(.lt, index, limit, top, stop) = entry.last else { return }
     let .some(.int(zero, 0)) = entry.insts.last() else { return }
     if zero != index { return }
@@ -737,7 +759,26 @@ fn Code.reduction(mut self: Code, f: ir.Func, entry: ir.Block) !alloc {
     let next = -1
     let op: ir.Op = .add
     let temps: Vec(i64) = []
-    if ops.len() == 5 {
+    let scan: Option(ir.Cond) = .none
+    let threshold = 0
+    if ops.len() == 3 {
+        let .op(.add, addr, p, i) = ops[0] else { return }
+        let .load(value, a, 0, .u8) = ops[1] else { return }
+        let .int(k, bound) = ops[2] else { return }
+        let .branch_if(c, left, right, _, pass) = body.last else { return }
+        if i != index || a != addr || left != value || right != k || bound > 255 { return }
+        match c {
+            .gt | .ge | .above | .above_eq | .lt | .le | .below | .below_eq => {}
+            _ => return
+        }
+        if !vector_input(f, at, p, limit) || !f.blocks[pass].insts.is_empty() { return }
+        let .jump(back) = f.blocks[pass].last else { return }
+        base = p
+        next = back
+        scan = .some(c)
+        threshold = bound.to_i64()
+        temps = [addr, value, k]
+    } else if ops.len() == 5 {
         let .int(k, 3) = ops[0] else { return }
         let .op(.shl, offset, i, shift) = ops[1] else { return }
         let .op(.add, addr, p, delta) = ops[2] else { return }
@@ -775,13 +816,39 @@ fn Code.reduction(mut self: Code, f: ir.Func, entry: ir.Block) !alloc {
     for j, r in temps {
         for t in 0..j { if temps[t] == r { return } }
     }
-    self.vector_prefix(op, base, index, limit, acc)
+    if let .some(c) = scan { self.scan_prefix(c, threshold, base, index, limit) }
+    else { self.vector_prefix(op, base, index, limit, acc) }
 }
 
 // Short forward branches within the prefix, independent of register spills.
 fn Code.here(mut self: Code, at: i64, cond: i64) !alloc {
     let v = 0x54000000 | (((self.bytes.len() - at) >> 2) << 5) | cond
     for i in 0..4 { self.bytes[at + i] = (v >> (i * 8)).wrap_u8() }
+}
+
+// Skip only groups whose extremum proves every comparison false.
+// Replay the first suspect group in order, including any early exit or trap.
+fn Code.scan_prefix(mut self: Code, c: ir.Cond, threshold: i64, base: i64, index: i64, limit: i64) !alloc {
+    self.read(limit, 11)
+    self.put(imm(0xf1000000, 11, 11, 16))
+    let short = self.bytes.len()
+    self.put(0)
+    self.read(base, 9)
+    self.number(10, 0)
+    let start = self.bytes.len()
+    self.put(0x3cc10531) // ldr q17,[x9],#16
+    let upper = c == .gt || c == .ge || c == .above || c == .above_eq
+    self.put(if upper { 0x6e30aa30 } else { 0x6e31aa30 }) // umaxv or uminv b16,v17.16b
+    self.put(0x0e013e10) // umov w16,v16.b[0]
+    self.put(imm(0xf1000000, 31, 16, threshold))
+    let suspect = self.bytes.len()
+    self.put(0)
+    self.put(imm(PLUS, 10, 10, 16))
+    self.put(imm(0xf1000000, 11, 11, 16))
+    self.put(0x5400000c | ((((start - self.bytes.len()) >> 2) & 0x7ffff) << 5)) // b.gt
+    self.here(suspect, condition(c, false))
+    self.set(index, 10)
+    self.here(short, 13) // b.le
 }
 
 fn Code.vector_prefix(mut self: Code, op: ir.Op, base: i64, index: i64, limit: i64, acc: i64) !alloc {
@@ -848,7 +915,7 @@ fn Code.blocks(mut self: Code, f: ir.Func) !alloc {
                     self.choose(condition(t.cond, true), t.yes, t.no)
                 } else { self.last(.branch_if(t.cond, t.a, t.b, t.yes, t.no)) }
             } else {
-                if let .branch_if(.lt, _, _, _, _) = b.last { self.reduction(f, b) }
+                if let .branch_if(.lt, _, _, _, _) = b.last { self.vector_loop(f, i) }
                 self.last(b.last)
             }
             self.frame_info.clear_constants(b)
