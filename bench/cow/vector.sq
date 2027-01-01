@@ -1,0 +1,13 @@
+// Read a window of the current table, then update one entry.
+fn main() !alloc !io {
+    let table = Vec.filled(16384, 1)
+    let total = 0
+    for i in 0..30000 {
+        let view = table
+        let sum = 0
+        for j in 0..512 { sum += view[(i + j) % 16384] }
+        table[i % 16384] = sum % 251
+        total += sum
+    }
+    print(total + table[0])
+}

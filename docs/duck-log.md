@@ -21738,3 +21738,9 @@ Match a zero-based counted loop in the native IR before emitting its entry branc
 Implementation review focused on overflow and liveness. Sixteen bytes sum to at most 4080. If adding that to the running total overflows, the prefix commits neither the new sum nor its index. The scalar body replays the chunk, preserving the trap site. The step literal must have no other uses because replay can trap before the step. The vector loop uses only reserved scratch registers.
 
 On Apple M5 Max five alternating pairs with SQUID_NATIVE=only gave 90.6% fewer retired instructions for brightness and 50.0% fewer for flags after subtracting zero rounds. The runner images show uaddlv.16b and orr.16b respectively. tests/simd.py matched results and diagnostics across 46 lengths and 11 trap cases. Independent review remains for integration.
+
+## squid-r2-cow · design and local review · 2027-01-01
+
+A direct local alias of a string or numeric vector can release its count after its last complete statement. Count uses by local ID, including assignment targets, captures, both branches, loop bodies and invariants. Leave a deferred read or a use in the block result to normal cleanup. A nested block runs its own defers before returning. Keep the drop on the frame while emitting the last statement so an early exit still cleans up. On fallthrough emit the drop once and remove it from the frame. Wait until grouped byte statements finish and keep debugger locals intact.
+
+Compared emitted C with 7ba10f4. The table and text examples move one drop ahead of the write. The live snapshot emits identical C and still copies 3,932,160,000 bytes. The other two examples each avoid 30,000 copies. The profiler counts each buffer at these sizes. See bench/cow/run.py and tests/run/cow_last.sq. Searching the remaining statements per alias can cost quadratic time in large blocks. Independent review remains for integration.

@@ -1,0 +1,55 @@
+fn change(mut xs: Vec(i64), old: Vec(i64)) !alloc !io {
+    xs[0] += 1
+    print(old[0])
+}
+
+fn maybe(fail: bool) -> Result(i64, str) {
+    if fail { .err("stop") } else { .ok(4) }
+}
+
+fn check(fail: bool) !io !alloc -> Result(i64, str) {
+    let xs = [10, 20]
+    let before = xs
+    defer print(before)
+    let old = xs
+    let sum = old[0] + maybe(fail)?
+    xs[0] = sum
+    let later = xs
+    print(later)
+    let n = maybe(!fail)?
+    .ok(n)
+}
+
+fn branch(left: bool) !alloc !io {
+    let xs = [1, 2]
+    let old = xs
+    if left { xs[0] = 9 } else { print(old[0]) }
+    print(old)
+    xs.push(3)
+    print(xs)
+}
+
+fn main() !alloc !io {
+    let xs = [1, 2]
+    let saved = xs
+    let rows = [saved]
+    xs[0] = 3
+    print(rows)
+    let arg = xs
+    change(mut xs, arg)
+    let text = "ab".repeat(2)
+    let captured = text
+    let read = || captured
+    text += "!"
+    print(read())
+    print(text)
+    let a = xs
+    let b = xs
+    for i in 0..2 { print(a[i] + b[i]) }
+    xs[0] += 1
+    print(xs)
+    branch(true)
+    branch(false)
+    print(check(true))
+    print(check(false))
+}
