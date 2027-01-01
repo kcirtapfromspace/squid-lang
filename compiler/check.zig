@@ -1908,7 +1908,7 @@ const Ctx = struct {
             // The body says the rest. With all of it known, look at the body again: what was vague
             // the first time, like a `return .err(...)` above the first `.ok(...)`, is clear now.
             const full = if (body.ty == .never or body.ty == .err) in.ret else c.merged(body.ty, in.ret);
-            if ((ret == .hole or !s.types.mentions(full, .hole)) and full != .err and full != .never) {
+            if ((ret == .hole or !s.types.mentions(full, .hole)) and !s.types.mentions(full, .err) and full != .never) {
                 s.diags.list.shrinkRetainingCapacity(before[0]);
                 s.diags.errors = before[1];
                 return c.lambda(l, s.types.get(.{ .fn_ = .{ .params = params, .effects = if (wf) |f| f.effects else types.any_effect, .ret = full } }), span);
@@ -2398,6 +2398,11 @@ const Ctx = struct {
             const wanted = s.types.subst(p.ty, slots[0..n]);
             if (o.node.ty != wanted) return c.mismatch(o.node, wanted);
         };
+        // A method can be for some types of its struct only, as in `fn Pair.first(self: Pair(str, i64))`.
+        if (receiver != null) {
+            const wanted = s.types.subst(info.params[0].ty, slots[0..n]);
+            if (out[0].node.ty != wanted and out[0].node.ty != .never) return c.mismatch(out[0].node, wanted);
+        }
         c.addEffects(info.effects, name_span, s.diags.print("`{s}`", .{info.full_name}));
         if (s.target.isWasm() and std.mem.eql(u8, s.modules[info.module].name, "std/task") and
             (std.mem.eql(u8, info.name, "spawn") or std.mem.eql(u8, info.name, "_spawn") or

@@ -1,0 +1,30 @@
+// What C takes: lists of numbers and text as a pointer and a length, and one symbol under several names.
+extern fn calloc(n: i64, size: i64) !ffi -> ptr from "c"
+extern fn free(p: ptr) !ffi from "c"
+extern fn put_bytes(to: ptr, from: Vec(u8)) !ffi -> ptr from "c" as "memcpy"
+extern fn put_text(to: ptr, from: str) !ffi -> ptr from "c" as "memcpy"
+extern fn number(p: ptr, end: i64, base: i32) !ffi -> i64 from "c" as "strtoll"
+extern fn atof(p: ptr) !ffi -> f64 from "c"
+
+fn bytes_of(xs: Vec(u8)) !alloc -> Vec(u8) {
+    let out = xs
+    out.push(0)
+    out
+}
+
+fn main() !alloc !ffi !io {
+    let p = calloc(64, 1)
+    let xs: Vec(u8) = [49, 50, 51, 0]
+    let x2_memcpy = xs
+    let _ = put_text(p, "9")
+    let _ = put_bytes(p, x2_memcpy)
+    print(number(p, 0, 10))
+    // Made for the call, and empty.
+    let _ = put_bytes(p, bytes_of("7f".bytes()))
+    print(number(p, 0, 16))
+    let _ = put_bytes(p, [])
+    print(number(p, 0, 16))
+    let _ = put_text(p, "2.5 ")
+    print(atof(p))
+    free(p)
+}

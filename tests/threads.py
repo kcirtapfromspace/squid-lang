@@ -271,7 +271,10 @@ def large_frame():
 fn dive(x: S3, n: i64) !io !alloc -> i64 {
     eprint("${n}")
     if n == 1000 { return 0 }
-    dive(x, n + 1) + x.x0.x0.x0
+    // A value of its own in each call: what is only handed on goes by its address.
+    let y = x
+    y.x0.x0.x0 += n
+    dive(y, n + 1) + y.x0.x0.x0
 }
 fn main() !alloc !thread !io {
     print(task.spawn(|| {

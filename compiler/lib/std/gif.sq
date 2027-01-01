@@ -1,0 +1,180 @@
+/// Read GIF pictures. Of an animation, the first picture. What it leaves free stays transparent, as in browsers: the
+/// background color that a file can name is not used.
+///
+///     import "std/gif"
+///     import "std/fs"
+///     fn main() !alloc !fs !io -> Result(unit) {
+///         let p = gif.read(fs.read("dot.gif")?)?
+///         print("${p.width} x ${p.height}")
+///         .ok
+///     }
+///
+/// Input is limited to 64 MiB and pictures to 64 million pixels.
+
+//! GIF89a (CompuServe, 1990).
+
+import "std/bytes"
+import "std/hash"
+
+/// Top down, four bytes for each pixel: red, green, blue and alpha, which is 0 or 255.
+pub struct Image { width: i64, height: i64, pixels: Vec(u8) }
+/// The file is damaged, too large or no GIF.
+pub struct GifError { message: str }
+/// What is wrong.
+pub fn GifError.show(self: GifError) -> str { self.message }
+
+fn short(d: Vec(u8), p: i64) -> i64 { d[p].to_i64() + d[p + 1].to_i64() * 256 }
+
+// Appendix F: LZW with codes of growing size. `p` is behind the byte with the first size. What is missing at the end stays 0.
+fn unpack(d: Vec(u8), from: i64, first: i64, total: i64) !alloc -> Option(Vec(u8)) {
+    let out: Vec(u8) = []
+    // Each code is another one and a byte after it.
+    let before: Vec(i64) = Vec.filled(4096, 0)
+    let last: Vec(u8) = Vec.filled(4096, 0)
+    let long: Vec(i64) = Vec.filled(4096, 1)
+    let clear = 1 << first
+    for i in 0..clear { last[i] = i.to_u8() }
+    let next = clear + 2
+    let size = first + 1
+    let old = -1
+    let p = from
+    let left = 0
+    let acc = 0
+    let bits = 0
+    while out.len() < total {
+        while bits < size {
+            if left == 0 {
+                left = (d.get(p) ?? 0).to_i64()
+                p += 1
+                if left == 0 { return .some(out) }
+            }
+            let b = d.get(p) ?? return .some(out)
+            acc += b.to_i64() << bits
+            bits += 8
+            p += 1
+            left -= 1
+        }
+        let code = acc & ((1 << size) - 1)
+        acc = acc >> size
+        bits -= size
+        if code == clear {
+            next = clear + 2
+            size = first + 1
+            old = -1
+            continue
+        }
+        if code == clear + 1 { return .some(out) }
+        if code > next || (code == next && old < 0) || (old < 0 && code > clear) { return .none }
+        // The code that is only being made begins like the one before it, and ends with its first byte.
+        let walk = if code == next { old } else { code }
+        let n = long[walk]
+        let at = out.len()
+        for _i in 0..n { out.push(0) }
+        for i in 0..n {
+            out[at + n - 1 - i] = last[walk]
+            walk = before[walk]
+        }
+        if code == next { out.push(out[at]) }
+        if old >= 0 && next < 4096 {
+            before[next] = old
+            last[next] = out[at]
+            long[next] = long[old] + 1
+            next += 1
+            if next == 1 << size && size < 12 { size += 1 }
+        }
+        old = code
+    }
+    .some(out)
+}
+
+fn picture(d: Vec(u8), most: i64) !alloc -> Option(Image) {
+    if d.len() < 13 { return .none }
+    let w = short(d, 6)
+    let h = short(d, 8)
+    if w == 0 || h == 0 || w * h > most { return .none }
+    let flags = d[10].to_i64()
+    let p = 13
+    let common = p
+    let count = 0
+    if flags >= 128 {
+        count = 2 << flags % 8
+        p += 3 * count
+    }
+    let hole = -1
+    while p < d.len() {
+        let kind = d[p]
+        p += 1
+        if kind == 0x21 {
+            // An extension: its kind, then blocks until an empty one.
+            // What is said about transparency is for the next picture or text only.
+            if d.get(p)? == 0xf9 && d.get(p + 5).is_some() { hole = if d[p + 2] % 2 == 1 { d[p + 5].to_i64() } else { -1 } }
+            if d[p] == 1 { hole = -1 }
+            p += 1
+            while d.get(p)? != 0 { p += d[p].to_i64() + 1 }
+            p += 1
+            continue
+        }
+        if kind != 0x2c { return .none }
+        if p + 10 > d.len() { return .none }
+        let left = short(d, p)
+        let top = short(d, p + 2)
+        let pw = short(d, p + 4)
+        let ph = short(d, p + 6)
+        let how = d[p + 8].to_i64()
+        p += 9
+        let colors = common
+        if how >= 128 {
+            colors = p
+            count = 2 << how % 8
+            p += 3 * count
+        }
+        if colors + 3 * count >= d.len() || pw * ph > most { return .none }
+        let first = d[p].to_i64()
+        if first < 1 || first > 11 || (first > 8) { return .none }
+        let px = unpack(d, p + 1, first, pw * ph)?
+        let out: Vec(u8) = Vec.filled(4 * w * h, 0)
+        let i = 0
+        // Interlaced: every eighth row, then those between, and so on.
+        for pass in (if how / 64 % 2 == 1 { [[0, 8], [4, 8], [2, 4], [1, 2]] } else { [[0, 1]] }) {
+            let y = pass[0]
+            while y < ph {
+                for x in 0..pw {
+                    let c = (px.get(i) ?? return .some(Image { width: w, height: h, pixels: out })).to_i64()
+                    i += 1
+                    if c == hole || c >= count || left + x >= w || top + y >= h { continue }
+                    let q = 4 * ((top + y) * w + left + x)
+                    for k in 0..3 { out[q + k] = d[colors + 3 * c + k] }
+                    out[q + 3] = 255
+                }
+                y += pass[1]
+            }
+        }
+        return .some(Image { width: w, height: h, pixels: out })
+    }
+    .none
+}
+
+/// The first picture in a GIF file, on its canvas.
+pub fn read(data: Vec(u8)) !alloc -> Result(Image, GifError) { read_within(data, 64000000) }
+
+/// The same for at most so many pixels.
+pub fn read_within(data: Vec(u8), most: i64) !alloc -> Result(Image, GifError) {
+    if data.len() > 67108864 { return .err(GifError { message: "the file is too large" }) }
+    if !bytes.starts_with(data, "GIF87a".bytes()) && !bytes.starts_with(data, "GIF89a".bytes()) { return .err(GifError { message: "this is not a GIF file" }) }
+    picture(data, min(most, 64000000)).ok_or(GifError { message: "the picture is damaged or too large" })
+}
+
+test "the pixels of ImageMagick" {
+    let a = read(bytes.from_base64("R0lGODlhBQALAPIAAJ4HYNICNRkE6lsJ3VcLrp0En3QAfwAAACH5BAAAAAAALAAAAAAFAAsAQAMXGKoyNALIKQt4hBjB+VJUIRLFNkBQwyUAOw==")?)?
+    assert_eq([a.width, a.height, hash.crc32(a.pixels).to_i64()], [5, 11, 1310977274])
+    let b = read(bytes.from_base64("R0lGODlhCQAEAPAAAAAAAAD/ACH5BAEAAAAALAAAAAAJAAQAAAIIhI8QG8mdYgEAOw==")?)?
+    assert_eq([b.width, b.height, hash.crc32(b.pixels).to_i64()], [9, 4, 446101006])
+}
+
+test "damaged files" (at: Vec(i64), to: Vec(u8), cut: i64, x: Vec(u8)) {
+    let d = bytes.from_base64("R0lGODlhBQALAPIAAJ4HYNICNRkE6lsJ3VcLrp0En3QAfwAAACH5BAAAAAAALAAAAAAFAAsAQAMXGKoyNALIKQt4hBjB+VJUIRLFNkBQwyUAOw==")?
+    for i, a in at { d[(a % d.len()).abs()] = to.get(i) ?? 255 }
+    let _ = read(d)
+    let _ = read(d[..(cut % d.len()).abs()])
+    let _ = read(bytes.concat("GIF89a".bytes(), x))
+}

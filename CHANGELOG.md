@@ -18,6 +18,15 @@
   It works with threads, and in VS Code, Neovim and other editors that speak the Debug Adapter Protocol (`editors/README.md`). `docs/book/08-tests.md` has a session.
 - **Limits: folders, ports and hosts.** `!fs` was every file and `!net` every address. `[limits]` in `squid.toml` now names what may be read, written, listened on and connected to, and `std/limits` does the same once the arguments are read.
   It holds C code too. If the kernel cannot hold a program to them, it does not start. `docs/book/15-packages.md` and `docs/confinement.md` say more, also about what a Mac cannot do.
+- **C takes lists of numbers and structs.** An `extern fn` of your own can be given a `Vec` of numbers, which goes as a pointer and a length like text, and can take and give back structs of numbers. `as "name"` after the library says what C
+  calls the function, so one symbol can have several signatures. Fixed with it: of two files that gave the same C function different signatures, the second was called with the types of the first.
+- **Variable fonts.** `face.at("wght", 700.0)` is the same font in bold, for any axis that it has; `face.axes()` lists them. `face.gap()` is the space that a font wants between two lines.
+- **JPEGs are read about ten times as fast**, and come out the same bit for bit as with libjpeg-turbo, `smooth` or not. Files with 16-bit
+  tables are read too. `image.size` says how large a picture is without decoding it.
+- **`Vec.filled` is up to 80 times as fast** for long vectors: 4 MB of zeros take 0.05 ms.
+- **Large structs are passed by address**, so a method of one costs no copy. Programs with many of them are up to a tenth faster.
+- **Capitals everywhere.** `unicode.upper` and `unicode.lower` know all letters of Unicode: `ñ`, `ß`, `ж`. `str.upper` and `str.lower` still change `a` to `z` only.
+- **WebP and GIF.** `std/image` reads both, and `std/webp` and `std/gif` do by themselves. What comes out of WebP, lossy or not, is the same bit for bit as with libwebp.
 - **The web server speaks TLS, HTTP/2 and HTTP/3.** `http.Server { certificate: .some(http.certificate(chain, key)?) }` is a server with TLS, and the certificate can be replaced while it runs. HTTP/2 comes by itself, with TLS and without;
   `http2: false` turns it off. HTTP/3 comes with `http3: true` and needs OpenSSL 3.5; it is slow with many connections, so a busy site wants a proxy in front. The handler stays as it is. `docs/book/11-web.md` has it all.
 - **Smaller programs.** A service of 1,800 lines takes 0.63 MB instead of 0.95, the smallest programs a quarter less, and the compiler itself 6.4 MB instead of 9.1. They run as fast as before.

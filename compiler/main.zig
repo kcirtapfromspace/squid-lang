@@ -327,6 +327,10 @@ const App = struct {
             while (it.next()) |f| try argv.append(app.a, f);
         }
         for (c.libs) |l| {
+            if (std.mem.endsWith(u8, l, ".framework")) {
+                try link.appendSlice(app.a, &.{ "-framework", l[0 .. l.len - ".framework".len] });
+                continue;
+            }
             if (std.mem.eql(u8, l, "pq")) if (app.pqLibDir(p)) |lib_dir| {
                 try link.append(app.a, p.diags.print("-L{s}", .{lib_dir}));
                 // A Mac library knows its own place.

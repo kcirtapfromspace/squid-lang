@@ -640,7 +640,7 @@ fn Session.write(mut self, mut out: str, p: Place, deep: i64) !alloc !io !proc {
             .some(.float(x)) => "${x}"
             .some(.truth(b)) => "${b}"
             .some(.text(s)) => quoted(self.cut(s))
-            _ => match t.kind { 0 => "()", 18 => "<fn>", 13 => "<handle>", _ => "<not readable>" }
+            _ => match t.kind { 0 => "()", 18 => "<fn>", 12 => "<ptr>", 13 => "<handle>", _ => "<not readable>" }
         }
     }
 }

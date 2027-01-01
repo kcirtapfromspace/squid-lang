@@ -14,4 +14,10 @@ fn main() !alloc {
     }
     let _ = mixed(1)
     let _ = |x| x //~ TYP_CANNOT_INFER
+    // What an error hides must not be lost when the closure is looked at once more.
+    let vague = |n: i64| {
+        let _ = whole(n)?
+        .ok(.later) //~ TYP_CANNOT_INFER
+    }
+    let _ = vague(1)
 }

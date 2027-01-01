@@ -335,6 +335,11 @@ fn main() !alloc !env !io {
     check("an untrusted package", "PKG_NOT_TRUSTED" in squidc("check", cwd=app, want=1))
     (app / "squid.toml").write_text(toml.replace('path = "../geo"', 'path = "../geo", trusted = true'))
     check("a trusted one", squidc("run", cwd=app) == "6\n")
+    (tmp / "named.sq").write_text('extern fn floor(x: f64) !ffi -> f64 from "squidward"\n\nfn main() !ffi !io { print(floor(1.5)) }\n')
+    check("a C library whose name starts like ours is still C", "squidward" in squidc("run", "named.sq", cwd=tmp, want=3))
+    if sys.platform == "darwin":
+        (tmp / "frame.sq").write_text('extern fn CFAbsoluteTimeGetCurrent() !ffi -> f64 from "CoreFoundation.framework"\n\nfn main() !ffi !io { print(CFAbsoluteTimeGetCurrent() > 0.0) }\n')
+        check("a framework of the Mac", squidc("run", "frame.sq", cwd=tmp) == "true\n")
     (app / "squid.toml").write_text(toml.replace('geo = { path = "../geo" }\n', ""))
     said = squidc("add", "geo", "--path", "../geo", cwd=app)
     check("add tells of what it cannot check", 'effects = ["ffi"]' in (app / "squid.toml").read_text() and "trusted = true" in said, said)

@@ -242,6 +242,7 @@ locks, SQLite, standard input, foreign calls or commands without a limit. See [t
 s.len() s.is_empty() s.trim() s.split(",") s.split_once("=") s.lines() s.words() s.chars()
 s.contains(x) s.starts_with(x) s.ends_with(x) s.strip_prefix(x) s.find(x) s.replace(a, b)
 s.upper() s.lower() s.repeat(3) s.pad_start(5, "0") s.to_i64() s.to_f64() s.bytes() x.to_fixed(2)
+x.sqrt() x.pow(y) x.exp() x.ln() x.sin() x.atan2(y) x.tanh() x.cbrt() x.exp_m1() x.ln_1p() x.to_f32_bits()
 xs.len() xs.push(x) xs.pop() xs[i] xs[a..b] xs.get(i) xs.first() xs.last() xs.insert(i, x) xs.remove(i)
 xs.extend(ys) xs.contains(x) xs.index_of(x) xs.map(f) xs.filter(f) xs.fold(start, f) xs.any(f) xs.all(f)
 xs.find(f) xs.sort() xs.sort_by_key(|x| x.n) xs.sort_by(|a, b| a.n > b.n) xs.reverse() xs.join(", ")
@@ -258,6 +259,7 @@ m[k] = v    m.get(k) ?? 0    m[k] += 1 (k must be there)    m.contains(k)    m.r
 `flights.Flight`. `import "std/json"`, `import "./a/util" as util`. `squidc new app` makes a project:
 `squid.toml`, `src/main.sq`. `[dependencies]` in it take a `path` or a `git` address, and may be held to
 certain effects: `csv = { path = "../csv", effects = ["alloc"] }`; `squidc add` writes that. One that calls C needs `trusted = true` there.
+`extern fn abs(n: i32) !ffi -> i32 from "c"` calls C: numbers, `bool`, `ptr`, structs of these, and `str` and `Vec`s of numbers as pointer and length. `as "name"` after it when C calls it something else.
 A finished program can do only what its `main` says, C code included: the kernel refuses the rest (`SQUID_CONFINED=1` shows it).
 `[limits]` in its `squid.toml` leaves less of `!fs` and `!net`: `read = ["data"]`, `write = ["out"]`, `listen = [8080]`, `connect = ["example.com:443"]`. So do
 `limits.files(read, write)` and `limits.network(listen, connect)` in `std/limits`, once they are called.

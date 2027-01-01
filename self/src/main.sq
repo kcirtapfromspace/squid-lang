@@ -359,6 +359,10 @@ fn inlined(code: str, mut seen: Vec(str)) !alloc !panic -> str {
 fn link_flags(libs: Vec(str)) !alloc !fs !proc -> Vec(str) {
     let link = ["-lm"]
     for lib in libs {
+        if let .some(framework) = lib.strip_suffix(".framework") {
+            link.extend(["-framework", framework])
+            continue
+        }
         if lib == "pq" && let .some(base) = pq_lib_dir() {
             link.push("-L" + base)
             if !macos() { link.push("-Wl,-rpath," + base) }

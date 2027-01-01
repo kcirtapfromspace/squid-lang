@@ -129,10 +129,10 @@ moving means copying the bits and zeroing the source.
   side, the address. Taking the address gives every buffer on the way a single holder (`sq_vec_own`), so no
   address is ever kept while other code runs.
 - An array is a struct in C with the elements in it (`struct { int64_t a[4]; }`), so a copy is an assignment. A value
-  with one in it is not copied only to be looked at: it is borrowed by its address (`Fun.pointer`), and above 64 bytes
-  it goes to a function as a `const T *` (`Gen.byPointer`). In `f(a, change(mut a))` that would show the new `a`, so
-  there it is copied before, like any other value. While an array with counted parts is filled, what is not
-  there yet is zero.
+  with one in it is not copied only to be looked at: it is borrowed by its address (`Fun.pointer`). While an array with
+  counted parts is filled, what is not there yet is zero.
+- A value of more than 64 bytes goes to a function as a `const T *` (`Gen.byPointer`). In `f(a, change(mut a))` that
+  would show the new `a`, so there it is copied before, like any other value.
 - Counts are plain until `sq_threads` is set, atomic after. That happens before the first thread exists.
 - Freeing goes 100 values deep by recursion; the rest waits in a list (`sq_later`), so a long chain cannot run
   out of stack.

@@ -43,6 +43,19 @@ def table(data):
     return "".join(digits(n, 3) for row in sorted(data) for n in row)
 
 
+def runs(pairs):
+    """Mappings with the same distance in rows of ten digits: first, last, step, what the first becomes."""
+    out = []
+    for c, to in sorted(pairs):
+        if out:
+            first, last, step, start = out[-1]
+            if to - c == start - first and (c - last == step or first == last and c - last == 2):
+                out[-1] = (first, c, c - last, start)
+                continue
+        out.append((c, c, 1, to))
+    return "".join(digits(a, 3) + digits(b, 3) + digits(s, 1) + digits(t, 3) for a, b, s, t in out)
+
+
 def generate():
     cats = "Cn Lu Ll Lt Lm Lo Mn Mc Me Nd Nl No Pc Pd Ps Pe Pi Pf Po Sm Sc Sk So Zs Zl Zp Cc Cf Cs Co".split()
     breaks = (
@@ -56,8 +69,20 @@ def generate():
         for c in span(s)
     }
     dec, pairs, fold, multi = [], [], [], []
-    for key, name, cat, ccc, _, mapping, *_ in rows("UnicodeData"):
+    # `ß` becomes `SS`. No small letter that does not depend on its neighbors becomes more than one, but `İ`.
+    wider = {
+        int(key, 16): codes(upper)
+        for key, _, _, upper, *when in rows("SpecialCasing")
+        if not any(when) and len(codes(upper)) > 1
+    }
+    upper, lower = [], []
+    for key, name, cat, ccc, _, mapping, *rest in rows("UnicodeData"):
         c = int(key, 16)
+        if c > 127:
+            if rest[6] and c not in wider:
+                upper.append((c, int(rest[6], 16)))
+            if rest[7] and c != 0x130:
+                lower.append((c, int(rest[7], 16)))
         if name.endswith(", First>"):
             start = c
         first = start if name.endswith(", Last>") else c
@@ -103,6 +128,9 @@ def generate():
         PAIRS=table(pairs),
         FOLD=table(fold),
         MULTI=table(multi),
+        UPPER=runs(upper),
+        LOWER=runs(lower),
+        WIDER=table((c, *(to + (0,))[:3]) for c, to in wider.items()),
     ).items():
         source += "const _" + name + ' = "' + value.replace(chr(92), chr(92) * 2) + '"\n'
     path.write_text(source)

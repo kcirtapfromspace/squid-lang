@@ -795,8 +795,11 @@ def main():
                     try: return f(pathlib.Path(tmp).resolve(), way)
                     except Exception: return traceback.format_exc()
             jobs.append((f"{f.__name__}, {way}", one))
-        for p in sorted((HERE / "run").glob("*.sq")): jobs.append((f"unnoticed {p.stem}, {way}", lambda p=p, way=way: unnoticed(p, way)))
-        for p in sorted((HERE / "run").glob("*.sq")): jobs.append((f"walked {p.stem}, {way}", lambda p=p, way=way: walked(p, way)))
+        # Our own machine code calls no C but the runtime's; the compiler takes the way over C for that by itself.
+        for p in sorted((HERE / "run").glob("*.sq")):
+            if way == "machine code" and p.stem.startswith("to_c"): continue
+            jobs.append((f"unnoticed {p.stem}, {way}", lambda p=p, way=way: unnoticed(p, way)))
+            jobs.append((f"walked {p.stem}, {way}", lambda p=p, way=way: walked(p, way)))
     jobs = [j for j in jobs if not only or any(o in j[0] for o in only)]
     bad = 0
     with cf.ThreadPoolExecutor(int(os.environ.get("SQUID_TEST_JOBS", 4))) as ex:

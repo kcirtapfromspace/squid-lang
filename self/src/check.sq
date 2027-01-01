@@ -1970,7 +1970,7 @@ fn Ctx.lambda(mut self, l: tree.Lambda, want: i64, span: tree.Span) !alloc !pani
         // The body says the rest. With all of it known, look at the body again: what was vague
         // the first time, like a `return .err(...)` above the first `.ok(...)`, is clear now.
         let full = if body.ty == NEVER || body.ty == ERR { f.ret } else { self.merged(body.ty, f.ret) }
-        if (ret == HOLE || !self.s.types.mentions(full, .hole)) && full != ERR && full != NEVER {
+        if (ret == HOLE || !self.s.types.mentions(full, .hole)) && !self.s.types.mentions(full, .err) && full != NEVER {
             self.s.diags.rewind(had, errors)
             let effects = if let .some(g) = asked { g.effects } else { types.ANY }
             return self.lambda(l, self.s.types.get(.func(types.FnKind { params, effects, ret: full })), span)
@@ -2463,6 +2463,11 @@ fn Ctx.call_fn(mut self, id: i64, receiver: Option(tir.Node), args: Vec(tree.Arg
             let wanted = self.s.types.subst(p.ty, slots)
             if out[i].node.ty != wanted { return self.mismatch(out[i].node, wanted) }
         }
+    }
+    // A method can be for some types of its struct only, as in `fn Pair.first(self: Pair(str, i64))`.
+    if receiver.is_some() {
+        let wanted = self.s.types.subst(params[0].ty, slots)
+        if out[0].node.ty != wanted && out[0].node.ty != NEVER { return self.mismatch(out[0].node, wanted) }
     }
     self.add_effects(info.effects, name_span, "`${info.full_name}`")
     if self.s.target.is_wasm() && (info.name == "spawn" || info.name == "_spawn" || info.name == "group" || info.name == "group_within") && self.s.modules[info.module].name == "std/task" && !self.may_spawn() {

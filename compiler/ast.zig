@@ -68,6 +68,8 @@ pub const Fn = struct {
     body: ?*const Block,
     trusted: bool = false,
     extern_lib: ?Name = null,
+    /// `as "name"`: what C calls it, if not the same.
+    symbol: ?Name = null,
     sig_span: Span,
     /// Where another effect would be written.
     effects_end: u32,

@@ -92,6 +92,9 @@ struct Gen {
     libs: HashSet(str) = HashSet.new()
     /// The program calls C that is not ours, or can start other programs: for `may`.
     foreign: bool = false
+    /// The names of C's functions here, by signature, and how many a symbol has.
+    foreigns: HashMap(str, str) = HashMap.new()
+    symbols: HashMap(str, i64) = HashMap.new()
     spawns: bool = false
     /// The calls of `std/limits` that are in the program, as bits of `sq_may`.
     narrows: i64 = 0
@@ -178,7 +181,7 @@ fn Gen.cells(mut self, t: i64, x: str) !alloc !panic -> str {
 fn Gen.wide(mut self, t: i64) !alloc -> bool { self.s.types.arrays && self.s.size_of(t).array }
 
 /// Whether a function gets it as a pointer.
-fn Gen.by_pointer(mut self, t: i64) !alloc -> bool { self.wide(t) && self.s.size_of(t).bytes > 64 }
+fn Gen.by_pointer(mut self, t: i64) !alloc -> bool { self.s.size_of(t).bytes > 64 }
 
 /// The C type of a parameter.
 fn Gen.param_type(mut self, t: i64, is_mut: bool) !alloc !panic -> str {
@@ -239,6 +242,18 @@ fn Gen.once(mut self, name: str) !alloc -> bool {
     if self.helpers.contains(name) { return false }
     self.helpers.insert(name)
     true
+}
+
+/// A symbol of C has one type there. Each signature that it has in Squid gets a name of its own.
+fn Gen.foreign_name(mut self, symbol: str, ret: str, params: str) !alloc -> str {
+    let key = "${ret} ${symbol}(${params})"
+    if let .some(name) = self.foreigns.get(key) { return name }
+    let n = (self.symbols.get(symbol) ?? 0) + 1
+    self.symbols[symbol] = n
+    let name = "x${if n == 1 { "" } else { "f${n}" }}_${symbol}"
+    self.foreigns[key] = name
+    self.protos += "extern ${ret} ${name}(${params}) __asm__(SQ_SYMBOL(${symbol}));\n"
+    name
 }
 
 /// `struct B12 { header, value }`, and how to free one. What is in it may hold the type that is being
@@ -466,13 +481,13 @@ fn Gen.desc(mut self, t: i64) !alloc !panic -> str {
             b += self.inline_desc(t)
             b += ".kind = SQ_ARRAY, .n = ${n}, .elem = ${self.desc(e)}"
         }
-        .adt(id, args) => {
+        .adt(id, _) => {
             let d = self.s.adts[id]
             b += self.inline_desc(t)
-            if let .some(m) = d.methods.get("show") {
+            if let .some(m) = d.methods.get("show") && let .some(types_) = self.s.show_types(m, t) {
                 let mf = self.s.fns[m]
                 if mf.params.len() == 1 && mf.ret == types.STR && !mf.params[0].is_mut {
-                    let inst_id = self.s.inst(m, args)
+                    let inst_id = self.s.inst(m, types_)
                     let f = self.function(inst_id)
                     self.protos += "static SqStr show_T${t}(const void *);\n"
                     self.bodies += "static SqStr show_T${t}(const void *p) { return ${f}(${if self.by_pointer(t) { "" } else { "*" }}(const ${c} *)p); }\n"
@@ -1056,7 +1071,7 @@ fn Gen.program(mut self, o: Options) !alloc !panic {
             let seed = if b.params.is_empty() { "0" } else { c_string(src) }
             table += "    {${c_string(t.title)}, ${loc}, run_${i}, ${seed}},\n"
         }
-        main += "static const SqTest tests[] = {\n${table}    {0, 0, 0},\n};\n\nint main(int argc, char **argv) {\n    sq_start(argc, argv);\n    init_constants();\n    return sq_run_tests(tests, (int)(sizeof tests / sizeof *tests) - 1);\n}\n"
+        main += "static const SqTest tests[] = {\n${table}    {0, 0, 0},\n};\n\nint main(int argc, char **argv) {\n    sq_start(argc, argv);\n    sq_init_constants();\n    return sq_run_tests(tests, (int)(sizeof tests / sizeof *tests) - 1);\n}\n"
     } else if o.target == .web {
         self.web_program(mut main)
     } else {
@@ -1065,7 +1080,7 @@ fn Gen.program(mut self, o: Options) !alloc !panic {
         let name = self.function(id)
         let ret = self.s.fns[main_fn].ret
         let confine = if o.target == .native { "    sq_confine();\n" } else { "" }
-        main += "int main(int argc, char **argv) {\n${confine}    sq_start(argc, argv);\n    init_constants();\n    sq_leaks_from_here();\n"
+        main += "int main(int argc, char **argv) {\n${confine}    sq_start(argc, argv);\n    sq_init_constants();\n    sq_leaks_from_here();\n"
         if ret == types.I64 {
             main += "    int64_t r = ${name}();\n    return sq_finish(r >= 0 && r <= 255 ? (int)r : 255);\n"
         } else if let .some(a) = self.s.adt_of(ret) {
@@ -1110,14 +1125,14 @@ fn Gen.program(mut self, o: Options) !alloc !panic {
         self.drain()
         k += 1
     }
-    self.protos += "static void init_constants(void);\n"
+    self.protos += "static void sq_init_constants(void);\n"
     if self.debug {
         let n = self.tables.stops.len()
         self.decls += "static SqFlag sq_debug_at[${n + 1}];\nstatic SqFlag sq_debug_left;\n"
         self.descs += "static const SqType *const sq_debug_types[] = {${self.tables.types.join(", ")}${if self.tables.types.is_empty() { "0" } else { "" }}};\n"
         init = "    sqx_debug_start(sq_debug_at, &sq_debug_left, ${n}, sq_debug_types);\n" + init
     }
-    self.bodies += "static void init_constants(void) {\n${init}}\n\n${main}"
+    self.bodies += "static void sq_init_constants(void) {\n${init}}\n\n${main}"
 }
 
 fn Gen.web_program(mut self, mut out: str) !alloc !panic {
@@ -1135,7 +1150,7 @@ fn Gen.web_program(mut self, mut out: str) !alloc !panic {
         __attribute__((export_name("sq_web_init"))) void sq_web_init(void) {
             setvbuf(stdout, 0, _IOLBF, 1024); // It is no terminal, but its lines are wanted as they come.
             sq_start(0, 0);
-            init_constants();
+            sq_init_constants();
         }
         __attribute__((export_name("sq_web_alloc"))) uint32_t sq_web_alloc(uint32_t n) {
             return (uint32_t)(uintptr_t)sq_alloc(n ? n : 1);
@@ -3775,7 +3790,7 @@ fn Fun.call(mut self, mut g: Gen, n: tir.Node, id: i64, args: Vec(tir.Arg)) !all
         }
     }
     if info.is_extern { return self.extern_call(mut g, n, inst, info, args) }
-    if info.module == 0 && info.full_name == "Vec.fold" && g.managed(n.ty) && let .lambda(b) = args[2].node.kind && let .some(total) = takes_first(b) && !g.by_pointer(n.ty) && !g.by_pointer(inst.args[0]) {
+    if info.module == 0 && info.full_name == "Vec.fold" && g.managed(n.ty) && let .lambda(b) = args[2].node.kind && let .some(total) = takes_first(b) {
         // The total is the closure's own, so a map or a list grows in place.
         let xv = self.expr(mut g, args[0].node)
         let xs = self.steady(mut g, args[0].node, xv, [args[1].node, args[2].node])
@@ -3800,7 +3815,12 @@ fn Fun.call(mut self, mut g: Gen, n: tir.Node, id: i64, args: Vec(tir.Arg)) !all
         let i = self.temp()
         self.line(g, "int64_t ${len} = sq_vec_len(${xs.code});")
         self.line(g, "${e} *${data} = sq_vec_data(${xs.code});")
-        self.line(g, "for (int64_t ${i} = 0; ${i} < ${len}; ${i}++) ${all} = ((${c} (*)(SqEnv *, ${c}, ${e}))${step.code}.fn)(${step.code}.env, ${all}, ${data}[${i}]);")
+        // Large ones go by address, and the closure takes the total out of its place.
+        let pt = g.param_type(n.ty, false)
+        let pe = g.param_type(inst.args[0], false)
+        let at = if g.by_pointer(n.ty) { "&" } else { "" }
+        let of = if g.by_pointer(inst.args[0]) { "&" } else { "" }
+        self.line(g, "for (int64_t ${i} = 0; ${i} < ${len}; ${i}++) ${all} = ((${c} (*)(SqEnv *, ${pt}, ${pe}))${step.code}.fn)(${step.code}.env, ${at}${all}, ${of}${data}[${i}]);")
         self.own(mut g, all, n.ty)
         return Val { code: all, ty: n.ty, owned: true, cheap: true }
     }
@@ -3820,8 +3840,8 @@ fn Fun.call(mut self, mut g: Gen, n: tir.Node, id: i64, args: Vec(tir.Arg)) !all
 fn Fun.extern_call(mut self, mut g: Gen, n: tir.Node, inst: sema.Inst, info: sema.Fn, args: Vec(tir.Arg)) !alloc !panic -> Val {
     let lib = info.f.extern_lib.unwrap().text
     let out = ""
-    if !lib.starts_with("squid") {
-        // Plain C: text goes as a pointer and a length.
+    if lib != "squid" && !lib.starts_with("squid:") {
+        // Plain C: text and lists go as a pointer and a length.
         g.foreign = true
         if info.effects & types.effect("proc").unwrap() != 0 { g.spawns = true }
         if lib != "c" && !lib.is_empty() { g.libs.insert(lib) }
@@ -3836,17 +3856,18 @@ fn Fun.extern_call(mut self, mut g: Gen, n: tir.Node, inst: sema.Inst, info: sem
                 let v = self.alias(mut g, plain(types.STR, list[i]))
                 ps += "const char *, int64_t"
                 out += "${v.code}.ptr, ${v.code}.len"
+            } else if let .vec(e) = g.s.types.kind(a.node.ty) {
+                let v = self.alias(mut g, plain(a.node.ty, list[i]))
+                ps += "const ${g.c_type(e)} *, int64_t"
+                out += "sq_vec_data(${v.code}), sq_vec_len(${v.code})"
             } else {
                 ps += g.c_type(a.node.ty)
-                out += list[i]
+                out += if g.by_pointer(a.node.ty) { "*${list[i]}" } else { list[i] }
             }
         }
-        if g.once("extern ${info.name}") {
-            let rc = g.ret_type(n.ty)
-            let params = if ps.is_empty() { "void" } else { ps }
-            g.protos += "extern ${rc} x_${info.name}(${params}) __asm__(SQ_SYMBOL(${info.name}));\n"
-        }
-        return self.result(mut g, n, "x_${info.name}(${out})")
+        let rc = g.ret_type(n.ty)
+        let name = g.foreign_name(if let .some(s) = info.f.symbol { s.text } else { info.name }, rc, if ps.is_empty() { "void" } else { ps })
+        return self.result(mut g, n, "${name}(${out})")
     }
     if lib.contains(":spawn") { g.spawns = true }
     if lib == "squid:files" { g.narrows = g.narrows | 256 }

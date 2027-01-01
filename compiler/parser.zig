@@ -336,11 +336,16 @@ const Parser = struct {
         if (p.is(.bang)) return p.fail("PRS_EFFECT_PLACE", p.here(), "effects go between the parameters and `->`: `fn {s}(...) !io -> T`", .{nm.text});
         const sig_span = p.from(start);
         var lib: ?Name = null;
+        var symbol: ?Name = null;
         if (is_extern) {
             if (!p.word("from")) return p.fail("PRS_EXPECTED", p.here(), "expected `from` and the C library's name, found {s}", .{p.describe(p.tok())});
             _ = p.next();
             const l = try p.expect(.string, "the C library's name in quotes");
             lib = .{ .text = p.inside(l), .span = p.span(l) };
+            if (p.eat(.kw_as)) {
+                const c = try p.expect(.string, "the name in C in quotes");
+                symbol = .{ .text = p.inside(c), .span = p.span(c) };
+            }
         }
         var contracts: std.ArrayList(ast.Contract) = .empty;
         while (p.is(.kw_requires) or p.is(.kw_ensures)) {
@@ -365,6 +370,7 @@ const Parser = struct {
             .body = body,
             .trusted = trusted,
             .extern_lib = lib,
+            .symbol = symbol,
             .sig_span = sig_span,
             .effects_end = effects_end,
         } } };

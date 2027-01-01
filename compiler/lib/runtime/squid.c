@@ -724,6 +724,7 @@ static SqStr sqx_u64_to_hex(uint64_t n) {
 }
 #define SQ_F1(name, fn) static inline double sqx_f64_##name(double x) { return fn(x); }
 SQ_F1(abs, fabs) SQ_F1(floor, floor) SQ_F1(ceil, ceil) SQ_F1(round, round) SQ_F1(trunc, trunc) SQ_F1(sqrt, sqrt) SQ_F1(exp, exp) SQ_F1(ln, log) SQ_F1(log2, log2)
+SQ_F1(sinh, sinh) SQ_F1(cosh, cosh) SQ_F1(tanh, tanh) SQ_F1(asinh, asinh) SQ_F1(acosh, acosh) SQ_F1(atanh, atanh) SQ_F1(exp_m1, expm1) SQ_F1(ln_1p, log1p) SQ_F1(cbrt, cbrt)
 SQ_F1(log10, log10) SQ_F1(sin, sin) SQ_F1(cos, cos) SQ_F1(tan, tan) SQ_F1(asin, asin) SQ_F1(acos, acos) SQ_F1(atan, atan)
 static inline double sqx_f64_pow(double x, double y) { return pow(x, y); }
 static inline double sqx_f64_atan2(double y, double x) { return atan2(y, x); }
@@ -731,6 +732,8 @@ static inline double sqx_f64_rem(double x, double y) { return fmod(x, y); }
 static inline bool sqx_f64_is_finite(double x) { return isfinite(x); }
 static inline uint64_t sqx_f64_to_bits(double x) { uint64_t n; memcpy(&n, &x, 8); return n; }
 static inline double sqx_f64_from_bits(uint64_t n) { double x; memcpy(&x, &n, 8); return x; }
+static inline uint32_t sqx_f64_to_f32_bits(double x) { float f = (float)x; uint32_t n; memcpy(&n, &f, 4); return n; }
+static inline double sqx_f64_from_f32_bits(uint32_t n) { float f; memcpy(&f, &n, 4); return f; }
 static SqStr sqx_f64_to_fixed(double x, int64_t digits) {
     char b[400];
     if (digits < 0) digits = 0;
@@ -1167,11 +1170,23 @@ static inline int64_t sqx_Vec_len(SqVec *v, const SqType *t SQ_UNUSED) { return 
 static SqVec *sqx_Vec_filled(int64_t n, const void *x, const SqType *t, const SqSite *site) {
     if (n < 0 || n > (INT64_C(1) << 40)) sq_trap(site, n < 0 ? "a `Vec` cannot have a negative length" : "out of memory");
     SqVec *v = sq_vec_with(n, t);
-    for (int64_t i = 0; i < n; i++) {
-        memcpy(v->data + i * t->size, x, t->size);
-        sq_retain_as(t, x);
+    if (!v) return v;
+    v->len = n;
+    size_t size = t->size, all = (size_t)n * size, done = size;
+    if (!all) return v;
+    // Zeros, and bytes, are all the same byte. Otherwise what is there already is copied behind itself, twice as much each time.
+    const char *first = x;
+    if (size == 1 || !memcmp(first, first + 1, size - 1)) memset(v->data, *first, all);
+    else {
+        memcpy(v->data, x, size);
+        while (done < all) {
+            size_t more = done < all - done ? done : all - done;
+            memcpy(v->data + done, v->data, more);
+            done += more;
+        }
     }
-    if (v) v->len = n;
+    if (t->retain)
+        for (int64_t i = 0; i < n; i++) t->retain(x);
     return v;
 }
 static SqVec *sqx_Vec__from_array(const void *a, const SqType *t, const SqType *whole) {

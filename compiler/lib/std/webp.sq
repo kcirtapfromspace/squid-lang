@@ -1,0 +1,1313 @@
+/// Read WebP pictures: lossy, lossless, with transparency. Of an animation, the first picture.
+///
+///     import "std/webp"
+///     import "std/fs"
+///     fn main() !alloc !fs !io -> Result(unit) {
+///         let p = webp.read(fs.read("photo.webp")?)?
+///         print("${p.width} x ${p.height}")
+///         .ok
+///     }
+///
+/// Input is limited to 64 MiB and pictures to 64 million pixels. The result is the same, bit for bit, as that of libwebp.
+
+//! RFC 9649 (WebP, lossless) and RFC 6386 (VP8, key frames only).
+
+import "std/bytes"
+import "std/hash"
+
+/// Top down, four bytes for each pixel: red, green, blue and alpha, which is not multiplied into them.
+pub struct Image { width: i64, height: i64, pixels: Vec(u8) }
+/// The file is damaged, too large or no WebP.
+pub struct WebpError { message: str }
+/// What is wrong.
+pub fn WebpError.show(self: WebpError) -> str { self.message }
+
+const MOST = 64000000
+
+// RFC 6386, 13.4: how likely each of the probabilities below is replaced.
+const UPDATE: [u8; 1056] = [
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 176, 246, 255, 255, 255, 255, 255, 255, 255, 255, 255, 223, 241, 252, 255, 255, 255, 255, 255, 255, 255,
+    255, 249, 253, 253, 255, 255, 255, 255, 255, 255, 255, 255, 255, 244, 252, 255, 255, 255, 255, 255, 255, 255, 255, 234, 254, 254, 255,
+    255, 255, 255, 255, 255, 255, 255, 253, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 246, 254, 255, 255, 255, 255, 255, 255,
+    255, 255, 239, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255, 254, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 248, 254,
+    255, 255, 255, 255, 255, 255, 255, 255, 251, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255, 251, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255, 254, 255,
+    254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 254, 253, 255, 254, 255, 255, 255, 255, 255, 255, 250, 255, 254, 255, 254, 255, 255,
+    255, 255, 255, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 217, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 225, 252, 241, 253, 255, 255, 254, 255, 255, 255, 255, 234, 250, 241, 250, 253, 255, 253, 254, 255, 255, 255,
+    255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 223, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255, 238, 253, 254, 254, 255,
+    255, 255, 255, 255, 255, 255, 255, 248, 254, 255, 255, 255, 255, 255, 255, 255, 255, 249, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 253, 255, 255, 255, 255, 255, 255, 255, 255, 255, 247, 254, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 253, 254, 255, 255, 255, 255, 255, 255,
+    255, 255, 252, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 254, 254,
+    255, 255, 255, 255, 255, 255, 255, 255, 253, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 254, 253, 255, 255, 255, 255, 255, 255, 255, 255, 250, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 254, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 186, 251, 250, 255, 255, 255, 255, 255, 255, 255, 255, 234,
+    251, 244, 254, 255, 255, 255, 255, 255, 255, 255, 251, 251, 243, 253, 254, 255, 254, 255, 255, 255, 255, 255, 253, 254, 255, 255, 255,
+    255, 255, 255, 255, 255, 236, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255, 251, 253, 253, 254, 254, 255, 255, 255, 255, 255, 255,
+    255, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255, 254, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 254, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 248, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 250, 254, 252, 254, 255, 255, 255,
+    255, 255, 255, 255, 248, 254, 249, 253, 255, 255, 255, 255, 255, 255, 255, 255, 253, 253, 255, 255, 255, 255, 255, 255, 255, 255, 246,
+    253, 253, 255, 255, 255, 255, 255, 255, 255, 255, 252, 254, 251, 254, 254, 255, 255, 255, 255, 255, 255, 255, 254, 252, 255, 255, 255,
+    255, 255, 255, 255, 255, 248, 254, 253, 255, 255, 255, 255, 255, 255, 255, 255, 253, 255, 254, 254, 255, 255, 255, 255, 255, 255, 255,
+    255, 251, 254, 255, 255, 255, 255, 255, 255, 255, 255, 245, 251, 254, 255, 255, 255, 255, 255, 255, 255, 255, 253, 253, 254, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 251, 253, 255, 255, 255, 255, 255, 255, 255, 255, 252, 253, 254, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 252, 255, 255, 255, 255, 255, 255, 255, 255, 255, 249, 255, 254, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 253, 255, 255, 255, 255, 255, 255,
+    255, 255, 250, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255
+]
+
+// 13.5: probabilities of the parts of a coefficient: 4 kinds of blocks, 8 bands, 3 contexts, 11 each.
+const USUAL: [u8; 1056] = [
+    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    128, 128, 128, 128, 128, 128, 253, 136, 254, 255, 228, 219, 128, 128, 128, 128, 128, 189, 129, 242, 255, 227, 213, 255, 219, 128, 128,
+    128, 106, 126, 227, 252, 214, 209, 255, 255, 128, 128, 128, 1, 98, 248, 255, 236, 226, 255, 255, 128, 128, 128, 181, 133, 238, 254, 221,
+    234, 255, 154, 128, 128, 128, 78, 134, 202, 247, 198, 180, 255, 219, 128, 128, 128, 1, 185, 249, 255, 243, 255, 128, 128, 128, 128, 128,
+    184, 150, 247, 255, 236, 224, 128, 128, 128, 128, 128, 77, 110, 216, 255, 236, 230, 128, 128, 128, 128, 128, 1, 101, 251, 255, 241, 255,
+    128, 128, 128, 128, 128, 170, 139, 241, 252, 236, 209, 255, 255, 128, 128, 128, 37, 116, 196, 243, 228, 255, 255, 255, 128, 128, 128, 1,
+    204, 254, 255, 245, 255, 128, 128, 128, 128, 128, 207, 160, 250, 255, 238, 128, 128, 128, 128, 128, 128, 102, 103, 231, 255, 211, 171,
+    128, 128, 128, 128, 128, 1, 152, 252, 255, 240, 255, 128, 128, 128, 128, 128, 177, 135, 243, 255, 234, 225, 128, 128, 128, 128, 128, 80,
+    129, 211, 255, 194, 224, 128, 128, 128, 128, 128, 1, 1, 255, 128, 128, 128, 128, 128, 128, 128, 128, 246, 1, 255, 128, 128, 128, 128,
+    128, 128, 128, 128, 255, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 198, 35, 237, 223, 193, 187, 162, 160, 145, 155, 62, 131, 45,
+    198, 221, 172, 176, 220, 157, 252, 221, 1, 68, 47, 146, 208, 149, 167, 221, 162, 255, 223, 128, 1, 149, 241, 255, 221, 224, 255, 255,
+    128, 128, 128, 184, 141, 234, 253, 222, 220, 255, 199, 128, 128, 128, 81, 99, 181, 242, 176, 190, 249, 202, 255, 255, 128, 1, 129, 232,
+    253, 214, 197, 242, 196, 255, 255, 128, 99, 121, 210, 250, 201, 198, 255, 202, 128, 128, 128, 23, 91, 163, 242, 170, 187, 247, 210, 255,
+    255, 128, 1, 200, 246, 255, 234, 255, 128, 128, 128, 128, 128, 109, 178, 241, 255, 231, 245, 255, 255, 128, 128, 128, 44, 130, 201, 253,
+    205, 192, 255, 255, 128, 128, 128, 1, 132, 239, 251, 219, 209, 255, 165, 128, 128, 128, 94, 136, 225, 251, 218, 190, 255, 255, 128, 128,
+    128, 22, 100, 174, 245, 186, 161, 255, 199, 128, 128, 128, 1, 182, 249, 255, 232, 235, 128, 128, 128, 128, 128, 124, 143, 241, 255, 227,
+    234, 128, 128, 128, 128, 128, 35, 77, 181, 251, 193, 211, 255, 205, 128, 128, 128, 1, 157, 247, 255, 236, 231, 255, 255, 128, 128, 128,
+    121, 141, 235, 255, 225, 227, 255, 255, 128, 128, 128, 45, 99, 188, 251, 195, 217, 255, 224, 128, 128, 128, 1, 1, 251, 255, 213, 255,
+    128, 128, 128, 128, 128, 203, 1, 248, 255, 255, 128, 128, 128, 128, 128, 128, 137, 1, 177, 255, 224, 255, 128, 128, 128, 128, 128, 253,
+    9, 248, 251, 207, 208, 255, 192, 128, 128, 128, 175, 13, 224, 243, 193, 185, 249, 198, 255, 255, 128, 73, 17, 171, 221, 161, 179, 236,
+    167, 255, 234, 128, 1, 95, 247, 253, 212, 183, 255, 255, 128, 128, 128, 239, 90, 244, 250, 211, 209, 255, 255, 128, 128, 128, 155, 77,
+    195, 248, 188, 195, 255, 255, 128, 128, 128, 1, 24, 239, 251, 218, 219, 255, 205, 128, 128, 128, 201, 51, 219, 255, 196, 186, 128, 128,
+    128, 128, 128, 69, 46, 190, 239, 201, 218, 255, 228, 128, 128, 128, 1, 191, 251, 255, 255, 128, 128, 128, 128, 128, 128, 223, 165, 249,
+    255, 213, 255, 128, 128, 128, 128, 128, 141, 124, 248, 255, 255, 128, 128, 128, 128, 128, 128, 1, 16, 248, 255, 255, 128, 128, 128, 128,
+    128, 128, 190, 36, 230, 255, 236, 255, 128, 128, 128, 128, 128, 149, 1, 255, 128, 128, 128, 128, 128, 128, 128, 128, 1, 226, 255, 128,
+    128, 128, 128, 128, 128, 128, 128, 247, 192, 255, 128, 128, 128, 128, 128, 128, 128, 128, 240, 128, 255, 128, 128, 128, 128, 128, 128,
+    128, 128, 1, 134, 252, 255, 255, 128, 128, 128, 128, 128, 128, 213, 62, 250, 255, 255, 128, 128, 128, 128, 128, 128, 55, 93, 255, 128,
+    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 202, 24, 213, 235, 186, 191, 220, 160, 240, 175, 255, 126, 38, 182,
+    232, 169, 184, 228, 174, 255, 187, 128, 61, 46, 138, 219, 151, 178, 240, 170, 255, 216, 128, 1, 112, 230, 250, 199, 191, 247, 159, 255,
+    255, 128, 166, 109, 228, 252, 211, 215, 255, 174, 128, 128, 128, 39, 77, 162, 232, 172, 180, 245, 178, 255, 255, 128, 1, 52, 220, 246,
+    198, 199, 249, 220, 255, 255, 128, 124, 74, 191, 243, 183, 193, 250, 221, 255, 255, 128, 24, 71, 130, 219, 154, 170, 243, 182, 255, 255,
+    128, 1, 182, 225, 249, 219, 240, 255, 224, 128, 128, 128, 149, 150, 226, 252, 216, 205, 255, 171, 128, 128, 128, 28, 108, 170, 242, 183,
+    194, 254, 223, 255, 255, 128, 1, 81, 230, 252, 204, 203, 255, 192, 128, 128, 128, 123, 102, 209, 247, 188, 196, 255, 233, 128, 128, 128,
+    20, 95, 153, 243, 164, 173, 255, 203, 128, 128, 128, 1, 222, 248, 255, 216, 213, 128, 128, 128, 128, 128, 168, 175, 246, 252, 235, 205,
+    255, 255, 128, 128, 128, 47, 116, 215, 255, 211, 212, 255, 255, 128, 128, 128, 1, 121, 236, 253, 212, 214, 255, 255, 128, 128, 128, 141,
+    84, 213, 252, 201, 202, 255, 219, 128, 128, 128, 42, 80, 160, 240, 162, 185, 255, 205, 128, 128, 128, 1, 1, 255, 128, 128, 128, 128,
+    128, 128, 128, 128, 244, 1, 255, 128, 128, 128, 128, 128, 128, 128, 128, 238, 1, 255, 128, 128, 128, 128, 128, 128, 128, 128
+]
+
+// 11.5: probabilities of the ways to predict a small block, by those above and to the left.
+const MODES: [u8; 900] = [
+    231, 120, 48, 89, 115, 113, 120, 152, 112, 152, 179, 64, 126, 170, 118, 46, 70, 95, 175, 69, 143, 80, 85, 82, 72, 155, 103, 56, 58, 10,
+    171, 218, 189, 17, 13, 152, 144, 71, 10, 38, 171, 213, 144, 34, 26, 114, 26, 17, 163, 44, 195, 21, 10, 173, 121, 24, 80, 195, 26, 62,
+    44, 64, 85, 170, 46, 55, 19, 136, 160, 33, 206, 71, 63, 20, 8, 114, 114, 208, 12, 9, 226, 81, 40, 11, 96, 182, 84, 29, 16, 36, 134, 183,
+    89, 137, 98, 101, 106, 165, 148, 72, 187, 100, 130, 157, 111, 32, 75, 80, 66, 102, 167, 99, 74, 62, 40, 234, 128, 41, 53, 9, 178, 241,
+    141, 26, 8, 107, 104, 79, 12, 27, 217, 255, 87, 17, 7, 74, 43, 26, 146, 73, 166, 49, 23, 157, 65, 38, 105, 160, 51, 52, 31, 115, 128,
+    87, 68, 71, 44, 114, 51, 15, 186, 23, 47, 41, 14, 110, 182, 183, 21, 17, 194, 66, 45, 25, 102, 197, 189, 23, 18, 22, 88, 88, 147, 150,
+    42, 46, 45, 196, 205, 43, 97, 183, 117, 85, 38, 35, 179, 61, 39, 53, 200, 87, 26, 21, 43, 232, 171, 56, 34, 51, 104, 114, 102, 29, 93,
+    77, 107, 54, 32, 26, 51, 1, 81, 43, 31, 39, 28, 85, 171, 58, 165, 90, 98, 64, 34, 22, 116, 206, 23, 34, 43, 166, 73, 68, 25, 106, 22,
+    64, 171, 36, 225, 114, 34, 19, 21, 102, 132, 188, 16, 76, 124, 62, 18, 78, 95, 85, 57, 50, 48, 51, 193, 101, 35, 159, 215, 111, 89, 46,
+    111, 60, 148, 31, 172, 219, 228, 21, 18, 111, 112, 113, 77, 85, 179, 255, 38, 120, 114, 40, 42, 1, 196, 245, 209, 10, 25, 109, 100, 80,
+    8, 43, 154, 1, 51, 26, 71, 88, 43, 29, 140, 166, 213, 37, 43, 154, 61, 63, 30, 155, 67, 45, 68, 1, 209, 142, 78, 78, 16, 255, 128, 34,
+    197, 171, 41, 40, 5, 102, 211, 183, 4, 1, 221, 51, 50, 17, 168, 209, 192, 23, 25, 82, 125, 98, 42, 88, 104, 85, 117, 175, 82, 95, 84,
+    53, 89, 128, 100, 113, 101, 45, 75, 79, 123, 47, 51, 128, 81, 171, 1, 57, 17, 5, 71, 102, 57, 53, 41, 49, 115, 21, 2, 10, 102, 255, 166,
+    23, 6, 38, 33, 13, 121, 57, 73, 26, 1, 85, 41, 10, 67, 138, 77, 110, 90, 47, 114, 101, 29, 16, 10, 85, 128, 101, 196, 26, 57, 18, 10,
+    102, 102, 213, 34, 20, 43, 117, 20, 15, 36, 163, 128, 68, 1, 26, 138, 31, 36, 171, 27, 166, 38, 44, 229, 67, 87, 58, 169, 82, 115, 26,
+    59, 179, 63, 59, 90, 180, 59, 166, 93, 73, 154, 40, 40, 21, 116, 143, 209, 34, 39, 175, 57, 46, 22, 24, 128, 1, 54, 17, 37, 47, 15, 16,
+    183, 34, 223, 49, 45, 183, 46, 17, 33, 183, 6, 98, 15, 32, 183, 65, 32, 73, 115, 28, 128, 23, 128, 205, 40, 3, 9, 115, 51, 192, 18, 6,
+    223, 87, 37, 9, 115, 59, 77, 64, 21, 47, 104, 55, 44, 218, 9, 54, 53, 130, 226, 64, 90, 70, 205, 40, 41, 23, 26, 57, 54, 57, 112, 184,
+    5, 41, 38, 166, 213, 30, 34, 26, 133, 152, 116, 10, 32, 134, 75, 32, 12, 51, 192, 255, 160, 43, 51, 39, 19, 53, 221, 26, 114, 32, 73,
+    255, 31, 9, 65, 234, 2, 15, 1, 118, 73, 88, 31, 35, 67, 102, 85, 55, 186, 85, 56, 21, 23, 111, 59, 205, 45, 37, 192, 55, 38, 70, 124,
+    73, 102, 1, 34, 98, 102, 61, 71, 37, 34, 53, 31, 243, 192, 69, 60, 71, 38, 73, 119, 28, 222, 37, 68, 45, 128, 34, 1, 47, 11, 245, 171,
+    62, 17, 19, 70, 146, 85, 55, 62, 70, 75, 15, 9, 9, 64, 255, 184, 119, 16, 37, 43, 37, 154, 100, 163, 85, 160, 1, 63, 9, 92, 136, 28, 64,
+    32, 201, 85, 86, 6, 28, 5, 64, 255, 25, 248, 1, 56, 8, 17, 132, 137, 255, 55, 116, 128, 58, 15, 20, 82, 135, 57, 26, 121, 40, 164, 50,
+    31, 137, 154, 133, 25, 35, 218, 51, 103, 44, 131, 131, 123, 31, 6, 158, 86, 40, 64, 135, 148, 224, 45, 183, 128, 22, 26, 17, 131, 240,
+    154, 14, 1, 209, 83, 12, 13, 54, 192, 255, 68, 47, 28, 45, 16, 21, 91, 64, 222, 7, 1, 197, 56, 21, 39, 155, 60, 138, 23, 102, 213, 85,
+    26, 85, 85, 128, 128, 32, 146, 171, 18, 11, 7, 63, 144, 171, 4, 4, 246, 35, 27, 10, 146, 174, 171, 12, 26, 128, 190, 80, 35, 99, 180,
+    80, 126, 54, 45, 85, 126, 47, 87, 176, 51, 41, 20, 32, 101, 75, 128, 139, 118, 146, 116, 128, 85, 56, 41, 15, 176, 236, 85, 37, 9, 62,
+    146, 36, 19, 30, 171, 255, 97, 27, 20, 71, 30, 17, 119, 118, 255, 17, 18, 138, 101, 38, 60, 138, 55, 70, 43, 26, 142, 138, 45, 61, 62,
+    219, 1, 81, 188, 64, 32, 41, 20, 117, 151, 142, 20, 21, 163, 112, 19, 12, 61, 195, 128, 48, 4, 24
+]
+
+// 14.1: steps of the first coefficient, and of the others.
+const DC: [i32; 128] = [
+    4, 5, 6, 7, 8, 9, 10, 10, 11, 12, 13, 14, 15, 16, 17, 17, 18, 19, 20, 20, 21, 21, 22, 22, 23, 23, 24, 25, 25, 26, 27, 28, 29, 30, 31,
+    32, 33, 34, 35, 36, 37, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63,
+    64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 91, 93, 95, 96, 98, 100,
+    101, 102, 104, 106, 108, 110, 112, 114, 116, 118, 122, 124, 126, 128, 130, 132, 134, 136, 138, 140, 143, 145, 148, 151, 154, 157
+]
+
+const AC: [i32; 128] = [
+    4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38,
+    39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 60, 62, 64, 66, 68, 70, 72, 74, 76, 78, 80, 82, 84, 86,
+    88, 90, 92, 94, 96, 98, 100, 102, 104, 106, 108, 110, 112, 114, 116, 119, 122, 125, 128, 131, 134, 137, 140, 143, 146, 149, 152, 155,
+    158, 161, 164, 167, 170, 173, 177, 181, 185, 189, 193, 197, 201, 205, 209, 213, 217, 221, 225, 229, 234, 239, 245, 249, 254, 259, 264,
+    269, 274, 279, 284
+]
+
+// RFC 9649, 5.2.2: the first 120 distances are pixels close by: how far left, how far up.
+const NEAR: [i8; 240] = [
+    0, 1, 1, 0, 1, 1, -1, 1, 0, 2, 2, 0, 1, 2, -1, 2, 2, 1, -2, 1, 2, 2, -2, 2, 0, 3, 3, 0, 1, 3, -1, 3, 3, 1, -3, 1, 2, 3, -2, 3, 3, 2, -3,
+    2, 0, 4, 4, 0, 1, 4, -1, 4, 4, 1, -4, 1, 3, 3, -3, 3, 2, 4, -2, 4, 4, 2, -4, 2, 0, 5, 3, 4, -3, 4, 4, 3, -4, 3, 5, 0, 1, 5, -1, 5, 5, 1,
+    -5, 1, 2, 5, -2, 5, 5, 2, -5, 2, 4, 4, -4, 4, 3, 5, -3, 5, 5, 3, -5, 3, 0, 6, 6, 0, 1, 6, -1, 6, 6, 1, -6, 1, 2, 6, -2, 6, 6, 2, -6, 2,
+    4, 5, -4, 5, 5, 4, -5, 4, 3, 6, -3, 6, 6, 3, -6, 3, 0, 7, 7, 0, 1, 7, -1, 7, 5, 5, -5, 5, 7, 1, -7, 1, 4, 6, -4, 6, 6, 4, -6, 4, 2, 7,
+    -2, 7, 7, 2, -7, 2, 3, 7, -3, 7, 7, 3, -7, 3, 5, 6, -5, 6, 6, 5, -6, 5, 8, 0, 4, 7, -4, 7, 7, 4, -7, 4, 8, 1, 8, 2, 6, 6, -6, 6, 8, 3,
+    5, 7, -5, 7, 7, 5, -7, 5, 8, 4, 6, 7, -6, 7, 7, 6, -7, 6, 8, 5, 7, 7, -7, 7, 8, 6, 8, 7
+]
+
+// ---- lossless
+
+// Bits from the lowest of each byte on. Past the end there are zeros, and `over` tells.
+struct Bits { d: Vec(u8), p: i64, end: i64, acc: u64 = 0, n: i64 = 0, over: bool = false }
+
+fn Bits.fill(mut self: Bits) {
+    while self.n <= 56 {
+        if self.p < self.end { self.acc = self.acc | (self.d[self.p].to_u64() << self.n) }
+        else if self.p > self.end + 16 { self.over = true }
+        self.p += 1
+        self.n += 8
+    }
+}
+
+fn Bits.read(mut self: Bits, count: i64) -> i64 requires count >= 0 && count <= 24 {
+    if self.n < count { self.fill() }
+    let x = (self.acc & ((1.to_u64() << count) - 1)).to_i64()
+    self.acc = self.acc >> count
+    self.n -= count
+    x
+}
+
+// Many prefix codes in one: for each a table of 256 entries for the next eight bits, and what is needed to go on
+// one bit at a time when a code is longer. An entry is 16 * symbol + length; length 0 with a symbol takes no bits.
+struct Codes { root: Vec(i32) = [], count: Vec(i32) = [], first: Vec(i32) = [], sorted: Vec(i32) = [] }
+
+fn Codes.add(mut self: Codes, lengths: Vec(u8)) !alloc -> Option(bool) {
+    let count = Vec.filled(16, 0)
+    let used = 0
+    let only = 0
+    for s, l in lengths {
+        if l == 0 { continue }
+        count[l.to_i64()] += 1
+        used += 1
+        only = s
+    }
+    let base = self.root.len()
+    self.first.push(self.sorted.len().to_i32())
+    if used <= 1 {
+        // One symbol needs no bits. A code without any is only an error if somebody uses it.
+        for _i in 0..256 { self.root.push(if used == 1 { (only * 16).to_i32() } else { 0 }) }
+        for _i in 0..16 { self.count.push(0) }
+        return .some(true)
+    }
+    let left = 1
+    for l in 1..16 {
+        left = left * 2 - count[l]
+        if left < 0 { return .none }
+    }
+    if left != 0 { return .none }
+    let start = Vec.filled(17, 0)
+    let code = Vec.filled(17, 0)
+    let c = 0
+    for l in 1..16 {
+        start[l + 1] = start[l] + count[l]
+        code[l] = c
+        c = (c + count[l]) * 2
+    }
+    for _i in 0..256 { self.root.push(-1) }
+    let from = self.sorted.len()
+    for _i in 0..used { self.sorted.push(0) }
+    for s, long in lengths {
+        let l = long.to_i64()
+        if l == 0 { continue }
+        self.sorted[from + start[l]] = s.to_i32()
+        start[l] += 1
+        if l <= 8 {
+            // The code backwards, and all that can follow it.
+            let back = 0
+            for i in 0..l { back = back * 2 + (code[l] >> i) % 2 }
+            while back < 256 {
+                self.root[base + back] = (s * 16 + l).to_i32()
+                back += 1 << l
+            }
+        }
+        code[l] += 1
+    }
+    for x in count { self.count.push(x.to_i32()) }
+    .some(true)
+}
+
+fn Codes.next(self: Codes, k: i64, mut b: Bits) -> i64 {
+    if b.n < 16 { b.fill() }
+    let e = self.root[k * 256 + (b.acc & 255).to_i64()].to_i64()
+    if e >= 0 {
+        let l = e % 16
+        b.acc = b.acc >> l
+        b.n -= l
+        return e / 16
+    }
+    let code = 0
+    let first = 0
+    let at = self.first[k].to_i64()
+    for l in 1..16 {
+        code = code * 2 + (b.acc & 1).to_i64()
+        b.acc = b.acc >> 1
+        b.n -= 1
+        let c = self.count[k * 16 + l].to_i64()
+        if code - first < c { return self.sorted[at + code - first].to_i64() }
+        at += c
+        first = (first + c) * 2
+    }
+    b.over = true
+    0
+}
+
+const ORDER: [u8; 19] = [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+
+// The lengths of the codes of `size` symbols.
+fn lengths(mut b: Bits, size: i64) !alloc -> Option(Vec(u8)) {
+    let out: Vec(u8) = Vec.filled(size, 0)
+    if b.read(1) == 1 {
+        let two = b.read(1) == 1
+        let s = b.read(if b.read(1) == 1 { 8 } else { 1 })
+        if s >= size { return .none }
+        out[s] = 1
+        if two {
+            let t = b.read(8)
+            if t >= size { return .none }
+            out[t] = 1
+        }
+        return .some(out)
+    }
+    let how: Vec(u8) = Vec.filled(19, 0)
+    for i in 0..4 + b.read(4) { how[ORDER[i].to_i64()] = b.read(3).to_u8() }
+    let codes = Codes {}
+    let _ = codes.add(how)?
+    let left = size
+    if b.read(1) == 1 {
+        let n = 2 + 2 * b.read(3)
+        left = 2 + b.read(n)
+        if left > size { return .none }
+    }
+    let last: u8 = 8
+    let i = 0
+    while i < size && left > 0 {
+        left -= 1
+        let c = codes.next(0, mut b)
+        if b.over { return .none }
+        if c < 16 {
+            out[i] = c.to_u8()
+            if c != 0 { last = c.to_u8() }
+            i += 1
+            continue
+        }
+        let n = if c == 16 { 3 + b.read(2) } else if c == 17 { 3 + b.read(3) } else { 11 + b.read(7) }
+        if i + n > size { return .none }
+        if c == 16 { for k in 0..n { out[i + k] = last } }
+        i += n
+    }
+    .some(out)
+}
+
+fn part_of(w: i64, bits: i64) -> i64 requires bits >= 0 && bits < 32 { (w + (1 << bits) - 1) >> bits }
+
+// A number of up to 21 bits: its size as a symbol, and the rest as it is.
+fn Bits.long(mut self: Bits, symbol: i64) -> i64 {
+    if symbol < 4 { return symbol + 1 }
+    let extra = min((symbol - 2) / 2, 24)
+    ((2 + symbol % 2) << extra) + self.read(extra) + 1
+}
+
+// Pixels as alpha, red, green, blue from the highest byte on. `whole` is the picture itself; only it can use
+// different codes in different places.
+fn pixels(mut b: Bits, w: i64, h: i64, whole: bool) !alloc -> Option(Vec(u32)) {
+    let cache_bits = if b.read(1) == 1 { b.read(4) } else { 0 }
+    if cache_bits > 11 { return .none }
+    let cache: Vec(u32) = Vec.filled(1 << cache_bits, 0)
+    let shift = 32 - cache_bits
+    let groups: Vec(u32) = []
+    let tile = 0
+    let count = 1
+    if whole && b.read(1) == 1 {
+        tile = b.read(3) + 2
+        groups = pixels(mut b, part_of(w, tile), part_of(h, tile), false)?
+        for i in 0..groups.len() {
+            groups[i] = (groups[i] >> 8) & 0xffff
+            count = max(count, groups[i].to_i64() + 1)
+        }
+    }
+    // The numbers of the groups may have gaps. Those that nobody uses are read and not kept.
+    let place = Vec.filled(count, if groups.is_empty() { 0 } else { -1 })
+    for g in groups { place[g.to_i64()] = 0 }
+    let codes = Codes {}
+    let kept = 0
+    for g in 0..count {
+        for size in [280 + (if cache_bits > 0 { 1 << cache_bits } else { 0 }), 256, 256, 256, 40] {
+            let l = lengths(mut b, size)?
+            if place[g] >= 0 { let _ = codes.add(l)? }
+        }
+        if b.over { return .none }
+        if place[g] >= 0 {
+            place[g] = kept
+            kept += 1
+        }
+    }
+    for i in 0..groups.len() { groups[i] = place[groups[i].to_i64()].to_u32() }
+    let tiles = part_of(w, tile)
+    let total = w * h
+    let out: Vec(u32) = Vec.filled(total, 0)
+    let g = 0
+    let x = 0
+    let y = 0
+    let i = 0
+    // Up to where the pixels are in the cache already.
+    let cached = 0
+    while i < total {
+        if !groups.is_empty() && (x & ((1 << tile) - 1)) == 0 { g = groups[(y >> tile) * tiles + (x >> tile)].to_i64() * 5 }
+        let s = codes.next(g, mut b)
+        if s < 256 {
+            let r = codes.next(g + 1, mut b)
+            let blue = codes.next(g + 2, mut b)
+            let a = codes.next(g + 3, mut b)
+            let p = (a.to_u32() << 24) | (r.to_u32() << 16) | (s.to_u32() << 8) | blue.to_u32()
+            out[i] = p
+            i += 1
+            x += 1
+            if x == w {
+                x = 0
+                y += 1
+                if b.over { return .none }
+            }
+            continue
+        }
+        if s < 280 {
+            let n = b.long(s - 256)
+            let far = b.long(codes.next(g + 4, mut b))
+            let d = if far > 120 { far - 120 } else { max(NEAR[2 * far - 2].to_i64() + NEAR[2 * far - 1].to_i64() * w, 1) }
+            if d > i || i + n > total || b.over { return .none }
+            for k in i..i + n { out[k] = out[k - d] }
+            i += n
+            x += n
+            while x >= w {
+                x -= w
+                y += 1
+            }
+            // It may have come into another part, but not to the edge of one.
+            if !groups.is_empty() && x > 0 && i < total { g = groups[(y >> tile) * tiles + (x >> tile)].to_i64() * 5 }
+            continue
+        }
+        if cache_bits == 0 { return .none }
+        while cached < i {
+            let p = out[cached]
+            cache[(p.wrapping_mul(0x1e35a7bd) >> shift).to_i64()] = p
+            cached += 1
+        }
+        out[i] = cache[s - 280]
+        i += 1
+        x += 1
+        if x == w {
+            x = 0
+            y += 1
+        }
+    }
+    if b.over { .none } else { .some(out) }
+}
+
+// Adds each of the four bytes by itself.
+fn plus(a: u32, b: u32) -> u32 { (((a & 0xff00ff00).wrapping_add(b & 0xff00ff00)) & 0xff00ff00) | (((a & 0xff00ff).wrapping_add(b & 0xff00ff)) & 0xff00ff) }
+fn half(a: u32, b: u32) -> u32 { (((a ^ b) & 0xfefefefe) >> 1).wrapping_add(a & b) }
+fn at(p: u32, i: i64) -> i64 requires i >= 0 && i < 32 { ((p >> i) & 255).to_i64() }
+
+fn select(l: u32, t: u32, c: u32) !alloc -> u32 {
+    let d = 0
+    for i in [0, 8, 16, 24] { d += (at(t, i) - at(c, i)).abs() - (at(l, i) - at(c, i)).abs() }
+    if d < 0 { l } else { t }
+}
+
+fn mixed(l: u32, t: u32, c: u32, halved: bool) !alloc -> u32 {
+    let out: u32 = 0
+    for i in [0, 8, 16, 24] {
+        let v = if halved {
+            let m = at(half(l, t), i)
+            // Rounded towards zero.
+            m + (m - at(c, i)) / 2
+        } else { at(l, i) + at(t, i) - at(c, i) }
+        out = out | (clamp(v, 0, 255).to_u32() << i)
+    }
+    out
+}
+
+fn unpredict(mut p: Vec(u32), w: i64, h: i64, bits: i64, modes: Vec(u32)) !alloc {
+    let tiles = part_of(w, bits)
+    p[0] = plus(p[0], 0xff000000)
+    for x in 1..w { p[x] = plus(p[x], p[x - 1]) }
+    for y in 1..h {
+        let row = y * w
+        p[row] = plus(p[row], p[row - w])
+        let mode: u32 = 0
+        for x in 1..w {
+            if x == 1 || (x & ((1 << bits) - 1)) == 0 { mode = (modes[(y >> bits) * tiles + (x >> bits)] >> 8) & 15 }
+            let i = row + x
+            let l = p[i - 1]
+            let t = p[i - w]
+            // To the right of the last pixel is the first of this row.
+            let guess: u32 = match mode {
+                1 => l
+                2 => t
+                3 => p[i - w + 1]
+                4 => p[i - w - 1]
+                5 => half(half(l, p[i - w + 1]), t)
+                6 => half(l, p[i - w - 1])
+                7 => half(l, t)
+                8 => half(p[i - w - 1], t)
+                9 => half(t, p[i - w + 1])
+                10 => half(half(l, p[i - w - 1]), half(t, p[i - w + 1]))
+                11 => select(l, t, p[i - w - 1])
+                12 => mixed(l, t, p[i - w - 1], false)
+                13 => mixed(l, t, p[i - w - 1], true)
+                _ => 0xff000000
+            }
+            p[i] = plus(p[i], guess)
+        }
+    }
+}
+
+fn byte(x: i64) -> i64 { if x >= 128 { x - 256 } else { x } }
+
+fn recolor(mut p: Vec(u32), w: i64, h: i64, bits: i64, by: Vec(u32)) !alloc {
+    let tiles = part_of(w, bits)
+    for y in 0..h {
+        let m: u32 = 0
+        for x in 0..w {
+            if (x & ((1 << bits) - 1)) == 0 { m = by[(y >> bits) * tiles + (x >> bits)] }
+            let v = p[y * w + x]
+            let g = byte(at(v, 8))
+            let r = (at(v, 16) + ((byte(at(m, 0)) * g) >> 5)) & 255
+            let b = (at(v, 0) + ((byte(at(m, 8)) * g) >> 5) + ((byte(at(m, 16)) * byte(r)) >> 5)) & 255
+            p[y * w + x] = (v & 0xff00ff00) | (r.to_u32() << 16) | b.to_u32()
+        }
+    }
+}
+
+struct Change { kind: i64, bits: i64 = 0, data: Vec(u32) = [], w: i64 }
+
+// A stream of pixels with all that was done to them before, undone.
+fn stream(mut b: Bits, w: i64, h: i64) !alloc -> Option(Vec(u32)) {
+    let changes: Vec(Change) = []
+    let wide = w
+    while b.read(1) == 1 {
+        let kind = b.read(2)
+        if changes.any(|c| c.kind == kind) { return .none }
+        let c = Change { kind, w: wide }
+        if kind == 0 || kind == 1 {
+            c.bits = b.read(3) + 2
+            c.data = pixels(mut b, part_of(wide, c.bits), part_of(h, c.bits), false)?
+        } else if kind == 3 {
+            let n = b.read(8) + 1
+            c.data = pixels(mut b, n, 1, false)?
+            for i in 1..n { c.data[i] = plus(c.data[i], c.data[i - 1]) }
+            c.bits = if n > 16 { 0 } else if n > 4 { 1 } else if n > 2 { 2 } else { 3 }
+            wide = part_of(wide, c.bits)
+        }
+        changes.push(c)
+    }
+    let p = pixels(mut b, wide, h, true)?
+    while let .some(c) = changes.pop() {
+        match c.kind {
+            0 => unpredict(mut p, c.w, h, c.bits, c.data)
+            1 => recolor(mut p, c.w, h, c.bits, c.data)
+            2 => {
+                for i in 0..p.len() {
+                    let v = p[i]
+                    let g = (v >> 8) & 255
+                    p[i] = (v & 0xff00ff00) | (((v & 0xff00ff).wrapping_add(g | (g << 16))) & 0xff00ff)
+                }
+            }
+            _ => {
+                let out: Vec(u32) = Vec.filled(c.w * h, 0)
+                let each = 8 >> c.bits
+                let mask = (1 << each) - 1
+                let row = part_of(c.w, c.bits)
+                for y in 0..h {
+                    for x in 0..c.w {
+                        let k = (at(p[y * row + (x >> c.bits)], 8) >> ((x & ((1 << c.bits) - 1)) * each)) & mask
+                        out[y * c.w + x] = c.data.get(k) ?? 0
+                    }
+                }
+                p = out
+            }
+        }
+    }
+    .some(p)
+}
+
+struct Size { w: i64, h: i64 }
+
+fn lossless_size(d: Vec(u8), p: i64, end: i64) -> Option(Size) {
+    if p + 5 > end || d[p] != 0x2f { return .none }
+    let b = Bits { d, p: p + 1, end }
+    let w = b.read(14) + 1
+    let h = b.read(14) + 1
+    let _ = b.read(1)
+    if b.read(3) != 0 { .none } else { .some(Size { w, h }) }
+}
+
+fn lossless(d: Vec(u8), p: i64, end: i64, most: i64) !alloc -> Option(Image) {
+    let s = lossless_size(d, p, end)?
+    if s.w * s.h > most { return .none }
+    let b = Bits { d, p: p + 5, end }
+    // Whether anything is transparent is only a hint in the header.
+    let px = stream(mut b, s.w, s.h)?
+    let out: Vec(u8) = Vec.filled(4 * s.w * s.h, 255)
+    for i, v in px {
+        out[4 * i] = at(v, 16).to_u8()
+        out[4 * i + 1] = at(v, 8).to_u8()
+        out[4 * i + 2] = at(v, 0).to_u8()
+        out[4 * i + 3] = at(v, 24).to_u8()
+    }
+    .some(Image { width: s.w, height: s.h, pixels: out })
+}
+
+// ---- lossy
+
+// The arithmetic decoder of RFC 6386, 7.3, with many bits at once.
+struct Bool { d: Vec(u8), p: i64, end: i64, value: u64 = 0, bits: i64 = -8, range: i64 = 254, over: i64 = 0 }
+
+// What has been read is always less than the range, which begins at 255. No encoder writes a first byte that is not,
+// and all that follows relies on it.
+fn begin(d: Vec(u8), p: i64, end: i64) -> Option(Bool) { if p < end && d[p] == 255 { .none } else { .some(Bool { d, p, end }) } }
+
+fn Bool.fill(mut self: Bool) {
+    while self.bits < 0 {
+        // Five bytes at a time leave room for what is there already.
+        for _i in 0..5 {
+            let x: u64 = 0
+            if self.p < self.end { x = self.d[self.p].to_u64() } else { self.over += 1 }
+            self.value = (self.value << 8) | x
+            self.p += 1
+            self.bits += 8
+        }
+    }
+}
+
+fn Bool.bit(mut self: Bool, prob: u8) -> i64 {
+    if self.bits < 0 { self.fill() }
+    let split = (self.range * prob.to_i64()) >> 8
+    let top = (self.value >> self.bits).to_i64()
+    let out = 0
+    let r = split
+    if top > split {
+        self.value = self.value - ((split + 1).to_u64() << self.bits)
+        r = self.range - split - 1
+        out = 1
+    }
+    // `range` is one less than the range. It is brought back above 126.
+    if r < 127 {
+        let n = (r + 1).to_u64().leading_zeros() - 56
+        r = ((r + 1) << n) - 1
+        self.bits -= n
+    }
+    self.range = r
+    out
+}
+
+fn Bool.number(mut self: Bool, count: i64) -> i64 {
+    let x = 0
+    for _i in 0..count { x = x * 2 + self.bit(128) }
+    x
+}
+
+fn Bool.signed(mut self: Bool, count: i64) -> i64 {
+    let x = self.number(count)
+    if self.bit(128) == 1 { -x } else { x }
+}
+// Zero, unless a bit says that there is more.
+fn Bool.maybe(mut self: Bool, count: i64) -> i64 { if self.bit(128) == 1 { self.signed(count) } else { 0 } }
+
+const BAND: [i64; 17] = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 0]
+const ZIGZAG: [i64; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15]
+const LARGE: [u8; 24] = [173, 148, 140, 0, 0, 0, 176, 155, 140, 135, 0, 0, 180, 157, 141, 134, 130, 0, 254, 254, 243, 230, 196, 177]
+const HUGE: [u8; 5] = [153, 140, 133, 130, 129]
+
+fn Bool.large(mut self: Bool, probs: Vec(u8), p: i64) -> i64 {
+    if self.bit(probs[p + 3]) == 0 { return if self.bit(probs[p + 4]) == 0 { 2 } else { 3 + self.bit(probs[p + 5]) } }
+    if self.bit(probs[p + 6]) == 0 {
+        if self.bit(probs[p + 7]) == 0 { return 5 + self.bit(159) }
+        let x = 7 + 2 * self.bit(165)
+        return x + self.bit(145)
+    }
+    let high = self.bit(probs[p + 8])
+    let kind = 2 * high + self.bit(probs[p + 9 + high])
+    let x = 0
+    for i in 0..6 {
+        let q = LARGE[kind * 6 + i]
+        if q == 0 { break }
+        x = x * 2 + self.bit(q)
+    }
+    if kind == 3 { for q in HUGE { x = x * 2 + self.bit(q) } }
+    x + 3 + (8 << kind)
+}
+
+// The coefficients of a small block, multiplied by their steps, into 16 places from `to` on. Gives the place after the last one.
+fn Bool.block(mut self: Bool, probs: Vec(u8), kind: i64, near: i64, from: i64, dc: i64, ac: i64, mut out: Vec(i32), to: i64) !alloc -> i64 {
+    let n = from
+    let p = ((kind * 8 + BAND[n]) * 3 + near) * 11
+    while n < 16 {
+        if self.bit(probs[p]) == 0 { return n }
+        while self.bit(probs[p + 1]) == 0 {
+            n += 1
+            if n == 16 { return 16 }
+            p = (kind * 8 + BAND[n]) * 33
+        }
+        let v = 1
+        let next = 1
+        if self.bit(probs[p + 2]) == 1 {
+            v = self.large(probs, p)
+            next = 2
+        }
+        if self.bit(128) == 1 { v = -v }
+        out[to + ZIGZAG[n]] = (v * (if n == 0 { dc } else { ac })).to_i32()
+        n += 1
+        p = ((kind * 8 + BAND[n]) * 3 + next) * 11
+    }
+    16
+}
+
+fn byte_of(x: i64) -> u8 { clamp(x, 0, 255).to_u8() }
+fn near_one(x: i64) -> i64 { ((x * 20091) >> 16) + x }
+fn near_half(x: i64) -> i64 { (x * 35468) >> 16 }
+
+// One plane of the picture with a border: a column to the left, a row above and four more to the right of it.
+struct Plane { w: i64, h: i64, row: i64, px: Vec(u8) }
+
+fn plane(w: i64, h: i64) !alloc -> Plane {
+    let row = w + 5
+    let p = Plane { w, h, row, px: Vec.filled(row * (h + 1), 129) }
+    for i in 0..row { p.px[i] = 127 }
+    p
+}
+
+// Adds what 16 coefficients stand for (14.3).
+fn Plane.add(mut self: Plane, i: i64, c: Vec(i32), from: i64) !alloc {
+    let t: [i64; 16] = [0; 16]
+    for k in 0..4 {
+        let c0 = c[from + k].to_i64()
+        let c1 = c[from + 4 + k].to_i64()
+        let c2 = c[from + 8 + k].to_i64()
+        let c3 = c[from + 12 + k].to_i64()
+        let a = c0 + c2
+        let b = c0 - c2
+        let e = near_half(c1) - near_one(c3)
+        let d = near_one(c1) + near_half(c3)
+        t[4 * k] = a + d
+        t[4 * k + 1] = b + e
+        t[4 * k + 2] = b - e
+        t[4 * k + 3] = a - d
+    }
+    for k in 0..4 {
+        let a = t[k] + 4 + t[8 + k]
+        let b = t[k] + 4 - t[8 + k]
+        let e = near_half(t[4 + k]) - near_one(t[12 + k])
+        let d = near_one(t[4 + k]) + near_half(t[12 + k])
+        let q = i + k * self.row
+        self.px[q] = byte_of(self.px[q].to_i64() + ((a + d) >> 3))
+        self.px[q + 1] = byte_of(self.px[q + 1].to_i64() + ((b + e) >> 3))
+        self.px[q + 2] = byte_of(self.px[q + 2].to_i64() + ((b - e) >> 3))
+        self.px[q + 3] = byte_of(self.px[q + 3].to_i64() + ((a - d) >> 3))
+    }
+}
+
+// A whole square from its edges (12.2): 0 the average, 1 from above, 2 from the left, 3 both and what changes along them.
+fn Plane.guess(mut self: Plane, i: i64, n: i64, mode: i64, left: bool, above: bool) !alloc {
+    let r = self.row
+    if mode == 0 {
+        let sum = 0
+        if above { for k in 0..n { sum += self.px[i - r + k].to_i64() } }
+        if left { for k in 0..n { sum += self.px[i - 1 + k * r].to_i64() } }
+        let v = if above && left { (sum + n) / (2 * n) } else if above || left { (sum + n / 2) / n } else { 128 }
+        for y in 0..n { for x in 0..n { self.px[i + y * r + x] = v.to_u8() } }
+        return
+    }
+    let corner = self.px[i - r - 1].to_i64()
+    for y in 0..n {
+        let l = self.px[i + y * r - 1]
+        for x in 0..n {
+            let t = self.px[i - r + x]
+            self.px[i + y * r + x] = if mode == 1 { t } else if mode == 2 { l } else { byte_of(l.to_i64() + t.to_i64() - corner) }
+        }
+    }
+}
+
+// How each pixel of a small block follows from the edge around it, for the six modes along a slope (12.3). The edge goes from
+// the lowest on the left up to the corner and then to the right. 2i is between i and i + 1, 2i + 1 around i.
+const SLOPES: [u8; 96] = [
+    15, 17, 19, 21, 17, 19, 21, 23, 19, 21, 23, 25, 21, 23, 25, 27,
+    11, 13, 15, 17, 9, 11, 13, 15, 7, 9, 11, 13, 5, 7, 9, 11,
+    10, 12, 14, 16, 11, 13, 15, 17, 9, 10, 12, 14, 7, 11, 13, 15,
+    12, 14, 16, 18, 15, 17, 19, 21, 14, 16, 18, 23, 17, 19, 21, 25,
+    8, 11, 13, 15, 6, 9, 8, 11, 4, 7, 6, 9, 2, 5, 4, 7,
+    6, 7, 4, 5, 4, 5, 2, 3, 2, 3, 0, 0, 0, 0, 0, 0
+]
+
+// Modes: 0 average, 1 both edges, 2 above, 3 left, then down to the left, down to the right, and four between these.
+fn Plane.small(mut self: Plane, i: i64, mode: i64, right: [u8; 4]) !alloc {
+    let r = self.row
+    let e: [i64; 15] = [0; 15]
+    for k in 0..4 {
+        e[4 - k] = self.px[i + k * r - 1].to_i64()
+        e[6 + k] = self.px[i - r + k].to_i64()
+        e[10 + k] = right[k].to_i64()
+    }
+    e[0] = e[1]
+    e[5] = self.px[i - r - 1].to_i64()
+    e[14] = e[13]
+    if mode == 0 {
+        let sum = 4
+        for k in 1..5 { sum += e[k] + e[k + 5] }
+        for y in 0..4 { for x in 0..4 { self.px[i + y * r + x] = (sum / 8).to_u8() } }
+        return
+    }
+    for y in 0..4 { for x in 0..4 {
+        let v = if mode == 1 { clamp(e[4 - y] + e[6 + x] - e[5], 0, 255) } else {
+            let c = if mode == 2 { 2 * (6 + x) + 1 } else if mode == 3 { 2 * (4 - y) + 1 } else { SLOPES[(mode - 4) * 16 + 4 * y + x].to_i64() }
+            let k = c / 2
+            if c % 2 == 0 { (e[k] + e[k + 1] + 1) / 2 } else { (e[k - 1] + 2 * e[k] + e[k + 1] + 2) / 4 }
+        }
+        self.px[i + y * r + x] = v.to_u8()
+    } }
+}
+
+fn small(x: i64) -> i64 { clamp(x, -128, 127) }
+fn fifth(x: i64) -> i64 { clamp(x, -16, 15) }
+
+// Smooths the edge in front of `count` pixels (15). `step` leads across the edge and `along` to the next pixel.
+fn Plane.smooth(mut self: Plane, i: i64, step: i64, along: i64, count: i64, simple: bool, border: bool, limit: i64, inner: i64, sharp: i64) !alloc {
+    let q = i
+    for _k in 0..count {
+        let p1 = self.px[q - 2 * step].to_i64()
+        let p0 = self.px[q - step].to_i64()
+        let q0 = self.px[q].to_i64()
+        let q1 = self.px[q + step].to_i64()
+        let go = 4 * (p0 - q0).abs() + (p1 - q1).abs() <= 2 * limit + 1
+        if go && simple {
+            let a = 3 * (q0 - p0) + small(p1 - q1)
+            self.px[q - step] = byte_of(p0 + fifth((a + 3) >> 3))
+            self.px[q] = byte_of(q0 - fifth((a + 4) >> 3))
+        } else if go {
+            let p3 = self.px[q - 4 * step].to_i64()
+            let p2 = self.px[q - 3 * step].to_i64()
+            let q2 = self.px[q + 2 * step].to_i64()
+            let q3 = self.px[q + 3 * step].to_i64()
+            if (p3 - p2).abs() <= inner && (p2 - p1).abs() <= inner && (p1 - p0).abs() <= inner && (q3 - q2).abs() <= inner && (q2 - q1).abs() <= inner && (q1 - q0).abs() <= inner {
+                if (p1 - p0).abs() > sharp || (q1 - q0).abs() > sharp {
+                    let a = 3 * (q0 - p0) + small(p1 - q1)
+                    self.px[q - step] = byte_of(p0 + fifth((a + 3) >> 3))
+                    self.px[q] = byte_of(q0 - fifth((a + 4) >> 3))
+                } else if border {
+                    let a = small(3 * (q0 - p0) + small(p1 - q1))
+                    let a1 = (27 * a + 63) >> 7
+                    let a2 = (18 * a + 63) >> 7
+                    let a3 = (9 * a + 63) >> 7
+                    self.px[q - 3 * step] = byte_of(p2 + a3)
+                    self.px[q - 2 * step] = byte_of(p1 + a2)
+                    self.px[q - step] = byte_of(p0 + a1)
+                    self.px[q] = byte_of(q0 - a1)
+                    self.px[q + step] = byte_of(q1 - a2)
+                    self.px[q + 2 * step] = byte_of(q2 - a3)
+                } else {
+                    let a = 3 * (q0 - p0)
+                    let a1 = fifth((a + 4) >> 3)
+                    let a3 = (a1 + 1) >> 1
+                    self.px[q - 2 * step] = byte_of(p1 + a3)
+                    self.px[q - step] = byte_of(p0 + fifth((a + 3) >> 3))
+                    self.px[q] = byte_of(q0 - a1)
+                    self.px[q + step] = byte_of(q1 - a3)
+                }
+            }
+        }
+        q += along
+    }
+}
+
+struct Steps { y_dc: i64, y_ac: i64, y2_dc: i64, y2_ac: i64, uv_dc: i64, uv_ac: i64 }
+struct Edge { level: i64 = 0, inside: bool = false }
+
+struct Frame {
+    w: i64, h: i64
+    y: Plane, u: Plane, v: Plane
+    steps: Vec(Steps) = []
+    probs: Vec(u8)
+    // Whether there was something in the blocks above (4 + 2 + 2 + 1 for each square) and to the left.
+    above: Vec(i64)
+    left: Vec(i64) = Vec.filled(9, 0)
+    // Coefficients of a square: 16 blocks of brightness, 4 + 4 of color, and one for the averages.
+    c: Vec(i32) = Vec.filled(400, 0)
+}
+
+fn lossy_size(d: Vec(u8), p: i64, end: i64) -> Option(Size) {
+    if p + 10 > end || d[p] % 2 != 0 || d[p + 3] != 0x9d || d[p + 4] != 1 || d[p + 5] != 0x2a { return .none }
+    let w = d[p + 6].to_i64() + d[p + 7].to_i64() % 64 * 256
+    let h = d[p + 8].to_i64() + d[p + 9].to_i64() % 64 * 256
+    if w == 0 || h == 0 { .none } else { .some(Size { w, h }) }
+}
+
+// The coefficients of a square. True if there are any.
+fn Frame.residue(mut self: Frame, mut b: Bool, mx: i64, s: Steps, whole: bool) !alloc -> bool {
+    for i in 0..400 { self.c[i] = 0 }
+    let any = false
+    let up = mx * 9
+    let kind = 3
+    let from = 0
+    if whole {
+        let n = b.block(self.probs, 1, self.above[up + 8] + self.left[8], 0, s.y2_dc, s.y2_ac, mut self.c, 384)
+        self.above[up + 8] = if n > 0 { 1 } else { 0 }
+        self.left[8] = self.above[up + 8]
+        kind = 0
+        from = 1
+        if n > 0 {
+            any = true
+            self.averages()
+        }
+    }
+    for i in 0..16 {
+        let x = i % 4
+        let y = i / 4
+        let n = b.block(self.probs, kind, self.above[up + x] + self.left[y], from, s.y_dc, s.y_ac, mut self.c, 16 * i)
+        self.above[up + x] = if n > from { 1 } else { 0 }
+        self.left[y] = self.above[up + x]
+        any = any || n > from
+    }
+    for i in 0..8 {
+        let x = 4 + i / 4 * 2 + i % 2
+        let y = 4 + i / 4 * 2 + i % 4 / 2
+        let n = b.block(self.probs, 2, self.above[up + x] + self.left[y], 0, s.uv_dc, s.uv_ac, mut self.c, 256 + 16 * i)
+        self.above[up + x] = if n > 0 { 1 } else { 0 }
+        self.left[y] = self.above[up + x]
+        any = any || n > 0
+    }
+    any
+}
+
+// The first coefficient of each of the 16 blocks, from a block of their own (14.3).
+fn Frame.averages(mut self: Frame) !alloc {
+    let t: [i64; 16] = [0; 16]
+    let g = |i: i64| self.c[384 + i].to_i64()
+    for i in 0..4 {
+        let a0 = g(i) + g(12 + i)
+        let a1 = g(4 + i) + g(8 + i)
+        let a2 = g(4 + i) - g(8 + i)
+        let a3 = g(i) - g(12 + i)
+        t[i] = a0 + a1
+        t[8 + i] = a0 - a1
+        t[4 + i] = a3 + a2
+        t[12 + i] = a3 - a2
+    }
+    for i in 0..4 {
+        let d = t[4 * i] + 3
+        let a0 = d + t[4 * i + 3]
+        let a1 = t[4 * i + 1] + t[4 * i + 2]
+        let a2 = t[4 * i + 1] - t[4 * i + 2]
+        let a3 = d - t[4 * i + 3]
+        self.c[64 * i] = ((a0 + a1) >> 3).to_i32()
+        self.c[64 * i + 16] = ((a3 + a2) >> 3).to_i32()
+        self.c[64 * i + 32] = ((a0 - a1) >> 3).to_i32()
+        self.c[64 * i + 48] = ((a3 - a2) >> 3).to_i32()
+    }
+}
+
+fn Frame.has(self: Frame, block: i64) -> bool {
+    for i in 16 * block..16 * block + 16 { if self.c[i] != 0 { return true } }
+    false
+}
+
+fn lossy(d: Vec(u8), p: i64, end: i64, most: i64) !alloc -> Option(Frame) {
+    let size = lossy_size(d, p, end)?
+    if size.w * size.h > most { return .none }
+    let version = d[p].to_i64() / 2 % 8
+    let first = (d[p].to_i64() + d[p + 1].to_i64() * 256 + d[p + 2].to_i64() * 65536) / 32
+    let start = p + 10
+    if version > 3 || start + first > end { return .none }
+    let b = begin(d, start, start + first)?
+    let _ = b.number(2)
+    // Segments: parts of the picture with steps and smoothing of their own.
+    let quant = [0, 0, 0, 0]
+    let level = [0, 0, 0, 0]
+    let tree: Vec(u8) = [255, 255, 255]
+    let segments = b.bit(128) == 1
+    let mapped = false
+    let absolute = false
+    if segments {
+        mapped = b.bit(128) == 1
+        if b.bit(128) == 1 {
+            absolute = b.bit(128) == 1
+            for i in 0..4 { quant[i] = b.maybe(7) }
+            for i in 0..4 { level[i] = b.maybe(6) }
+        }
+        if mapped { for i in 0..3 { if b.bit(128) == 1 { tree[i] = b.number(8).to_u8() } } }
+    }
+    let simple = b.bit(128) == 1
+    let strength = b.number(6)
+    let sharpness = b.number(3)
+    let by_kind = 0
+    let by_small = 0
+    if b.bit(128) == 1 && b.bit(128) == 1 {
+        for i in 0..8 {
+            let x = b.maybe(6)
+            if i == 0 { by_kind = x }
+            if i == 4 { by_small = x }
+        }
+    }
+    let parts = 1 << b.number(2)
+    let base = b.number(7)
+    let more = [0, 0, 0, 0, 0]
+    for i in 0..5 { more[i] = b.maybe(4) }
+    let _ = b.bit(128)
+    let mw = (size.w + 15) / 16
+    let mh = (size.h + 15) / 16
+    let f = Frame { w: size.w, h: size.h, y: plane(16 * mw, 16 * mh), u: plane(8 * mw, 8 * mh), v: plane(8 * mw, 8 * mh), probs: Vec.filled(1056, 0), above: Vec.filled(9 * mw, 0) }
+    for i in 0..4 {
+        let q = if !segments { base } else if absolute { quant[i] } else { base + quant[i] }
+        let dc = |by: i64, most: i64| DC[clamp(q + by, 0, most)].to_i64()
+        let ac = |by: i64| AC[clamp(q + by, 0, 127)].to_i64()
+        f.steps.push(Steps { y_dc: dc(more[0], 127), y_ac: ac(0), y2_dc: 2 * dc(more[1], 127), y2_ac: max(ac(more[2]) * 155 / 100, 8), uv_dc: dc(more[3], 117), uv_ac: ac(more[4]) })
+    }
+    for i in 0..1056 { f.probs[i] = if b.bit(UPDATE[i]) == 1 { b.number(8).to_u8() } else { USUAL[i] } }
+    let skips = b.bit(128) == 1
+    let skip_prob = if skips { b.number(8).to_u8() } else { 0 }
+    // The coefficients are in parts of their own; rows of squares take turns.
+    let table = start + first
+    let at = table + 3 * (parts - 1)
+    if at > end { return .none }
+    let streams: Vec(Bool) = []
+    for i in 0..parts {
+        let to = end
+        if i + 1 < parts { to = min(at + d[table + 3 * i].to_i64() + d[table + 3 * i + 1].to_i64() * 256 + d[table + 3 * i + 2].to_i64() * 65536, end) }
+        streams.push(begin(d, at, to)?)
+        at = to
+    }
+    let edges: Vec(Edge) = []
+    let modes_above = Vec.filled(4 * mw, 0)
+    for my in 0..mh {
+        let s = my % parts
+        let t = streams[s]
+        let modes_left = [0, 0, 0, 0]
+        for i in 0..9 { f.left[i] = 0 }
+        for mx in 0..mw {
+            let segment = 0
+            if mapped { segment = if b.bit(tree[0]) == 0 { b.bit(tree[1]) } else { 2 + b.bit(tree[2]) } }
+            let skip = skips && b.bit(skip_prob) == 1
+            let whole = b.bit(145) == 1
+            let mode = 0
+            let modes: [i64; 16] = [0; 16]
+            if whole {
+                mode = if b.bit(156) == 0 { if b.bit(163) == 0 { 0 } else { 1 } } else if b.bit(128) == 0 { 2 } else { 3 }
+                let like = match mode { 0 => 0, 1 => 2, 2 => 3, _ => 1 }
+                for i in 0..4 {
+                    modes_above[4 * mx + i] = like
+                    modes_left[i] = like
+                }
+            } else {
+                for i in 0..16 {
+                    let m = small_mode(mut b, (modes_above[4 * mx + i % 4] * 10 + modes_left[i / 4]) * 9)
+                    modes[i] = m
+                    modes_above[4 * mx + i % 4] = m
+                    modes_left[i / 4] = m
+                }
+            }
+            let color = if b.bit(142) == 0 { 0 } else if b.bit(114) == 0 { 1 } else if b.bit(183) == 0 { 2 } else { 3 }
+            let any = false
+            if !skip { any = f.residue(mut t, mx, f.steps[segment], whole) } else {
+                for i in 0..(if whole { 9 } else { 8 }) {
+                    f.above[9 * mx + i] = 0
+                    f.left[i] = 0
+                }
+            }
+            f.build(mx, my, mw, whole, mode, modes, color, any)
+            let l = if !segments { strength } else if absolute { level[segment] } else { strength + level[segment] }
+            l += by_kind + (if whole { 0 } else { by_small })
+            edges.push(Edge { level: if strength == 0 && !segments { 0 } else { clamp(l, 0, 63) }, inside: any || !whole })
+        }
+        streams[s] = t
+        // A few bits may be missing at the end, but not a whole row.
+        if b.over > 16 || t.over > 16 { return .none }
+    }
+    if strength > 0 { f.finish(edges, mw, simple, sharpness) }
+    .some(f)
+}
+
+fn small_mode(mut b: Bool, p: i64) -> i64 {
+    if b.bit(MODES[p]) == 0 { return 0 }
+    if b.bit(MODES[p + 1]) == 0 { return 1 }
+    if b.bit(MODES[p + 2]) == 0 { return 2 }
+    if b.bit(MODES[p + 3]) == 0 {
+        if b.bit(MODES[p + 4]) == 0 { return 3 }
+        return if b.bit(MODES[p + 5]) == 0 { 5 } else { 6 }
+    }
+    if b.bit(MODES[p + 6]) == 0 { return 4 }
+    if b.bit(MODES[p + 7]) == 0 { return 7 }
+    if b.bit(MODES[p + 8]) == 0 { 8 } else { 9 }
+}
+
+fn Frame.build(mut self: Frame, mx: i64, my: i64, mw: i64, whole: bool, mode: i64, modes: [i64; 16], color: i64, any: bool) !alloc {
+    let r = self.y.row
+    let i = (16 * my + 1) * r + 16 * mx + 1
+    if whole { self.y.guess(i, 16, mode, mx > 0, my > 0) }
+    // What is above to the right belongs to the next square, or repeats the last pixel where there is none.
+    let far: [u8; 4] = [127; 4]
+    if my > 0 && !whole { for k in 0..4 { far[k] = self.y.px[i - r + (if mx + 1 < mw { 16 + k } else { 15 })] } }
+    for k in 0..16 {
+        let q = i + k / 4 * 4 * r + k % 4 * 4
+        if !whole {
+            let right = far
+            if k % 4 < 3 { for j in 0..4 { right[j] = self.y.px[q - r + 4 + j] } }
+            self.y.small(q, modes[k], right)
+        }
+        if any && self.has(k) { self.y.add(q, self.c, 16 * k) }
+    }
+    let rc = self.u.row
+    let j = (8 * my + 1) * rc + 8 * mx + 1
+    self.u.guess(j, 8, color, mx > 0, my > 0)
+    self.v.guess(j, 8, color, mx > 0, my > 0)
+    if !any { return }
+    for k in 0..4 {
+        let q = j + k / 2 * 4 * rc + k % 2 * 4
+        if self.has(16 + k) { self.u.add(q, self.c, 256 + 16 * k) }
+        if self.has(20 + k) { self.v.add(q, self.c, 320 + 16 * k) }
+    }
+}
+
+// Smooths the edges of the squares and of the blocks in them (15.2 and on).
+fn Frame.finish(mut self: Frame, edges: Vec(Edge), mw: i64, simple: bool, sharpness: i64) !alloc {
+    for n, e in edges {
+        if e.level == 0 { continue }
+        let mx = n % mw
+        let my = n / mw
+        let inner = e.level
+        if sharpness > 0 { inner = min(inner >> (if sharpness > 4 { 2 } else { 1 }), 9 - sharpness) }
+        inner = max(inner, 1)
+        let sharp = if e.level >= 40 { 2 } else if e.level >= 15 { 1 } else { 0 }
+        let limit = 2 * e.level + inner
+        let r = self.y.row
+        let i = (16 * my + 1) * r + 16 * mx + 1
+        let rc = self.u.row
+        let j = (8 * my + 1) * rc + 8 * mx + 1
+        if mx > 0 {
+            self.y.smooth(i, 1, r, 16, simple, true, limit + 4, inner, sharp)
+            if !simple {
+                self.u.smooth(j, 1, rc, 8, false, true, limit + 4, inner, sharp)
+                self.v.smooth(j, 1, rc, 8, false, true, limit + 4, inner, sharp)
+            }
+        }
+        if e.inside {
+            for k in 1..4 { self.y.smooth(i + 4 * k, 1, r, 16, simple, false, limit, inner, sharp) }
+            if !simple {
+                self.u.smooth(j + 4, 1, rc, 8, false, false, limit, inner, sharp)
+                self.v.smooth(j + 4, 1, rc, 8, false, false, limit, inner, sharp)
+            }
+        }
+        if my > 0 {
+            self.y.smooth(i, r, 1, 16, simple, true, limit + 4, inner, sharp)
+            if !simple {
+                self.u.smooth(j, rc, 1, 8, false, true, limit + 4, inner, sharp)
+                self.v.smooth(j, rc, 1, 8, false, true, limit + 4, inner, sharp)
+            }
+        }
+        if e.inside {
+            for k in 1..4 { self.y.smooth(i + 4 * k * r, r, 1, 16, simple, false, limit, inner, sharp) }
+            if !simple {
+                self.u.smooth(j + 4 * rc, rc, 1, 8, false, false, limit, inner, sharp)
+                self.v.smooth(j + 4 * rc, rc, 1, 8, false, false, limit, inner, sharp)
+            }
+        }
+    }
+}
+
+fn channel(x: i64) -> u8 { if x < 0 { 0 } else if x > 16383 { 255 } else { (x >> 6).to_u8() } }
+
+// Colors have half as many rows and columns. Between them they are mixed, 9 : 3 : 3 : 1.
+fn Frame.colors(self: Frame) !alloc -> Vec(u8) {
+    let out: Vec(u8) = Vec.filled(4 * self.w * self.h, 255)
+    let last_x = (self.w + 1) / 2 - 1
+    let last_y = (self.h + 1) / 2 - 1
+    let r = self.y.row
+    let rc = self.u.row
+    let i = 0
+    for y in 0..self.h {
+        // The nearer row and the one on the other side.
+        let near = y / 2
+        let other = clamp(if y % 2 == 0 { near - 1 } else { near + 1 }, 0, last_y)
+        let a = (near + 1) * rc + 1
+        let b = (other + 1) * rc + 1
+        let row = (y + 1) * r + 1
+        for x in 0..self.w {
+            let k = x / 2
+            let m = clamp(if x % 2 == 0 { k - 1 } else { k + 1 }, 0, last_x)
+            let u = mix(self.u.px[a + k].to_i64(), self.u.px[a + m].to_i64(), self.u.px[b + k].to_i64(), self.u.px[b + m].to_i64(), k == m)
+            let v = mix(self.v.px[a + k].to_i64(), self.v.px[a + m].to_i64(), self.v.px[b + k].to_i64(), self.v.px[b + m].to_i64(), k == m)
+            let l = (self.y.px[row + x].to_i64() * 19077) >> 8
+            out[i] = channel(l + ((v * 26149) >> 8) - 14234)
+            out[i + 1] = channel(l - ((u * 6419) >> 8) - ((v * 13320) >> 8) + 8708)
+            out[i + 2] = channel(l + ((u * 33050) >> 8) - 17685)
+            i += 4
+        }
+    }
+    out
+}
+
+// Rounded in the same two steps as in libwebp.
+fn mix(near: i64, side: i64, other: i64, far: i64, edge: bool) -> i64 {
+    if edge { return (3 * near + other + 2) >> 2 }
+    let sum = near + side + other + far + 8
+    (((sum + 2 * (side + other)) >> 3) + near) >> 1
+}
+
+// ---- the file
+
+fn four(d: Vec(u8), p: i64) -> i64 { d[p].to_i64() + d[p + 1].to_i64() * 256 + d[p + 2].to_i64() * 65536 + d[p + 3].to_i64() * 16777216 }
+fn three(d: Vec(u8), p: i64) -> i64 { d[p].to_i64() + d[p + 1].to_i64() * 256 + d[p + 2].to_i64() * 65536 }
+
+// How clear each pixel is: 5.2.1 of RFC 9649.
+fn alpha(d: Vec(u8), p: i64, end: i64, w: i64, h: i64) !alloc -> Option(Vec(u8)) {
+    if p >= end { return .none }
+    let how = d[p].to_i64()
+    let out: Vec(u8) = []
+    if how % 4 == 0 {
+        if end - p - 1 < w * h { return .none }
+        out = d[p + 1..p + 1 + w * h]
+    } else if how % 4 == 1 {
+        let b = Bits { d, p: p + 1, end }
+        for v in stream(mut b, w, h)? { out.push(at(v, 8).to_u8()) }
+    } else { return .none }
+    let filter = how / 4 % 4
+    if filter == 0 { return .some(out) }
+    for i in 0..w * h {
+        let x = i % w
+        let l = if x > 0 { out[i - 1].to_i64() } else { 0 }
+        let t = if i >= w { out[i - w].to_i64() } else { 0 }
+        let guess = if i < w { l } else if x == 0 { t } else if filter == 1 { l } else if filter == 2 { t } else { clamp(l + t - out[i - w - 1].to_i64(), 0, 255) }
+        out[i] = ((out[i].to_i64() + guess) % 256).to_u8()
+    }
+    .some(out)
+}
+
+// The chunks of one picture between `from` and `end`. A frame of an animation has them inside of its own.
+struct Found { image: Option(Image) = .none, wide: i64 = 0, high: i64 = 0, moving: bool = false }
+
+fn chunks(d: Vec(u8), from: i64, end: i64, depth: i64, most: i64) !alloc -> Option(Found) {
+    let out = Found {}
+    let clear_from = -1
+    let clear_to = 0
+    let p = from
+    while p + 8 <= end {
+        let name = str.from_utf8(d[p..p + 4]) ?? ""
+        let at = p + 8
+        // One that says it is longer than the file is cut short.
+        let to = min(at + four(d, p + 4), end)
+        if name == "VP8X" && to - at >= 10 && depth == 0 {
+            out.wide = three(d, at + 4) + 1
+            out.high = three(d, at + 7) + 1
+            if out.wide * out.high > most { return .none }
+        }
+        if name == "ALPH" {
+            clear_from = at
+            clear_to = to
+        }
+        if name == "VP8L" {
+            out.image = .some(lossless(d, at, to, most)?)
+            return .some(out)
+        }
+        if name == "VP8 " {
+            let f = lossy(d, at, to, most)?
+            let px = f.colors()
+            if clear_from >= 0 { if let .some(a) = alpha(d, clear_from, clear_to, f.w, f.h) { for i, v in a { px[4 * i + 3] = v } } }
+            out.image = .some(Image { width: f.w, height: f.h, pixels: px })
+            return .some(out)
+        }
+        if name == "ANMF" && depth == 0 && to - at > 16 {
+            // The first picture of an animation, at its place on the canvas.
+            let part = chunks(d, at + 16, to, 1, most)?.image?
+            let left = 2 * three(d, at)
+            let top = 2 * three(d, at + 3)
+            if out.wide == 0 || left + part.width > out.wide || top + part.height > out.high { return .none }
+            let whole = Image { width: out.wide, height: out.high, pixels: Vec.filled(4 * out.wide * out.high, 0) }
+            for y in 0..part.height { for x in 0..4 * part.width { whole.pixels[4 * ((top + y) * out.wide + left) + x] = part.pixels[4 * y * part.width + x] } }
+            out.image = .some(whole)
+            out.moving = true
+            return .some(out)
+        }
+        p = to + (to - at) % 2
+    }
+    .some(out)
+}
+
+/// Width and height as the file says them, without decoding it.
+pub fn size(data: Vec(u8)) !alloc -> Option([i64; 2]) {
+    if !bytes.starts_with(data, "RIFF".bytes()) || data.len() < 25 { return .none }
+    match str.from_utf8(data[12..16]) ?? "" {
+        "VP8X" => if data.len() < 30 { .none } else { .some([three(data, 24) + 1, three(data, 27) + 1]) }
+        "VP8L" => {
+            let x = four(data, 21)
+            .some([(x & 16383) + 1, (x >> 14 & 16383) + 1])
+        }
+        "VP8 " => .some([bytes.read_u16_le(data, 26)?.to_i64() & 16383, bytes.read_u16_le(data, 28)?.to_i64() & 16383])
+        _ => .none
+    }
+}
+
+/// The picture in a WebP file.
+pub fn read(data: Vec(u8)) !alloc -> Result(Image, WebpError) { read_within(data, MOST) }
+
+/// The same for at most so many pixels.
+pub fn read_within(data: Vec(u8), most: i64) !alloc -> Result(Image, WebpError) {
+    if data.len() > 67108864 { return .err(WebpError { message: "the file is too large" }) }
+    if data.len() < 20 || str.from_utf8(data[0..4]) != .some("RIFF") || str.from_utf8(data[8..12]) != .some("WEBP") { return .err(WebpError { message: "this is not a WebP file" }) }
+    let end = min(data.len(), 8 + four(data, 4))
+    match chunks(data, 12, end, 0, min(most, MOST)) {
+        .some(f) => f.image.ok_or(WebpError { message: "there is no picture in the file" })
+        .none => .err(WebpError { message: "the picture is damaged or too large" })
+    }
+}
+
+test "the pixels of libwebp" {
+    // The checksums are those of what dwebp 1.6 makes of the same files.
+    let files = [
+        "UklGRr4AAABXRUJQVlA4WAoAAAAQAAAAEwAAEAAAQUxQSBkAAAABD/Cz/4iIoJBtBGjnL3wCH0JE/yeAbG1/AFZQOCB+AAAA0AQAnQEqFAARAD8RfLRTrCekoqgKqYAiCWwAnSCpwWSlTLZdKtGesZujLceYgcgA/rngXqTaypCYB/gZEpfLQXtqD+goX1Yqdc8/f2rAXsUdQK+PtjCnZUhEebp4ZH9OT8Cle+nQx7O0xLoBXyHSfe6gGb86s/NBlQ3tKAAA",
+        "UklGRrgDAABXRUJQVlA4TKsDAAAvEwAEEAk1bRuw8ExnRP9jpXBYKGjbhknb8cd7gQw+QbZNZ3J/uiP0PwiDrh41D0CCbNtpI91YkWJWMzN3z/63wsw8ZhRkG5Bsa0/byJFlrtllhhF31A67h+4UV8DcDnvCMUOYJQNka9sTJw3RsabpGZ/qDndnBzfLTbBjCbdQL041Y5UMQbZNBcdxptsGX3VQG7T/UfyBLuFMIMwwhzakNiH9K/qMF3QMJ9ApQgl+QVIBw5hYXIPLYI4dfD3yG5BhdSVU8safkVamZaV3qc0lajPh/i0RSAawA4nD/uJXIPo5KhmGAgzyMyOOK7Y1X0h6S5GOBOeO/UCZQslVuObUclQleuHb/1VFtwt/tTeMd5AIFBizGfQGtBe/6HNhOdomY4qihPHm9GAJKL27njybGTodYGVfiJFP2S9cGxrDSCBLoUzh/sNfsUpGKDqVlA2ULdYKzRJlirnNm4heMf3enPtn+v4fpCQyaL1uev8hoU9Dah5DFA5IB4xpam81PBH1ApvbSx5hf+QfxdySfpm+HJcs+NRgcH8Olc3GE4E9exIQhIYjYYb3Alc3mDwDWowSablY+RQZdamVckoWXl8Ia2RQ9oQVl8JHT5rkJmjw31jYNRQIoHIOIwNGYF+hjfzlKxQW6pYJaunzJXD/AJhdYNCIBlkKgknhW/859Q9xU083oC0Ix/8fWIiAgA6hXUP6xJwj1iwb24AHRD+07fpAnoYlVp2FAAieoyTRQFxyrmx7tpm8Y8IO2cW0hvhPIOZUAsr8wGL0p/3iio6wCBnLOMIV3WBPbGpcATKzEdssuDBlvG0bZ5I6uDGUJAYPOFhwQ09KMhJxYbgnHCtuHFHmyOY845elvZaQ+EyYG5oqhlV2c3hirqxlAPs0tv3WIZIUfaZrufaUUInapnJudwA924pJ2ed7ltiYEArWxb/EpOlqpco4gLG7/pNP/wf/zGoAew1eEIJtLJAd+cOeBX2jfGXdVeZbdW5atl22YtNQ0ZtCPZtYlqpSw/fc+wbgGBjILABlPWMyvJWTljnEFBX76CNtONcT3/ce8q9Y++22/X5r0kJmV5YUfSddOOH+xipgAABQJnDsjon9zH6s8C8/2YpXlSmY8SPEjRHBC9awmAq2qRM/ccvWdE22lU4RLONjPMModCYMpcwHiSGbIYZKqbRLAqXMqV1S0XVNDCUNC0YnXBWJlQQSkWKhowsOVoQTIADQFrCFYCMFlCqgrxm0ApQAuTVQFmjNTG0A"
+    ]
+    let sums: Vec(u32) = [3524093420, 2888807909]
+    for i, f in files {
+        let p = read(bytes.from_base64(f)?)?
+        assert_eq([p.width, p.height, p.pixels.len()], [20, 17, 1360])
+        assert_eq(hash.crc32(p.pixels), sums[i])
+    }
+}
+
+test "damaged files" (at: Vec(i64), to: Vec(u8), cut: i64) {
+    for f in ["UklGRr4AAABXRUJQVlA4WAoAAAAQAAAAEwAAEAAAQUxQSBkAAAABD/Cz/4iIoJBtBGjnL3wCH0JE/yeAbG1/AFZQOCB+AAAA0AQAnQEqFAARAD8RfLRTrCekoqgKqYAiCWwAnSCpwWSlTLZdKtGesZujLceYgcgA/rngXqTaypCYB/gZEpfLQXtqD+goX1Yqdc8/f2rAXsUdQK+PtjCnZUhEebp4ZH9OT8Cle+nQx7O0xLoBXyHSfe6gGb86s/NBlQ3tKAAA", "UklGRrgDAABXRUJQVlA4TKsDAAAvEwAEEAk1bRuw8ExnRP9jpXBYKGjbhknb8cd7gQw+QbZNZ3J/uiP0PwiDrh41D0CCbNtpI91YkWJWMzN3z/63wsw8ZhRkG5Bsa0/byJFlrtllhhF31A67h+4UV8DcDnvCMUOYJQNka9sTJw3RsabpGZ/qDndnBzfLTbBjCbdQL041Y5UMQbZNBcdxptsGX3VQG7T/UfyBLuFMIMwwhzakNiH9K/qMF3QMJ9ApQgl+QVIBw5hYXIPLYI4dfD3yG5BhdSVU8safkVamZaV3qc0lajPh/i0RSAawA4nD/uJXIPo5KhmGAgzyMyOOK7Y1X0h6S5GOBOeO/UCZQslVuObUclQleuHb/1VFtwt/tTeMd5AIFBizGfQGtBe/6HNhOdomY4qihPHm9GAJKL27njybGTodYGVfiJFP2S9cGxrDSCBLoUzh/sNfsUpGKDqVlA2ULdYKzRJlirnNm4heMf3enPtn+v4fpCQyaL1uev8hoU9Dah5DFA5IB4xpam81PBH1ApvbSx5hf+QfxdySfpm+HJcs+NRgcH8Olc3GE4E9exIQhIYjYYb3Alc3mDwDWowSablY+RQZdamVckoWXl8Ia2RQ9oQVl8JHT5rkJmjw31jYNRQIoHIOIwNGYF+hjfzlKxQW6pYJaunzJXD/AJhdYNCIBlkKgknhW/859Q9xU083oC0Ix/8fWIiAgA6hXUP6xJwj1iwb24AHRD+07fpAnoYlVp2FAAieoyTRQFxyrmx7tpm8Y8IO2cW0hvhPIOZUAsr8wGL0p/3iio6wCBnLOMIV3WBPbGpcATKzEdssuDBlvG0bZ5I6uDGUJAYPOFhwQ09KMhJxYbgnHCtuHFHmyOY845elvZaQ+EyYG5oqhlV2c3hirqxlAPs0tv3WIZIUfaZrufaUUInapnJudwA924pJ2ed7ltiYEArWxb/EpOlqpco4gLG7/pNP/wf/zGoAew1eEIJtLJAd+cOeBX2jfGXdVeZbdW5atl22YtNQ0ZtCPZtYlqpSw/fc+wbgGBjILABlPWMyvJWTljnEFBX76CNtONcT3/ce8q9Y++22/X5r0kJmV5YUfSddOOH+xipgAABQJnDsjon9zH6s8C8/2YpXlSmY8SPEjRHBC9awmAq2qRM/ccvWdE22lU4RLONjPMModCYMpcwHiSGbIYZKqbRLAqXMqV1S0XVNDCUNC0YnXBWJlQQSkWKhowsOVoQTIADQFrCFYCMFlCqgrxm0ApQAuTVQFmjNTG0A"] {
+        let d = bytes.from_base64(f)?
+        for i, a in at { d[(a % d.len()).abs()] = to.get(i) ?? 255 }
+        let _ = read(d)
+        let _ = read(d[..(cut % d.len()).abs()])
+    }
+}
+
+test "any bytes" (x: Vec(u8), lossless: bool) {
+    let d = "RIFF    WEBPVP8${if lossless { "L" } else { " " }}    ".bytes()
+    for i in [4, 16] { d[i] = 200 }
+    if lossless { d.push(0x2f) } else { d.extend([0x10, 0, 0, 0x9d, 1, 0x2a, 9, 0, 9, 0]) }
+    d.extend(x)
+    let _ = read(d)
+}
