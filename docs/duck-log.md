@@ -20627,7 +20627,7 @@ What we promise about old programs does not change with it.
 
 **What took so long in the tests.**
 
-- `http3.py` spent 196 s one after the other, and most of that waiting. It has five parts now that wait at the same time, with servers of their own: 60 s.
+- `http3.py` spent 196 s one after the other, and most of that waiting. It has five parts now that wait at the same time, with servers of their own: 60 s. On GitHub's four cores that was too much: a client stood still for more than a second, and the server let it go, as it should. So the number of parts at once goes by the cores, and there they still come one after the other.
 - `std.py` tested each module alone, and a module brings the tests of its neighbours along: **310 tests ran 1,529 times**. Now one program imports every module and runs each test once with the sanitizers; each module alone runs without them. The old way is `--alone`, and runs on GitHub in a job that had time.
 
 **The claim `kept` sees the library now.** Of the 310 tests that each release had, 227 use nothing that the module keeps to itself. Those are saved, and run in the module of today. All of them pass. Against planted faults: 11 of 17 instead of 6, and 5 of the 8 by Codex instead of none.
@@ -20644,3 +20644,6 @@ What we promise about old programs does not change with it.
 Tried by hand afterwards: a broken test, a module that nobody imports, a fault in `std/path`, a killed part. Each is reported.
 
 **Not done, and why.** Checking only what changed: `squidc check` takes 0.06 s for 29,000 lines, so there is nothing to win yet. It is in the roadmap with the limit from which it is worth it.
+
+**The guarantee is there.** `claims.py guarantee` writes `GUARANTEE.json` for the files of a release: by hash, what was tried on exactly those compilers, with the proofs, the faults that the checks miss, and what we say without a check. It refuses when a claim did not hold, when a system is missing,
+or when a record comes from another commit or another compiler. A tag goes through every test before there is a draft; until now it went through `pack` alone. GitHub signs the files. One gap is written into the file: on the Intel Mac only `closed` is tried, as GitHub has no libpq for it.

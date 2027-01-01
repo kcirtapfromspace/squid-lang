@@ -1181,13 +1181,15 @@ def main():
         return part(mine[1], root)
     builds = {"release": ["--release"], "address": SAN, "thread": ["--sanitize=thread"]}
     if http_stress.THREAD or "--quick" in sys.argv: del builds["thread"]
+    # Beside each other on four cores, a client can stand still for the second after which the server lets it go.
+    at_once = max(1, (os.cpu_count() or 1) // 3)
     names = ["rest", *(f"{what}:{build}" for build in builds if build != "release" for what in ("waits", "works"))]
-    with tempfile.TemporaryDirectory(dir="tmp") as folder, concurrent.futures.ThreadPoolExecutor(len(names)) as pool:
+    with tempfile.TemporaryDirectory(dir="tmp") as folder, concurrent.futures.ThreadPoolExecutor(at_once) as pool:
         root = Path(folder).resolve()
         https.certificates(root)
         list(pool.map(lambda build: https.build(root, SERVER, build, *builds[build]), builds))
 
-        # Each has servers of its own, and time passes for all of them at once.
+        # Each has servers of its own, and time passes for all of them at once, where there are cores enough.
         def run(name):
             start = time.monotonic()
             # Into a file: a server that a killed part leaves behind would hold a pipe open.
