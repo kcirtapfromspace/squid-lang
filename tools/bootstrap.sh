@@ -2,7 +2,8 @@
 # Builds squidc without the compiler written in Zig: tools/bootstrap.sh START [FOLDER]
 #
 # START is a compiler to begin with: squidc as one C file, as `squidc build self --emit-c` writes it (plain, .gz or .xz), or a squidc
-# that runs here, such as the one of a release. FOLDER is where the work goes, tmp/bootstrap if none is given.
+# that runs here, such as the one of a release. FOLDER is where the work goes, tmp/bootstrap if none is given. It has to be new
+# or empty: nothing is deleted here that this run did not make.
 #
 # START builds today's self/, what comes out builds it again, and so on, until a compiler writes the very C that it was built
 # from. That one builds FOLDER/squidc, and FOLDER/squidc.c is its C. Whatever START was, the end is the same, and it is what the
@@ -16,37 +17,28 @@ start=${1:?"usage: tools/bootstrap.sh START [FOLDER]   START is squidc.c, squidc
 case $start in /*) ;; *) start=$PWD/$start ;; esac
 work=${2:-}
 case $work in "" | /*) ;; *) work=$PWD/$work ;; esac
+cc=${SQUID_CC:-${CC:-cc}}
+# A path to it is meant from where the caller stands; a bare name is looked up.
+case $cc in /*) ;; */*) cc=$PWD/$cc ;; esac
 cd "$(dirname "$0")/.."
 work=${work:-$PWD/tmp/bootstrap}
-cc=${SQUID_CC:-${CC:-cc}}
 # Every stage with the same C compiler, and not with one that squidc may have brought along.
 export SQUID_CC="$cc"
 # The same as tools/release.sh, but for this machine.
 flags="-std=gnu17 -O2 -fno-strict-aliasing -fno-finite-loops -ffp-contract=off -w -pthread"
 [ -f "$start" ] || { echo "bootstrap: there is no file $start" >&2; exit 2; }
 
-# FOLDER is emptied of what an earlier run left there. Anything else in it is not ours to delete, and neither is START.
-if [ -e "$work" ] || [ -L "$work" ]; then
-    [ -d "$work" ] || { echo "bootstrap: $work is not a folder" >&2; exit 2; }
-    for f in "$work"/* "$work"/.[!.]* "$work"/..?*; do
-        [ -e "$f" ] || [ -L "$f" ] || continue
-        case ${f##*/} in
-        squidc | squidc.c | stage[0-9] | stage0.c | stage-again | stage-again.c | c[0-9].c | cache-[0-9] | cache-last) ;;
-        *) echo "bootstrap: $work has ${f##*/} in it, which is not from here; name a folder for this alone" >&2; exit 2 ;;
-        esac
-        # START by another name: a link to a file in here.
-        if [ "$start" -ef "$f" ]; then inside=yes; fi
-    done
-    from=$(cd "$(dirname "$start")" && pwd -P)
-    into=$(cd "$work" && pwd -P)
-    case $from/ in "$into"/*) inside=yes ;; esac
-    if [ -n "${inside:-}" ]; then
-        echo "bootstrap: $start is in $work, which is emptied first; put it somewhere else" >&2
+# squidc takes `..` out of a path by its letters, and the system by where the folder before it really lies. Behind a link
+# those are two places, so FOLDER has to do without.
+case $work/ in */../*) echo "bootstrap: name the folder without \`..\` in its path: $work" >&2; exit 2 ;; esac
+# The path stays as it was given, so that the check and every later step mean the same folder.
+mkdir -p "$work" 2> /dev/null && [ -r "$work" ] && [ -w "$work" ] || { echo "bootstrap: $work cannot be used as a folder" >&2; exit 2; }
+for f in "$work"/* "$work"/.[!.]* "$work"/..?*; do
+    if [ -e "$f" ] || [ -L "$f" ]; then
+        echo "bootstrap: $work has something in it; remove that or name another folder" >&2
         exit 2
     fi
-    rm -rf "$work"/squidc "$work"/squidc.c "$work"/stage[0-9] "$work"/stage0.c "$work"/stage-again "$work"/stage-again.c "$work"/c[0-9].c "$work"/cache-[0-9] "$work"/cache-last
-fi
-mkdir -p "$work"
+done
 
 case $start in
 *.c | *.c.gz | *.c.xz)
@@ -103,5 +95,5 @@ fi
 mv "$work/c$i.c" "$work/squidc.c"
 rm -rf "$work"/stage[0-9] "$work"/stage0.c "$work"/stage-again "$work"/stage-again.c "$work"/c[0-9].c "$work"/cache-[0-9] "$work"/cache-last
 echo "stage $i writes the C that it was built from ($(wc -c < "$work/squidc.c" | tr -d ' ') bytes), and builds itself to the same file: $work/squidc"
-cd "$work"
+cd -P "$work"
 sha256sum squidc.c squidc 2> /dev/null || shasum -a 256 squidc.c squidc
