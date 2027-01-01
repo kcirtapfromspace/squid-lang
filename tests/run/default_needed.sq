@@ -1,0 +1,44 @@
+// What a later default reads may be a constant that is still being worked out when an earlier default makes the
+// struct: `K2` needs `b` and nothing else, so nothing here goes in a circle.
+const K1: i64 = {
+    let s = Slots { first: 1, b: 0, c: 0 }
+    s.a
+}
+
+const K2: i64 = {
+    let s = Slots { first: 1, a: 0, c: 0 }
+    s.b + 1
+}
+
+struct Slots < T > {
+    first: T
+    a: i64 = K2 + 1
+    b: i64 = 2
+    c: i64 = K2 + 2
+}
+
+trait Bump {
+    fn bump(mut self) !alloc -> i64
+}
+
+impl Bump for Vec(i64) {
+    fn bump(mut self) !alloc -> i64 {
+        self.push(1)
+        self.len()
+    }
+}
+
+// 24 entries, each the key of the next and each changed by a trait's method: the checker reads every one once.
+fn work<T: Bump>(d: T, mut ms: Vec(HashMap(i64, T))) !alloc -> i64 {
+    ms[0].entry(ms[1].entry(ms[2].entry(ms[3].entry(ms[4].entry(ms[5].entry(ms[6].entry(ms[7].entry(ms[8].entry(ms[9].entry(ms[10].entry(ms[11].entry(ms[12].entry(ms[13].entry(ms[14].entry(ms[15].entry(ms[16].entry(ms[17].entry(ms[18].entry(ms[19].entry(ms[20].entry(ms[21].entry(ms[22].entry(ms[23].entry(0, d).bump(), d).bump(), d).bump(), d).bump(), d).bump(), d).bump(), d).bump(), d).bump(), d).bump(), d).bump(), d).bump(), d).bump(), d).bump(), d).bump(), d).bump(), d).bump(), d).bump(), d).bump(), d).bump(), d).bump(), d).bump(), d).bump(), d).bump(), d).bump()
+}
+
+fn main() !io !alloc {
+    let s = Slots { first: "x" }
+    print("${s.a} ${s.b} ${s.c} ${K1} ${K2}")
+    let one: HashMap(i64, Vec(i64)) = HashMap.new()
+    let ms: Vec(HashMap(i64, Vec(i64))) = []
+    for _ in 0..24 { ms.push(one) }
+    let n = work([], mut ms)
+    print("${n} ${ms[0]} ${ms[23]}")
+}

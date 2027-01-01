@@ -158,27 +158,37 @@ fn constant_body(mut s: sema.Sema, id: i64, want: i64, first: Option(tree.Span))
     s = c.s
 }
 
-/// Each default by itself, once. A struct that is made inside one of its own defaults comes here again before the
-/// first round is through: the defaults behind the one at work are then checked at once, as what a method means in
-/// them has to be settled before anything uses them.
 fn defaults(mut s: sema.Sema, id: i64) !alloc !panic {
     let a = s.adts[id]
     if a.looked_at { return }
-    let args = s.own_args(a.type_params)
-    for f in a.fields {
-        let .some(e) = f.default else { continue }
-        if s.alone.contains(sema.spot(e.span)) { continue }
-        s.alone.insert(sema.spot(e.span))
-        let open = s.open_defaults
-        s.open_defaults = []
-        let c = Ctx { s: sema.take(mut s), module: a.module, tparams: a.type_params, targs: args, f: Frame { ret: HOLE, is_const: true } }
-        c.push()
-        let _ = c.expect(e, f.ty)
-        c.only_alloc("a default")
-        s = c.s
-        s.open_defaults = open
-    }
     s.adts[id].looked_at = true
+    let args = s.own_args(a.type_params)
+    for f in a.fields { if let .some(e) = f.default { alone(mut s, a, f, e, args) } }
+}
+
+/// The default of a field that a struct literal leaves out, by itself before that use of it. The round above is
+/// nearly always through by then. It is not for a struct that is made inside one of its own defaults, and what a
+/// method means in a default has to be settled by the default itself and not by who uses it.
+fn needed(mut s: sema.Sema, id: i64, field: i64) !alloc !panic {
+    let a = s.adts[id]
+    let f = a.fields[field]
+    let .some(e) = f.default else { return }
+    if s.alone.contains(sema.spot(e.span)) { return }
+    s.needed.push(sema.spot(e.span))
+    alone(mut s, a, f, e, s.own_args(a.type_params))
+}
+
+fn alone(mut s: sema.Sema, a: sema.Adt, f: sema.Field, e: tree.Expr, args: Vec(i64)) !alloc !panic {
+    if s.alone.contains(sema.spot(e.span)) { return }
+    s.alone.insert(sema.spot(e.span))
+    let open = s.open_defaults
+    s.open_defaults = []
+    let c = Ctx { s: sema.take(mut s), module: a.module, tparams: a.type_params, targs: args, f: Frame { ret: HOLE, is_const: true } }
+    c.push()
+    let _ = c.expect(e, f.ty)
+    c.only_alloc("a default")
+    s = c.s
+    s.open_defaults = open
 }
 
 /// A field's default for one use of its struct, for decoders.
@@ -2000,6 +2010,7 @@ fn Ctx.lambda(mut self, l: tree.Lambda, want: i64, span: tree.Span) !alloc !pani
     let loose = ret != HOLE && self.s.types.mentions(ret, .hole)
     let had = self.s.diags.list.len()
     let errors = self.s.diags.errors
+    let were_needed = self.s.needed.len()
     self.outer.push(self.f)
     self.f = Frame { ret }
     self.push()
@@ -2032,6 +2043,8 @@ fn Ctx.lambda(mut self, l: tree.Lambda, want: i64, span: tree.Span) !alloc !pani
         let full = if body.ty == NEVER || body.ty == ERR { f.ret } else { self.merged(body.ty, f.ret) }
         if (ret == HOLE || !self.s.types.mentions(full, .hole)) && !self.s.types.mentions(full, .err) && full != NEVER {
             self.s.diags.rewind(had, errors)
+            // A default that was needed in there was read by itself, and its messages went with the rest.
+            while self.s.needed.len() > were_needed { if let .some(e) = self.s.needed.pop() { self.s.alone.remove(e) } }
             let effects = if let .some(g) = asked { g.effects } else { types.ANY }
             return self.lambda(l, self.s.types.get(.func(types.FnKind { params, effects, ret: full })), span)
         }
@@ -2087,7 +2100,10 @@ fn Ctx.record(mut self, p: tree.Expr, inits: Vec(tree.FieldInit), want: i64, spa
             continue
         }
         // What a trait's method means in there does not depend on who uses it.
-        if !slots.is_empty() { defaults(mut self.s, id) }
+        if !slots.is_empty() {
+            defaults(mut self.s, id)
+            needed(mut self.s, id, i)
+        }
         // Defaults see the names of the struct's own file.
         if self.s.open_defaults.contains(e.span) { return self.fail("TYP_ENDLESS", e.span, "the default of `${d.name}.${f.name}` needs itself") }
         self.s.open_defaults.push(e.span)
@@ -2344,7 +2360,7 @@ fn Ctx.method_call(mut self, obj: tir.Node, from: Option(tree.Expr), name: tree.
             self.s.use(name.span, .some(t.decl.name.span), .symbol(.traits(0)))
             if self.s.open_defaults.is_empty() { self.s.by_trait[sema.spot(name.span)] = sema.spot(t.decl.name.span) }
             if args.len() + 1 != t.params.len() { return self.fail("TYP_ARITY", span, "`${name.text}` takes ${sema.count(t.params.len() - 1, "argument")}, not ${args.len()}") }
-            if t.params[0].is_mut && let .some(o) = from { let _ = self.place(o) }
+            if t.params[0].is_mut && let .some(o) = from { let _ = self.place_as(o, .some(obj)) }
             for i, a in args {
                 let p = t.params[i + 1]
                 let ty = self.s.types.subst(p.ty, [obj.ty])

@@ -113,25 +113,35 @@ fn constant(s: *Sema, id: u32, from: ?Span) void {
     if (s.diags.errors > errors) s.bad_constants = true;
 }
 
-/// Each default by itself, once. A struct that is made inside one of its own defaults comes here again before the
-/// first round is through: the defaults behind the one at work are then checked at once, as what a method means in
-/// them has to be settled before anything uses them.
 fn defaults(s: *Sema, id: u32) void {
     const a = s.adts.items[id];
     if (a.looked_at) return;
-    defer s.adts.items[id].looked_at = true;
+    s.adts.items[id].looked_at = true;
     const args = s.ownArgs(a.type_params);
-    for (a.fields) |f| if (f.default) |e| {
-        if ((s.alone.getOrPut(s.arena, e) catch @panic("out of memory")).found_existing) continue;
-        const open = s.open_defaults;
-        s.open_defaults = .empty;
-        defer s.open_defaults = open;
-        var c: Ctx = .{ .s = s, .module = a.module, .ret = .hole, .tparams = a.type_params, .targs = args, .is_const = true };
-        c.push();
-        _ = c.expect(e, f.ty);
-        const bad = c.effects & ~types.effect("alloc").?;
-        if (bad != 0) s.diags.err("CST_EFFECT", c.effectSpan(bad), "a default cannot use {s}: {s} does", .{ s.showEffects(bad), c.effectWhy(bad) });
-    };
+    for (a.fields) |f| if (f.default) |e| alone(s, &a, f, e, args);
+}
+
+/// The default of a field that a struct literal leaves out, by itself before that use of it. The round above is
+/// nearly always through by then. It is not for a struct that is made inside one of its own defaults, and what a
+/// method means in a default has to be settled by the default itself and not by who uses it.
+fn needed(s: *Sema, id: u32, field: usize) void {
+    const a = s.adts.items[id];
+    const f = a.fields[field];
+    if (s.alone.contains(f.default.?)) return;
+    s.needed.append(s.arena, f.default.?) catch @panic("out of memory");
+    alone(s, &a, f, f.default.?, s.ownArgs(a.type_params));
+}
+
+fn alone(s: *Sema, a: *const sema.Adt, f: sema.Field, e: *const ast.Expr, args: []const Type) void {
+    if ((s.alone.getOrPut(s.arena, e) catch @panic("out of memory")).found_existing) return;
+    const open = s.open_defaults;
+    s.open_defaults = .empty;
+    defer s.open_defaults = open;
+    var c: Ctx = .{ .s = s, .module = a.module, .ret = .hole, .tparams = a.type_params, .targs = args, .is_const = true };
+    c.push();
+    _ = c.expect(e, f.ty);
+    const bad = c.effects & ~types.effect("alloc").?;
+    if (bad != 0) s.diags.err("CST_EFFECT", c.effectSpan(bad), "a default cannot use {s}: {s} does", .{ s.showEffects(bad), c.effectWhy(bad) });
 }
 
 fn function(s: *Sema, id: u32, args: []const Type, generic: bool) ?*const tir.Body {
@@ -1937,7 +1947,7 @@ const Ctx = struct {
         if (wf) |f| if (f.params.len != l.params.len) return c.fail("TYP_ARITY", span, "this closure should take {d} parameter{s}: {s}", .{ f.params.len, if (f.params.len == 1) "" else "s", s.show(want) });
         var ret: Type = if (l.ret) |t| c.resolve(t) else if (wf) |f| f.ret else .hole;
         const loose = ret != .hole and s.types.mentions(ret, .hole);
-        const before = .{ s.diags.list.items.len, s.diags.errors };
+        const before = .{ s.diags.list.items.len, s.diags.errors, s.needed.items.len };
         var in: Ctx = .{ .s = s, .module = c.module, .ret = ret, .tparams = c.tparams, .targs = c.targs, .self_type = c.self_type, .generic = c.generic, .parent = c };
         in.push();
         const params = c.list(types.FnParam, l.params.len);
@@ -1966,6 +1976,8 @@ const Ctx = struct {
             if ((ret == .hole or !s.types.mentions(full, .hole)) and !s.types.mentions(full, .err) and full != .never) {
                 s.diags.list.shrinkRetainingCapacity(before[0]);
                 s.diags.errors = before[1];
+                // A default that was needed in there was read by itself, and its messages went with the rest.
+                while (s.needed.items.len > before[2]) _ = s.alone.remove(s.needed.pop().?);
                 return c.lambda(l, s.types.get(.{ .fn_ = .{ .params = params, .effects = if (wf) |f| f.effects else types.any_effect, .ret = full } }), span);
             }
         }
@@ -2024,7 +2036,10 @@ const Ctx = struct {
             if (given) continue;
             if (f.default) |e| {
                 // What a trait's method means in there does not depend on who uses it.
-                if (n > 0) defaults(s, id);
+                if (n > 0) {
+                    defaults(s, id);
+                    needed(s, id, i);
+                }
                 // Defaults see the names of the struct's own file.
                 for (s.open_defaults.items) |o| if (o == e) return c.fail("TYP_ENDLESS", e.span, "the default of `{s}.{s}` needs itself", .{ d.name, f.name });
                 s.open_defaults.append(s.arena, e) catch @panic("out of memory");
@@ -2292,7 +2307,7 @@ const Ctx = struct {
                 if (s.open_defaults.items.len == 0) s.by_trait.put(s.arena, Sema.spot(name.span), Sema.spot(t.decl.name.span)) catch @panic("out of memory");
                 if (args.len + 1 != t.params.len) return c.fail("TYP_ARITY", span, "`{s}` takes {d} argument{s}, not {d}", .{ name.text, t.params.len - 1, if (t.params.len == 2) "" else "s", args.len });
                 if (t.params[0].is_mut) {
-                    if (obj_ast) |o| _ = c.place(o);
+                    if (obj_ast) |o| _ = c.placeAs(o, obj);
                 }
                 for (args, t.params[1..]) |a, p| {
                     const x = if (p.is_mut) c.fit(c.place(a.expr), s.types.subst(p.ty, &.{obj.ty})) else c.expect(a.expr, s.types.subst(p.ty, &.{obj.ty}));

@@ -146,8 +146,10 @@ pub const Sema = struct {
     /// Key types written down, looked at once every type is known.
     /// Defaults being checked right now, to catch one that needs itself.
     open_defaults: std.ArrayList(*const ast.Expr) = .empty,
-    /// Defaults that were checked by themselves, or where that is going on.
+    /// Defaults that were checked by themselves, or where that is going on; and of those the ones that a struct
+    /// literal needed before their turn, in that order. See `needed` in the checker.
     alone: std.AutoHashMapUnmanaged(*const ast.Expr, void) = .empty,
+    needed: std.ArrayList(*const ast.Expr) = .empty,
     keys: std.ArrayList(struct { ty: Type, span: Span }) = .empty,
     /// Where types stand that may have an array in them, for `checkSizes`.
     wide: std.ArrayList(struct { ty: Type, span: Span }) = .empty,

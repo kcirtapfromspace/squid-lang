@@ -1,0 +1,44 @@
+// A struct that is made inside one of its own defaults needs a later default before the checker has come to that one,
+// and it is read by itself at once. Here that happens inside a closure which is read twice, and the messages of the
+// first reading are thrown away: what is wrong in the later default has to be said all the same.
+struct Early < T > {
+    first: T
+    a: i64 = {
+        let f = |n: i64| {
+            if n > 3 { return 0 }
+            let s = Early { first: n, a: 0 }
+            s.first
+        }
+        let _ = f
+        5
+    }
+    b: i64 = {
+        print("a default that prints") //~ CST_EFFECT
+        7
+    }
+}
+
+fn pick<U>(n: i64, f: fn(i64) -> Option(U)) -> Option(U) { f(n) }
+
+struct Picked < T > {
+    first: T
+    a: i64 = {
+        let got = pick(1, |n| {
+            let s = Picked { first: n, a: 0 }
+            .some(s.b)
+        })
+        got ?? 0
+    }
+    b: i64 = {
+        let v: Vec(T) = []
+        let n = 0
+        for x in v { n += x } //~ TYP_MISMATCH
+        n
+    }
+}
+
+fn main() !io !alloc {
+    let s = Early { first: 1 }
+    let p = Picked { first: 1 }
+    print("${s.a} ${s.b} ${p.a} ${p.b}")
+}
