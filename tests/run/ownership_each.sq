@@ -1,0 +1,41 @@
+struct Pair { a: i64, b: i64 }
+
+fn step(x: i64) -> Result(i64, str) {
+    if x == 2 { .err("stop") } else { .ok(x + 10) }
+}
+
+fn partial(mut xs: Vec(i64)) !alloc !io -> Result(unit, str) {
+    defer print(xs)
+    for i, x in xs { xs[i] = step(x)? }
+    .ok
+}
+
+fn grow(mut xs: Vec(i64), x: i64) !alloc -> i64 {
+    xs.push(x)
+    x * 2
+}
+
+fn main() !io !alloc {
+    let pairs = [Pair { a: 2, b: 4 }, Pair { a: 3, b: 6 }]
+    let keep = [pairs]
+    for i, p in pairs { pairs[i] = Pair { a: p.b, b: p.a } }
+    print(keep)
+    print(pairs)
+    let xs = [1, 2, 3]
+    let read_before = || xs
+    for i, x in xs { xs[i] = x + i }
+    print(read_before())
+    print(xs)
+    // A later iteration must see the original element.
+    for i, x in xs { xs[(i + 1) % 3] = x }
+    print(xs)
+    for i, x in xs { xs[i] = grow(mut xs, x) }
+    print(xs)
+    for i, x in xs {
+        if i == 0 { xs[1] = 17 } else { xs[i] = x + 1 }
+    }
+    print(xs)
+    let ys = [1, 2, 3]
+    print(partial(mut ys))
+    print(ys)
+}

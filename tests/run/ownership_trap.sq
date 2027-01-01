@@ -1,0 +1,6 @@
+fn main() !io !alloc {
+    let xs = [1, 2, 3]
+    let offsets = [10]
+    for i, x in xs { xs[i] = x + offsets[i] }
+    print(xs)
+}

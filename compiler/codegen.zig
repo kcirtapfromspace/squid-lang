@@ -2041,6 +2041,25 @@ const Fun = struct {
         f.finishAliases(&pending, stmts.len);
     }
 
+    // The only write consumes the current element after its last read. No
+    // future element can change, so the iterator needs no owning snapshot.
+    fn replacesCurrent(g: *Gen, iter: *const Node, first: ?u32, body: *const Node) bool {
+        const id = first orelse return false;
+        if (iter.kind != .local or body.kind != .block) return false;
+        const b = body.kind.block;
+        if (b.value != null or b.stmts.len != 1 or b.stmts[0] != .assign) return false;
+        const a = b.stmts[0].assign;
+        if (a.op != null or a.target.kind != .index) return false;
+        const at = a.target.kind.index;
+        if (at.obj.kind != .local or at.obj.kind.local != iter.kind.local or
+            at.index.kind != .local or at.index.kind.local != id) return false;
+        const k = g.s.types.kind(iter.ty);
+        if (k != .vec or g.managed(k.vec)) return false;
+        var uses: Count = .{ .id = iter.kind.local };
+        walk(a.value, &uses);
+        return uses.n == 0;
+    }
+
     fn statement(f: *Fun, s: tir.Stmt, stream: ?[]const u8) void {
         const g = f.g;
         f.at = switch (s) {
@@ -2202,6 +2221,7 @@ const Fun = struct {
                 const i = if (r.first != null and g.s.types.kind(r.iter.ty) != .map) f.cName(r.first.?) else f.temp();
                 var more: []const u8 = undefined;
                 var prefix = stream;
+                var refresh: ?[]const u8 = null;
                 if (g.pieces(r.iter)) |next| {
                     const args = r.iter.kind.call.args;
                     var from: []const u8 = "";
@@ -2247,15 +2267,19 @@ const Fun = struct {
                     if (r.second) |x| f.text[x] = g.fmt("{s}[{s}]", .{ g.cells(r.iter.ty, it.code), i });
                     more = g.fmt("{s} < {d}", .{ i, g.s.types.kind(r.iter.ty).array.len });
                 } else {
-                    var it = f.steady(r.iter, f.expr(r.iter), &.{r.body});
+                    const replace = r.invariants.len == 0 and replacesCurrent(g, r.iter, r.first, r.body);
+                    const ev = f.expr(r.iter);
+                    var it = if (replace) ev else f.steady(r.iter, ev, &.{r.body});
                     if (!it.cheap) it = f.alias(it);
-                    // The body does not change what it goes through.
+                    // The length of the iteration is fixed.
                     const len = f.temp();
                     f.line("int64_t {s} = {s}({s});", .{ len, if (g.s.types.kind(r.iter.ty) == .vec) "sq_vec_len" else "sq_map_len", it.code });
                     switch (g.s.types.kind(r.iter.ty)) {
                         .vec => |e| if (r.second) |x| {
                             const data = f.temp();
-                            f.line("{s} *{s} = sq_vec_data({s});", .{ g.cType(e), data, it.code });
+                            // An external snapshot can make the first store detach.
+                            const read = g.fmt("{s} *{s} = sq_vec_data({s});", .{ g.cType(e), data, it.code });
+                            if (replace) refresh = read else f.line("{s}", .{read});
                             f.text[x] = g.fmt("{s}[{s}]", .{ data, i });
                         },
                         .map => |m| {
@@ -2274,6 +2298,7 @@ const Fun = struct {
                     for (r.invariants) |v| f.contract(v, "an `invariant` is broken");
                     f.line("if (!({s})) break;", .{more});
                 }
+                if (refresh) |read| f.line("{s}", .{read});
                 f.loops.append(g.a, f.frames.items.len) catch oom();
                 f.pushFrame();
                 _ = f.expr(r.body);
