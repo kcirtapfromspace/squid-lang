@@ -1,0 +1,5 @@
+[package]
+name = "squid-gallery"
+
+[dependencies]
+ui = { path = "..", trusted = true, effects = ["alloc", "ffi"] }

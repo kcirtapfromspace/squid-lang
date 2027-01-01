@@ -1,0 +1,147 @@
+#!/bin/sh
+# Native gallery and checks. Run from anywhere in this checkout.
+set -eu
+base=$(CDPATH='' cd "$(dirname "$0")/.." && pwd)
+out="$base/tmp/squid-ui"
+mkdir -p "$out"
+reference=""
+if [ "${1:-}" = compare ]; then
+    reference=$(CDPATH='' cd "${2:?pass a directory containing all four gallery snapshots}" && pwd -P)
+    if [ "$reference" = "$(cd "$out" && pwd -P)" ]; then
+        echo "Keep reference images outside $out." >&2
+        exit 2
+    fi
+fi
+cd "$base/ui"
+compiler=${SQUIDC:-"$base/.tools/wt/browser/zig-out/bin/squidc"}
+case "${1:-help}" in
+    test)
+        if [ -z "${SQUIDC:-}" ]; then compiler="$base/zig-out/bin/squidc"; fi
+        for module in kit theme tabs; do
+            "$compiler" test "src/$module.sq" --samples "${2:-1000}"
+        done
+        "$compiler" test gallery/src/library.sq
+        exit ;;
+    gallery|snapshot|compare|inspect|audit|report|live|accessibility|bench|build) ;;
+    *) echo "usage: tools/ui {gallery|build|test [samples]|audit|report [--live]|accessibility|live|inspect [--library] [--dark] [--narrow|--wide]|snapshot|compare DIR|bench}"; exit 2 ;;
+esac
+if [ "$(uname -s)" != Darwin ]; then echo "AppKit needs macOS. Use tools/ui test for portable checks." >&2; exit 1; fi
+# v1 lacks the Objective-C FFI. Build the pinned compiler without switching branches.
+if [ ! -x "$compiler" ] && [ -z "${SQUIDC:-}" ]; then
+    rev=bdf38321e8484efd61b89ee47085a981b4e7b8c1
+    tree="$out/$rev"
+    compiler="$tree/zig-out/bin/squidc"
+    if [ ! -x "$compiler" ]; then
+        if ! git cat-file -e "$rev^{commit}" 2>/dev/null; then
+            echo "Fetch origin/browser-needs or set SQUIDC to a compiler with AppKit FFI support." >&2
+            exit 1
+        fi
+        mkdir -p "$tree"
+        git archive "$rev" | tar -xf - -C "$tree"
+        (cd "$tree" && PATH="$base/.tools/zig:$PATH" zig build)
+    fi
+fi
+bin="$out/gallery"
+"$compiler" build gallery --unconfined -o "$bin"
+capture() {
+    for name in light dark library-light library-dark; do
+        mode=${name##*-}
+        page=settings
+        if [ "$mode" != "$name" ]; then page=library; fi
+        log=$(mktemp)
+        "$bin" --snapshot "--$mode" "--$page" 2>"$log" &
+        pid=$!
+        for i in $(seq 1 100); do
+            grep -q '^window [0-9]' "$log" && break
+            sleep 0.05
+        done
+        id=$(awk '/^window [0-9]/{print $2;exit}' "$log")
+        if [ -z "$id" ]; then cat "$log" >&2; rm -f "$log"; exit 1; fi
+        sleep 0.8
+        screencapture -x -o -l "$id" "$1/$name.png"
+        wait "$pid"
+        rm -f "$log"
+        echo "$1/$name.png"
+    done
+}
+
+bundle="$out/Squid UI.app"
+build_bundle() {
+    mkdir -p "$bundle/Contents/MacOS"
+    cp gallery/Info.plist "$bundle/Contents/"
+    cp "$bin" "$bundle/Contents/MacOS/gallery.new"
+    mv "$bundle/Contents/MacOS/gallery.new" "$bundle/Contents/MacOS/gallery"
+    codesign --force --sign - "$bundle"
+    codesign --verify --strict "$bundle"
+}
+
+# AX probes only ever send actions to this process, which owns in-memory fixtures.
+check_accessibility() (
+    swiftc tests/accessibility.swift -o "$out/accessibility"
+    "$bin" &
+    pid=$!
+    trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
+    sleep 0.6
+    "$out/accessibility" "$pid" > "$out/accessibility.txt"
+    cat "$out/accessibility.txt"
+)
+
+check_live() {
+    swiftc -parse-as-library tests/live.swift -o "$out/live"
+    # A passive window sample uses timestamps only and never sends Rex actions.
+    rm -f "$out/rex.json" "$out/ghostty.json" "$out/squid.json"
+    rex_pid=$(pgrep -x Rex | head -1)
+    if [ -n "$rex_pid" ]; then
+        "$out/live" Rex "$rex_pid" "$out/rex.json" || echo "Rex passive sample unavailable" >&2
+    fi
+    build_bundle
+    "$out/live" "Squid UI" "$bundle" "$out/squid.json"
+    if [ -d /Applications/Ghostty.app ]; then
+        "$out/live" Ghostty launch "$out/ghostty.json"
+    fi
+}
+
+case "$1" in
+    build) build_bundle; echo "$bundle" ;;
+    gallery) exec "$bin" ;;
+    accessibility) check_accessibility ;;
+    live) check_live ;;
+    bench) exec "$bin" --bench ;;
+    inspect) shift; exec "$bin" --probe "$@" ;;
+    audit|report)
+        if [ "$1" = report ] && [ "${2:-}" = --live ]; then
+            check_live
+            check_accessibility
+        fi
+        SQUIDC="$compiler" "$base/tools/ui" test
+        swiftc tests/reference.swift -o "$out/reference"
+        for mode in light dark; do
+            for page in settings library; do
+                for size in narrow standard wide; do
+                    name="$page-$mode-$size"
+                    if [ "$page-$size" = settings-standard ]; then name="$mode"; fi
+                    echo "$page $mode $size"
+                    "$bin" --probe "--$mode" "--$page" "--$size" > "$out/$name.txt"
+                    grep '^PASS ' "$out/$name.txt"
+                    "$out/reference" "--$mode" "--$page" "--$size" --record "$out/$name.json" < "$out/$name.txt"
+                done
+            done
+        done
+        "$bin" --bench > "$out/bench.txt"
+        cat "$out/bench.txt"
+        if [ "$1" = report ]; then
+            repeat=$(mktemp -d)
+            trap 'rm -f "$repeat/"*.png; rmdir "$repeat"' EXIT
+            capture "$repeat"
+            capture "$out"
+            if ! swift tests/pixels.swift "$repeat" "$out" > "$out/compare.txt"; then
+                cat "$out/compare.txt" >&2
+                exit 1
+            fi
+            cat "$out/compare.txt"
+            python3 tests/report.py "$out" "${2:-}"
+        fi ;;
+    snapshot|compare)
+        capture "$out"
+        if [ -n "$reference" ]; then swift tests/pixels.swift "$reference" "$out"; fi ;;
+esac

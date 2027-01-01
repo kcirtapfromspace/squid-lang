@@ -1,0 +1,124 @@
+/// Native, key-based tables. AppKit supplies row rendering, keyboard
+/// navigation, accessibility, column resizing and scrolling. Squid owns order.
+import "./collection"
+import "./objc"
+
+pub struct Native {
+    table: ptr, controller: ptr, columns: Vec(ptr)
+    data: collection.Table, indices: Vec(i64), sortable: bool, order: collection.Order
+}
+
+// Binding paths must depend only on column numbers. Display text stays data.
+fn content(data: collection.Table) !alloc !ffi -> ptr {
+    let rows = objc.send(objc.class("NSMutableArray"), "array")
+    let names: Vec(ptr) = []
+    for i in 0..data.columns.len() { names.push(objc.text("c${i}")) }
+    for row in data.rows {
+        let pool = objc.push()
+        let record = objc.send(objc.class("NSMutableDictionary"), "dictionary")
+        for i, cell in row.cells { let _ = objc.send_ptrs(record, "setObject:forKey:", objc.text(cell), names[i]) }
+        let _ = objc.send_ptr(rows, "addObject:", record)
+        objc.pop(pool)
+    }
+    rows
+}
+
+/// The host owns the scroll view. Native owns the table and its controller.
+pub fn mount(scroll: ptr, data: collection.Table, key: str, sortable: bool) !alloc !ffi -> Native {
+    let table = objc.send(objc.class("NSTableView"), "new")
+    let _ = objc.send_ptr(table, "setIdentifier:", objc.text(key))
+    let _ = objc.send_int(table, "setStyle:", 2)
+    let _ = objc.send_int(table, "setAllowsColumnReordering:", 0)
+    let _ = objc.send_int(table, "setAllowsMultipleSelection:", if data.multiple { 1 } else { 0 })
+    let _ = objc.send_int(table, "setAllowsEmptySelection:", 1)
+    let _ = objc.send_int(table, "setUsesAlternatingRowBackgroundColors:", if data.alternating { 1 } else { 0 })
+    let _ = objc.send_float(table, "setRowHeight:", 18.0)
+    let _ = objc.send_size(table, "setIntercellSpacing:", objc.Size { width: 3.0, height: 7.0 })
+    let _ = objc.send_int(table, "setColumnAutoresizingStyle:", 3)
+    if !data.header { let _ = objc.send_int(table, "setHeaderView:", 0) }
+    let _ = objc.send_int(scroll, "setHasHorizontalScroller:", 1)
+    let _ = objc.send_int(scroll, "setHasVerticalScroller:", 1)
+    let _ = objc.send_int(scroll, "setAutohidesScrollers:", 1)
+    let controller = objc.send_ptr(objc.send(objc.class("NSArrayController"), "alloc"), "initWithContent:", content(data))
+    let _ = objc.send_int(controller, "setAvoidsEmptySelection:", 0)
+    let _ = objc.send_int(controller, "setPreservesSelection:", 0)
+    let columns: Vec(ptr) = []
+    for i, col in data.columns {
+        let p = objc.send_ptr(objc.send(objc.class("NSTableColumn"), "alloc"), "initWithIdentifier:", objc.text("c${i}"))
+        let _ = objc.send_ptr(p, "setTitle:", objc.text(col.title))
+        let _ = objc.send_int(p, "setEditable:", 0)
+        let _ = objc.send_float(p, "setMinWidth:", col.minimum)
+        let _ = objc.send_float(p, "setWidth:", col.width)
+        let _ = objc.send_int(objc.send(p, "dataCell"), "setLineBreakMode:", 4)
+        let _ = objc.send_ptr(table, "addTableColumn:", p)
+        objc.bind_value(p, controller, "arrangedObjects.c${i}")
+        columns.push(p)
+        let _ = objc.send(p, "release")
+    }
+    // Binding the first column implicitly binds sortDescriptors as well.
+    // Only Squid may reorder rows. Otherwise the visible index addresses the
+    // wrong model row between a header click and the next render.
+    let _ = objc.send_ptr(table, "unbind:", objc.text("sortDescriptors"))
+    for i, p in columns {
+        if sortable { let _ = objc.send_ptr(p, "setSortDescriptorPrototype:", objc.descriptor("c${i}", true)) }
+        else { let _ = objc.send_int(p, "setSortDescriptorPrototype:", 0) }
+    }
+    if sortable { show_order(table, data.order) }
+    let _ = objc.send_ptr(scroll, "setDocumentView:", table)
+    let _ = objc.send(table, "sizeToFit")
+    let indices = data.indices()
+    objc.select_rows(table, indices, data.index())
+    Native { table, controller, columns, data, indices, sortable, order: data.order }
+}
+
+fn show_order(table: ptr, order: collection.Order) !alloc !ffi {
+    let a = objc.send(objc.class("NSMutableArray"), "array")
+    if order.column >= 0 {
+        let _ = objc.send_ptr(a, "addObject:", objc.descriptor("c${order.column}", !order.descending))
+    }
+    let _ = objc.send_ptr(table, "setSortDescriptors:", a)
+}
+
+pub fn Native.request(mut self) !alloc !ffi -> Option(collection.Order) {
+    if !self.sortable { return .none }
+    let descriptors = objc.send(self.table, "sortDescriptors")
+    if objc.ask_int(descriptors, "count") == 0 { return .none }
+    let first = objc.send(descriptors, "firstObject")
+    let .some(key) = objc.string(objc.send(first, "key")).strip_prefix("c") else { return .none }
+    let .some(column) = key.to_i64() else { return .none }
+    if column < 0 || column >= self.columns.len() { return .none }
+    let next = collection.Order { column, descending: !objc.ask_bool(first, "ascending") }
+    if next == self.order { return .none }
+    self.order = next
+    .some(next)
+}
+
+pub fn Native.compatible(self, data: collection.Table, sortable: bool) -> bool {
+    sortable == self.sortable && self.data.multiple == data.multiple && self.data.columns == data.columns && self.data.header == data.header && self.data.alternating == data.alternating
+}
+
+pub fn Native.update(mut self, data: collection.Table) !alloc !ffi {
+    let reload = self.data.rows != data.rows
+    if reload { let _ = objc.send_ptr(self.controller, "setContent:", content(data)) }
+    if self.sortable && self.order != data.order {
+        show_order(self.table, data.order)
+        self.order = data.order
+    }
+    // An application can decline a native selection. Restore its declared key
+    // on the next render even when the model itself did not change.
+    let indices = data.indices()
+    if reload || self.indices != indices {
+        self.indices = indices
+        objc.select_rows(self.table, indices, data.index())
+    }
+    self.data = data
+}
+
+pub fn Native.dispose(self) !alloc !ffi {
+    for p in self.columns { let _ = objc.send_ptr(p, "unbind:", objc.text("value")) }
+    // The first bound column establishes these two bindings on the table.
+    let _ = objc.send_ptr(self.table, "unbind:", objc.text("selectionIndexes"))
+    let _ = objc.send_ptr(self.table, "unbind:", objc.text("content"))
+    let _ = objc.send(self.table, "release")
+    let _ = objc.send(self.controller, "release")
+}

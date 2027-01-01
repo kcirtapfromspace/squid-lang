@@ -1,0 +1,185 @@
+/// Talks to the Objective-C runtime. Every message is one function of C, `objc_msgSend`, under a name for each shape of its arguments.
+
+pub struct Point { x: f64, y: f64 }
+pub struct Size { width: f64, height: f64 }
+pub struct Rect { origin: Point, size: Size }
+
+// The classes for windows are only there when AppKit is.
+extern fn objc_getClass(name: Vec(u8)) !ffi -> ptr from "AppKit.framework"
+extern fn sel_registerName(name: Vec(u8)) !ffi -> ptr from "objc"
+extern fn objc_autoreleasePoolPush() !ffi -> ptr from "objc"
+extern fn objc_autoreleasePoolPop(pool: ptr) !ffi from "objc"
+
+extern fn _send(to: ptr, what: ptr) !ffi -> ptr from "objc" as "objc_msgSend"
+extern fn _send_ptr(to: ptr, what: ptr, a: ptr) !ffi -> ptr from "objc" as "objc_msgSend"
+extern fn _send_ptrs(to: ptr, what: ptr, a: ptr, b: ptr) !ffi -> ptr from "objc" as "objc_msgSend"
+extern fn _send_int(to: ptr, what: ptr, a: i64) !ffi -> ptr from "objc" as "objc_msgSend"
+extern fn _send_float(to: ptr, what: ptr, a: f64) !ffi -> ptr from "objc" as "objc_msgSend"
+extern fn _send_text(to: ptr, what: ptr, text: str, encoding: i64) !ffi -> ptr from "objc" as "objc_msgSend"
+extern fn _send_size(to: ptr, what: ptr, a: Size) !ffi -> ptr from "objc" as "objc_msgSend"
+extern fn _send_rect(to: ptr, what: ptr, a: Rect) !ffi -> ptr from "objc" as "objc_msgSend"
+extern fn _send_window(to: ptr, what: ptr, at: Rect, style: i64, backing: i64, later: bool) !ffi -> ptr from "objc" as "objc_msgSend"
+extern fn _send_wait(to: ptr, what: ptr, mask: u64, until: ptr, mode: ptr, take: bool) !ffi -> ptr from "objc" as "objc_msgSend"
+extern fn _send_event(to: ptr, what: ptr, kind: i64, at: Point, flags: u64, time: f64, window: i64, context: i64, subtype: i16, a: i64, b: i64) !ffi -> ptr from "objc" as "objc_msgSend"
+extern fn _send_post(to: ptr, what: ptr, event: ptr, first: bool) !ffi -> ptr from "objc" as "objc_msgSend"
+extern fn _ask_int(to: ptr, what: ptr) !ffi -> i64 from "objc" as "objc_msgSend"
+extern fn _ask_int_at(to: ptr, what: ptr, a: i64) !ffi -> i64 from "objc" as "objc_msgSend"
+extern fn _ask_bool(to: ptr, what: ptr) !ffi -> bool from "objc" as "objc_msgSend"
+extern fn _ask_about(to: ptr, what: ptr, a: ptr) !ffi -> bool from "objc" as "objc_msgSend"
+extern fn _ask_float(to: ptr, what: ptr) !ffi -> f64 from "objc" as "objc_msgSend"
+extern fn _ask_point(to: ptr, what: ptr) !ffi -> Point from "objc" as "objc_msgSend"
+extern fn _ask_rect(to: ptr, what: ptr) !ffi -> Rect from "objc" as "objc_msgSend"
+
+// C wants a zero at the end of a name.
+fn name(s: str) !alloc -> Vec(u8) {
+    let out = s.bytes()
+    out.push(0)
+    out
+}
+pub fn selector(s: str) !alloc !ffi -> ptr { sel_registerName(name(s)) }
+pub fn class(s: str) !alloc !ffi -> ptr { objc_getClass(name(s)) }
+
+pub fn send(to: ptr, what: str) !alloc !ffi -> ptr { _send(to, selector(what)) }
+pub fn send_ptr(to: ptr, what: str, a: ptr) !alloc !ffi -> ptr { _send_ptr(to, selector(what), a) }
+pub fn send_ptrs(to: ptr, what: str, a: ptr, b: ptr) !alloc !ffi -> ptr { _send_ptrs(to, selector(what), a, b) }
+pub fn send_int(to: ptr, what: str, a: i64) !alloc !ffi -> ptr { _send_int(to, selector(what), a) }
+pub fn send_float(to: ptr, what: str, a: f64) !alloc !ffi -> ptr { _send_float(to, selector(what), a) }
+pub fn send_size(to: ptr, what: str, a: Size) !alloc !ffi -> ptr { _send_size(to, selector(what), a) }
+pub fn send_rect(to: ptr, what: str, a: Rect) !alloc !ffi -> ptr { _send_rect(to, selector(what), a) }
+pub fn send_window(to: ptr, at: Rect, style: i64) !alloc !ffi -> ptr {
+    _send_window(to, selector("initWithContentRect:styleMask:backing:defer:"), at, style, 2, false)
+}
+pub fn next_event(app: ptr, until: ptr, mode: ptr) !alloc !ffi -> ptr {
+    _send_wait(app, selector("nextEventMatchingMask:untilDate:inMode:dequeue:"), 0xffffffffffffffff, until, mode, true)
+}
+/// Ends a wait in `next_event`, from any thread.
+pub fn wake(app: ptr) !alloc !ffi {
+    let what = selector("otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:")
+    let e = _send_event(class("NSEvent"), what, 15, Point { x: 0.0, y: 0.0 }, 0, 0.0, 0, 0, 0, 0, 0)
+    let _ = _send_post(app, selector("postEvent:atStart:"), e, false)
+}
+pub fn ask_int(to: ptr, what: str) !alloc !ffi -> i64 { _ask_int(to, selector(what)) }
+pub fn ask_bool(to: ptr, what: str) !alloc !ffi -> bool { _ask_bool(to, selector(what)) }
+/// Whether an object understands a message.
+pub fn knows(to: ptr, what: str) !alloc !ffi -> bool { _ask_about(to, selector("respondsToSelector:"), selector(what)) }
+pub fn ask_float(to: ptr, what: str) !alloc !ffi -> f64 { _ask_float(to, selector(what)) }
+pub fn ask_point(to: ptr, what: str) !alloc !ffi -> Point { _ask_point(to, selector(what)) }
+pub fn ask_rect(to: ptr, what: str) !alloc !ffi -> Rect { _ask_rect(to, selector(what)) }
+
+/// An NSString. It goes with the pool.
+pub fn text(s: str) !alloc !ffi -> ptr {
+    let raw = send(class("NSString"), "alloc")
+    send(_send_text(raw, selector("initWithBytes:length:encoding:"), s, 4), "autorelease")
+}
+
+/// The characters of an NSString, which may be nil.
+pub fn codes(s: ptr) !alloc !ffi -> Vec(u32) {
+    let out: Vec(u32) = []
+    let n = ask_int(s, "length")
+    let at = selector("characterAtIndex:")
+    let high = 0
+    for i in 0..n {
+        let c = _ask_int_at(s, at, i) & 0xffff
+        if c >= 0xd800 && c < 0xdc00 {
+            high = c
+            continue
+        }
+        if c >= 0xdc00 && c < 0xe000 {
+            if high != 0 { out.push((0x10000 + (high - 0xd800) * 1024 + c - 0xdc00).to_u32()) }
+            high = 0
+            continue
+        }
+        high = 0
+        out.push(c.to_u32())
+    }
+    out
+}
+
+/// Runs `f`, then frees what the system made for it.
+pub fn pool<T>(f: fn() !any -> T) !ffi -> T {
+    let p = objc_autoreleasePoolPush()
+    let x = f()
+    objc_autoreleasePoolPop(p)
+    x
+}
+
+extern fn _indexed(to: ptr, what: ptr, text: ptr, index: i64) !ffi from "objc" as "objc_msgSend"
+pub fn segment(control: ptr, label: str, index: i64) !alloc !ffi {
+    _indexed(control, selector("setLabel:forSegment:"), text(label), index)
+}
+
+pub fn string(s: ptr) !alloc !ffi -> str {
+    let out = ""
+    for c in codes(s) { out += str.from_code(c) }
+    out
+}
+pub fn same(a: ptr, b: ptr) !alloc !ffi -> bool { _ask_about(a, selector("isEqual:"), b) }
+
+pub fn push() !ffi -> ptr { objc_autoreleasePoolPush() }
+pub fn pop(pool: ptr) !ffi { objc_autoreleasePoolPop(pool) }
+
+extern fn _ask_size(to: ptr, what: ptr) !ffi -> Size from "objc" as "objc_msgSend"
+pub fn ask_size(to: ptr, what: str) !alloc !ffi -> Size { _ask_size(to, selector(what)) }
+
+extern fn _menu(to: ptr, what: ptr, title: ptr, action: ptr, key: ptr) !ffi -> ptr from "objc" as "objc_msgSend"
+pub fn command(menu: ptr, title: str, action: str, key: str) !alloc !ffi {
+    let _ = _menu(menu, selector("addItemWithTitle:action:keyEquivalent:"), text(title), selector(action), text(key))
+}
+
+extern fn _bind(to: ptr, what: ptr, binding: ptr, controller: ptr, key_path: ptr, options: i64) !ffi from "objc" as "objc_msgSend"
+extern fn _select(to: ptr, what: ptr, indexes: ptr, extend: bool) !ffi from "objc" as "objc_msgSend"
+extern fn _accept(to: ptr, what: ptr, candidate: ptr) !ffi -> bool from "objc" as "objc_msgSend"
+
+pub fn bind_value(column: ptr, controller: ptr, key_path: str) !alloc !ffi {
+    _bind(column, selector("bind:toObject:withKeyPath:options:"), text("value"), controller, text(key_path), 0)
+}
+pub fn select_row(table: ptr, index: i64) !alloc !ffi {
+    if index < 0 {
+        let _ = send_ptr(table, "deselectAll:", table)
+    } else {
+        let indexes = send_int(class("NSIndexSet"), "indexSetWithIndex:", index)
+        _select(table, selector("selectRowIndexes:byExtendingSelection:"), indexes, false)
+        let _ = send_int(table, "scrollRowToVisible:", index)
+    }
+}
+pub fn focus(view: ptr) !alloc !ffi -> bool {
+    _accept(send(view, "window"), selector("makeFirstResponder:"), view)
+}
+
+extern fn _descriptor(to: ptr, what: ptr, key: ptr, ascending: bool) !ffi -> ptr from "objc" as "objc_msgSend"
+pub fn descriptor(key: str, ascending: bool) !alloc !ffi -> ptr {
+    _descriptor(class("NSSortDescriptor"), selector("sortDescriptorWithKey:ascending:"), text(key), ascending)
+}
+
+pub fn row_indices(table: ptr) !alloc !ffi -> Vec(i64) {
+    let indexes = send(table, "selectedRowIndexes")
+    let count = ask_int(indexes, "count")
+    let result: Vec(i64) = []
+    let index = ask_int(indexes, "firstIndex")
+    let next = selector("indexGreaterThanIndex:")
+    for i in 0..count {
+        result.push(index)
+        if i + 1 < count { index = _ask_int_at(indexes, next, index) }
+    }
+    result
+}
+
+pub fn select_rows(table: ptr, indices: Vec(i64), primary: i64) !alloc !ffi {
+    if indices.is_empty() {
+        select_row(table, -1)
+        return
+    }
+    if indices.len() == 1 {
+        select_row(table, indices[0])
+        return
+    }
+    let indexes = send(class("NSMutableIndexSet"), "indexSet")
+    for i in indices { let _ = send_int(indexes, "addIndex:", i) }
+    _select(table, selector("selectRowIndexes:byExtendingSelection:"), indexes, false)
+    let _ = send_int(table, "scrollRowToVisible:", if primary >= 0 { primary } else { indices[0] })
+}
+
+// AX actions, input methods and window geometry changes can run without an
+// NSEvent. Return after a run-loop source fires so the host can read edits.
+extern fn CFRunLoopRunInMode(mode: ptr, seconds: f64, once: bool) !ffi -> i32 from "CoreFoundation.framework"
+pub fn wait_source(mode: ptr) !ffi { let _ = CFRunLoopRunInMode(mode, 86400.0, true) }

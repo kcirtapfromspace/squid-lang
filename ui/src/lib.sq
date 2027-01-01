@@ -1,0 +1,22 @@
+/// Main thread only. The caller owns the window and releases it after close.
+import "./objc"
+
+pub fn window(title: str, size: objc.Size, minimum: objc.Size) !alloc !ffi -> ptr {
+    let at = objc.Rect { origin: objc.Point { x: 0.0, y: 0.0 }, size }
+    // Titled, closable, miniaturizable and resizable. AppKit owns the entire title bar.
+    let w = objc.send_window(objc.send(objc.class("NSWindow"), "alloc"), at, 15)
+    let _ = objc.send_int(w, "setReleasedWhenClosed:", 0)
+    let _ = objc.send_int(w, "setAcceptsMouseMovedEvents:", 1)
+    let _ = objc.send_size(w, "setContentMinSize:", minimum)
+    let _ = objc.send_ptr(w, "setTitle:", objc.text(title))
+    w
+}
+
+pub fn dark(w: ptr) !alloc !ffi -> bool {
+    let names = objc.send(objc.class("NSMutableArray"), "array")
+    let night = objc.text("NSAppearanceNameDarkAqua")
+    let _ = objc.send_ptr(names, "addObject:", night)
+    let _ = objc.send_ptr(names, "addObject:", objc.text("NSAppearanceNameAqua"))
+    let best = objc.send_ptr(objc.send(w, "effectiveAppearance"), "bestMatchFromAppearancesWithNames:", names)
+    objc.codes(best) == objc.codes(night)
+}
