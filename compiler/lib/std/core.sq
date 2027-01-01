@@ -498,10 +498,10 @@ pub extern fn Vec.slice<T>(self: Vec(T), from: i64, to: i64) !alloc -> Vec(T) fr
 
 pub extern fn Vec.reverse<T>(mut self: Vec(T)) !alloc from "squid"
 
-/// Element `i` of the result is `self[order[i]]`.
 /// `to_vec` of an array: `A` is `[T; N]`.
 extern fn Vec._from_array<T, A>(a: A) !alloc -> Vec(T) from "squid"
 
+/// Element `i` of the result is `self[order[i]]`. An empty order leaves everything where it is.
 extern fn Vec._reorder<T>(mut self: Vec(T), order: Vec(i64)) !alloc from "squid"
 
 /// Smallest first, NaN last. Equal elements keep their order.
@@ -512,6 +512,7 @@ pub fn Vec.sort_by_key<T, K: Ord>(mut self: Vec(T), key: fn(T) !any -> K) !alloc
     self._reorder(_order_by(self.map(key)))
 }
 
+/// The numbers of the keys, smallest key first, equal ones as they came. Empty when they are in order as they are.
 extern fn _order_by<K: Ord>(keys: Vec(K)) !alloc -> Vec(i64) from "squid"
 
 /// `before(a, b)` says whether `a` must come before `b`. Equal elements keep their order.

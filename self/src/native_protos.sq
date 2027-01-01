@@ -376,9 +376,12 @@ pub const PROTOS = """
     void sqx_Vec__reorder(SqVec **v, SqVec *order, const SqType *t);
     bool sqx__plain(SqVec *all, const SqType *t);
     void sqx__exchange(SqVec **a, SqVec **b, const SqType *t);
-    void sq_sort_i64(int64_t *a, int64_t *b, int64_t n);
-    void sq_sort_f64(double *a, double *b, int64_t n);
+    void sq_sort_i64(int64_t *a, int64_t *b, int64_t n, const void *with);
+    void sq_sort_f64(double *a, double *b, int64_t n, const void *with);
+    int64_t *sq_radix_i64(int64_t *a, int64_t *b, int64_t n);
     int64_t sq_int_at(const SqVec *v, int64_t i, const SqType *t);
+    uint64_t sq_key_f64(double x);
+    uint64_t sq_key_str(SqStr s, int64_t skip);
     SqVec *sqx__order_by(SqVec *keys, const SqType *t);
     void sqx_Vec_sort(SqVec **v, const SqType *t);
     SqMap *sq_map_with(int64_t cap, const SqType *k, const SqType *v, const SqMap *old);
