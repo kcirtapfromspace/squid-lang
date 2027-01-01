@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Changing an entry of a map or making it: `m.entry(key, start)` next to what was written before it, and next to Rust.
 
-run.py [ROUNDS]   The programs run in turns, the order turned round each time. Printed: the median in milliseconds
-                  with its quartiles, the median of each round's time over Rust's in that round, and on a Mac the
-                  instructions of one run (the least of three), which a busy machine does not change.
+run.py [ROUNDS]   The programs run in turns, the order turned round each time. On a Mac each run is counted by
+                  `/usr/bin/time -l`: printed are the median of the processor's cycles with its quartiles, that
+                  median over Rust's, the least count of instructions, and last the time on the clock. Cycles and
+                  instructions belong to the program alone. The clock does not: with other work on the machine it
+                  says more about that work than about the program. Elsewhere only the clock is printed.
 SQUIDC            the compiler; SQUIDC_OLD, if set, builds the `_old` programs once more with that one ("before").
 """
 import os, re, statistics, subprocess, sys, tempfile, time
@@ -22,15 +24,21 @@ def sh(*args):
     subprocess.run([str(a) for a in args], check=True, capture_output=True)
 
 
-def instructions(binary, size):
-    """Millions of instructions retired, as `/usr/bin/time -l` of macOS counts them; nothing elsewhere."""
-    least = None
-    for _ in range(3):
-        p = subprocess.run(["/usr/bin/time", "-l", str(binary), str(size)], capture_output=True, text=True)
-        m = re.search(r"(\d+)\s+instructions retired", p.stderr)
-        if not m: return ""
-        least = min(least or int(m[1]), int(m[1]))
-    return f"   {least / 1e6:7.1f} M instructions"
+def run(binary, size):
+    """What it printed, milliseconds on the clock, and on a Mac millions of cycles and of instructions."""
+    start = time.perf_counter_ns()
+    if sys.platform != "darwin":
+        out = subprocess.check_output([str(binary), str(size)])
+        return out, (time.perf_counter_ns() - start) / 1e6, None, None
+    p = subprocess.run(["/usr/bin/time", "-l", str(binary), str(size)], capture_output=True, check=True)
+    ms = (time.perf_counter_ns() - start) / 1e6
+    count = lambda what: int(re.search(rb"(\d+)\s+" + what, p.stderr)[1]) / 1e6
+    return p.stdout, ms, count(b"cycles elapsed"), count(b"instructions retired")
+
+
+def middle(values):
+    q = statistics.quantiles(values, n=4)
+    return statistics.median(values), q[0], q[2]
 
 
 def main():
@@ -45,23 +53,25 @@ def main():
             sh(SQUIDC, "build", HERE / f"{name}.sq", "-o", tmp / f"{name}-entry")
             sh("rustc", "-O", "-C", "overflow-checks=on", "-C", "codegen-units=1", HERE / f"{name}.rs", "-o", tmp / f"{name}-rs")
             progs += [("old form", tmp / f"{name}-old"), ("entry", tmp / f"{name}-entry"), ("rust", tmp / f"{name}-rs")]
-            times = {label: [] for label, _ in progs}
+            runs = {label: [] for label, _ in progs}
             wanted = None
             for r in range(ROUNDS):
                 k = r % len(progs)
                 order = progs[k:] + progs[:k]
                 for label, binary in order[::-1] if r // len(progs) % 2 else order:
-                    start = time.perf_counter_ns()
-                    out = subprocess.check_output([str(binary), str(size)])
-                    times[label].append((time.perf_counter_ns() - start) / 1e6)
+                    out, *counts = run(binary, size)
+                    runs[label].append(counts)
                     wanted = wanted or out
                     if out != wanted: sys.exit(f"{name}: {label} printed {out!r}, not {wanted!r}")
+            rust = statistics.median(c[1] or c[0] for c in runs["rust"])
             for label, _ in progs:
-                t = times[label]
-                q = statistics.quantiles(t, n=4)
-                ratios = [a / b for a, b in zip(t, times["rust"])]
-                rq = statistics.quantiles(ratios, n=4)
-                print(f"{name:8} {label:9} {statistics.median(t):8.1f} ms ({q[0]:7.1f}..{q[2]:7.1f})   {statistics.median(ratios):5.2f} of Rust ({rq[0]:4.2f}..{rq[2]:4.2f}){instructions(dict(progs)[label], size)}", flush=True)
-
+                ms, ms_low, ms_high = middle([c[0] for c in runs[label]])
+                clock = f"{ms:7.1f} ms ({ms_low:6.1f}..{ms_high:6.1f})"
+                if runs[label][0][1] is None:
+                    print(f"{name:8} {label:9} {clock}   {ms / rust:4.2f} of Rust", flush=True)
+                    continue
+                cycles, low, high = middle([c[1] for c in runs[label]])
+                least = min(c[2] for c in runs[label])
+                print(f"{name:8} {label:9} {cycles:6.1f} M cycles ({low:6.1f}..{high:6.1f})   {cycles / rust:4.2f} of Rust   {least:6.1f} M instructions   {clock}", flush=True)
 
 main()
