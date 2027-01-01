@@ -395,6 +395,7 @@ pub const PROTOS = """
     int64_t *sq_radix_i64(int64_t *a, int64_t *b, int64_t n);
     int64_t sq_int_at(const SqVec *v, int64_t i, const SqType *t);
     uint64_t sq_key_f64(double x);
+    double *sq_radix_f64(double *a, double *b, int64_t n);
     uint64_t sq_key_str(SqStr s, int64_t skip);
     SqVec *sqx__order_by(SqVec *keys, const SqType *t);
     void sqx_Vec_sort(SqVec **v, const SqType *t);

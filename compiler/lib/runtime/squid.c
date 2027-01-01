@@ -1389,6 +1389,7 @@ static uint64_t sq_key_f64(double x) {
     if (x == 0) return 1ull << 63;
     return bits >> 63 ? ~bits : bits | 1ull << 63;
 }
+SQ_RADIX(f64, double, sq_key_f64)
 /// Bytes `skip` to `skip + 8` of a text, the first one highest; zeros where the text has ended. Two texts that are alike
 /// before `skip` and differ here are in the order of these numbers: the first byte that differs decides both, and a
 /// text that ends there is the shorter one, which comes first. Where the numbers are equal the texts have to be compared.
@@ -1452,18 +1453,11 @@ static void sqx_Vec_sort(SqVec **v, const SqType *t) {
     }
     if (t->kind == SQ_F64) {
         sq_vec_own(v, 0, t);
-        double *a = (double *)(*v)->data;
-        SqKey *room = sq_alloc_n(n, n < SQ_SORT_SHORT ? 8 : 2 * sizeof(SqKey));
-        if (n < SQ_SORT_SHORT) sq_sort_f64(a, (double *)room, n, 0);
-        else {
-            // The two zeros and the NaNs are equal and not the same, so each number goes along with its key.
-            for (i = 0; i < n; i++) {
-                room[i].k = sq_key_f64(a[i]);
-                memcpy(&room[i].i, &a[i], 8);
-            }
-            SqKey *sorted = sq_radix_key(room, room + n, n);
-            for (i = 0; i < n; i++) memcpy(&a[i], &sorted[i].i, 8);
-        }
+        // The two zeros and the NaNs are equal and not the same: the numbers themselves move, by a key that is worked out
+        // where it is needed, and the room is that of the merge.
+        double *a = (double *)(*v)->data, *room = sq_alloc_n(n, 8);
+        if (n < SQ_SORT_SHORT) sq_sort_f64(a, room, n, 0);
+        else if (sq_radix_f64(a, room, n) != a) memcpy(a, room, (size_t)n * 8);
         return free(room);
     }
     SqVec *order = sqx__order_by(*v, t);
