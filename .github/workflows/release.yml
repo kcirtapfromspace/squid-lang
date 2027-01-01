@@ -1,4 +1,5 @@
-# A tag such as v0.0.3 makes a draft release with binaries that ran on every system. A person looks at it and publishes it.
+# A tag such as v0.0.3 goes through all that a change goes through, and the proof of the claims. Only then there is a draft, with binaries that ran on
+# every system and with what was tried on them, signed by GitHub. A person looks at it and publishes it.
 name: release
 on:
   push:
@@ -8,19 +9,30 @@ permissions:
   contents: read
 
 jobs:
-  pack:
-    uses: ./.github/workflows/pack.yml
+  ci:
+    uses: ./.github/workflows/ci.yml
   draft:
-    needs: pack
+    needs: ci
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
     steps:
       - uses: actions/download-artifact@v4
         with:
           name: dist
           path: dist
-      - run: gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "Squid ${TAG#v}" --notes "See CHANGELOG.md." dist/*.tar.gz dist/llvm.sums dist/api-diff.txt dist/SHA256SUMS
+      - uses: actions/download-artifact@v4
+        with:
+          name: guarantee
+          path: dist
+      # `gh attestation verify FILE --repo kcirtapfromspace/squid-lang` shows which workflow made a file, from which commit.
+      - uses: actions/attest@v4
+        with:
+          subject-path: dist/*
+      - run: gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "Squid ${TAG#v}" --notes "See CHANGELOG.md." dist/*.tar.gz dist/llvm.sums dist/api-diff.txt dist/GUARANTEE.json dist/SHA256SUMS
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}

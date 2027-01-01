@@ -4,10 +4,12 @@
     claims/claims.py try [NAME...]     the check of a claim, with $SQUIDC or the compiler in zig-out
     claims/claims.py proof [NAME...]   the same check against compilers with planted faults: how many does it find?
     claims/claims.py label             what the records say
+    claims/claims.py guarantee DIST RECORDS      GUARANTEE.json for the files of a release: what was tried on them, and what is missing.
+                                       It is refused when a claim does not hold for one of them. With --release, the proofs have to be there.
 
 `--record` keeps what came out in records/. Leaves with 0 when all held, 1 when one broke, 2 when it cannot say.
 The judge is not written in the language that it judges."""
-import concurrent.futures as cf, datetime, hashlib, json, os, platform, re, shutil, subprocess, sys, tempfile, time, tomllib
+import concurrent.futures as cf, datetime, hashlib, json, os, platform, re, shutil, subprocess, sys, tarfile, tempfile, time, tomllib
 from pathlib import Path
 from planted import FAULTS
 
@@ -95,9 +97,50 @@ def label():
             if here: print(f"{name:10}{system:9}{since or 'does not hold':14}{len(tries):>6}  {(tries or here)[-1]['started'][:16].replace('T', ' '):18}{proof[-1]['proof'] if proof else '-':>8}   {broke or ''}")
 
 
+def guarantee(dist, folder, release):
+    """Nothing in here is asserted without a record of this very commit, and for a check that was tried, of this very file."""
+    sha = lambda data: hashlib.sha256(data).hexdigest()
+    files, binaries = {}, {}
+    for p in sorted(dist.iterdir()):
+        if p.name == "GUARANTEE.json": continue
+        files[p.name] = {"sha256": sha(p.read_bytes())}
+        if p.name.startswith("squidc-") and p.name.endswith(".tar.gz"):
+            with tarfile.open(p) as t: inner = sha(t.extractfile("squidc").read())
+            files[p.name] |= {"squidc": inner}
+            binaries[inner] = p.name
+    records = [json.loads(p.read_text()) for p in sorted(folder.rglob("*.json"))]
+    commit, wrong = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip(), []
+    for r in records:
+        if r["commit"] != commit or r["changed"]: wrong.append(f"{r['claim']}: a record of {r['commit'][:7]}{' with changes' if r['changed'] else ''}, and this is {commit[:7]}")
+    if not binaries: wrong.append(f"no compilers in {dist}")
+    claims = []
+    for name, entry in TRIED.items():
+        tries = [r for r in records if r["claim"] == name and r["kind"] == "try"]
+        if (entry["says"], entry["under"]) != tuple((tries or [entry])[0][k] for k in ("says", "under")): wrong.append(f"{name}: a record of another sentence")
+        tried_on = []
+        for r in tries:
+            if r["squidc"] not in binaries: wrong.append(f"{name}: tried on a compiler that is not released")
+            elif r["verdict"] != "held": wrong.append(f"{name}: {r['verdict']} with {binaries[r['squidc']]} on {r['machine']}")
+            tried_on.append({"file": binaries.get(r["squidc"]), "system": r["system"], "machine": r["machine"], "at": r["started"], "verdict": r["verdict"], "cases": r["held"], "asked": r["asked"]})
+        for system in entry["on"]:
+            if not any(t["system"] == system for t in tried_on): wrong.append(f"{name}: not tried on {system}")
+        proofs = [{"system": r["system"], "found": r["proof"], "blind": "{}/{}".format(*(sum(f["fault"].startswith("blind") and f["verdict"] in v for f in r["faults"]) for v in (("broken",), ("broken", "held")))),
+                   "missed": [f["fault"] for f in r["faults"] if f["verdict"] == "held"]} for r in records if r["claim"] == name and r["kind"] == "proof"]
+        if release and not proofs: wrong.append(f"{name}: no proof")
+        if any(b[:10] > entry["since"] for b in entry.get("broke", [])): wrong.append(f"{name}: it broke after the day from which its age counts")
+        claims.append({"claim": name, **{k: entry[k] for k in ("says", "under", "refuted", "way", "every", "since")}, "broke": entry.get("broke", []), "tried": tried_on, "proof": proofs,
+                       "not tried on": sorted(set(binaries.values()) - {t["file"] for t in tried_on})})
+    if wrong: sys.exit("no guarantee:\n  " + "\n  ".join(wrong))
+    version = re.search(r'^pub const version = "(.*)"', (ROOT / "compiler/main.zig").read_text(), re.M)[1]
+    print(json.dumps({"what": "These files passed these checks under these conditions, and here is what broke, what the checks miss and what is not checked. claims/README.md says what it means. The licence still says: no warranty.",
+                      "version": version, "commit": commit, "run": os.environ.get("GITHUB_RUN_ID", ""), "made": datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"), "files": files, "claims": claims,
+                      "said elsewhere, and not guaranteed": [{"says": v["says"], "waits": v["waits"], "broke": v.get("broke", [])} for v in CLAIMS.values() if "waits" in v]}, indent=1, ensure_ascii=False))
+
+
 def main():
-    what, args = (sys.argv[1:2] or [""])[0], [x for x in sys.argv[2:] if x != "--record"]
+    what, args = (sys.argv[1:2] or [""])[0], [x for x in sys.argv[2:] if x not in ("--record", "--release")]
     if what == "label": return label()
+    if what == "guarantee" and len(args) == 2: return guarantee(Path(args[0]), Path(args[1]), "--release" in sys.argv)
     if what not in ("try", "proof") or any(x not in TRIED for x in args): sys.exit(__doc__ + f"\nClaims with a check: {', '.join(TRIED)}")
     squidc, worst = find_squidc(), 0
     for name in args or TRIED:

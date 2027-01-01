@@ -6,6 +6,7 @@ under = "Programs of `squidc build`. macOS; Linux with glibc, with or without La
 refuted = "A program that starts although what was asked for is not held, or a call of `std/limits` that says yes when nothing holds."
 way = "tested"
 every = "change"
+since = "2026-12-31"
 on = ["linux", "macos"]
 check = "claims/checks/closed.py"
 cases = { linux = 16, macos = 17 }
@@ -16,6 +17,7 @@ under = "The programs of the guide, the book, the examples and tests/run, every 
 refuted = "One of them that does not. A reason, however good, does not undo it."
 way = "tested"
 every = "change"
+since = "2026-12-31"
 on = ["linux", "macos"]
 check = "tests/kept.py"
 cases = { linux = 3570, macos = 3570 }
