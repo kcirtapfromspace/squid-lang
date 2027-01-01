@@ -71,7 +71,7 @@ def suites(names, jobs=None, compiler=None, random_args=()):
         env.setdefault("SQUID_CACHE", str(ROOT / "tmp" / "tests-cache"))
         if compiler:
             env["SQUIDC"] = str(compiler)
-        args = random_args if name in ("fuzz", "flow") else ()
+        args = random_args if name in ("fuzz", "flow", "shapes") else ()
         code, out, err = alone([sys.executable, f"tests/{name}.py", *args], env, live, stopped)
         label = f"{name} ({time.monotonic() - start:.0f} s)"
         if code:

@@ -144,7 +144,9 @@ moving means copying the bits and zeroing the source.
 
 `tests/fuzz.py` exists because of these rules. It writes programs that read and change values in the same
 breath, and compares what they print with a model that copies everything. Change anything here, and run it
-with a few thousand: `python3 tests/fuzz.py 3000 1`.
+with a few thousand: `python3 tests/fuzz.py 3000 1`. `tests/shapes.py` does the same with types that differ from
+program to program and with most of the library, and is where a new shape goes: one line in its table `LIB`,
+or one function `s_...` or `x_...` with its model. `claims/checks/memory.py` runs all of them with new seeds.
 
 ## The standard library
 
@@ -406,6 +408,7 @@ becomes a JavaScript error and ends the instance, because its memory may be half
 | `std.py` | the `test` blocks inside the modules of the library, all in one program with the sanitizers, then each module alone; with `--alone` each alone with the sanitizers |
 | `fuzz.py` | random programs about reading and changing values, against a model |
 | `flow.py` | random programs about order: early exits, `defer`, `?`, `&&`, `match` inside other expressions |
+| `shapes.py` | random programs with types of their own, made of tables of shapes: a method of the library is a line, a statement a short function; `--census` says which of them run |
 | `lengths.py` | constants that are lengths of arrays, which the compiler works out before it checks anything: random expressions against a model and against the same in a running function |
 | `regex.py` | random patterns and texts, against Python's `re` |
 | `cli.py` `lsp.py` | every command and exit code; the language server's answers |

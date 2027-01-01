@@ -6,11 +6,11 @@ import os, sys, time
 from suites import suites
 
 start = time.time()
-names = ["run", "kept", "std", "cli", "confine", "docs", "lsp", "regex", "libs", "libs_numbers", "libs_services", "term", "libs_media", "libs_packing", "fuzz", "flow", "lengths", "alias", "threads", "output",
+names = ["run", "kept", "std", "cli", "confine", "docs", "lsp", "regex", "libs", "libs_numbers", "libs_services", "term", "libs_media", "libs_packing", "fuzz", "flow", "shapes", "lengths", "alias", "threads", "output",
          "audit", "cfuzz", "prove", "prove_fuzz", "http_stress", "https", "http2", "http3", "ws", "tls", "profile", "wasm", "postgres", "debug"]
 # Not about the compiler: the Python around it.
 names += ["scripts"]
-good = suites(names, random_args=sys.argv[1:] or ["200", "1"])
+good = suites(names, random_args=sys.argv[1:])
 left = len(names) - len(good)
 print(f"{sum(good)} of {len(good)}{f' ({left} left out)' if left else ''} in {time.time() - start:.0f} s")
 sys.exit(not all(good))
