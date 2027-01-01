@@ -11,7 +11,9 @@ curl -fsSL https://squid-lang.org/install.sh | sh
 
 ## Next
 
-- Nothing yet.
+- **`m.entry(key, start)`** is `m[key]` that makes the entry where `m[key]` would stop the program: `counts.entry(word, 0) += 1`, `lines.entry(word, []).push(i)`, `teams.entry(name, Team {}).members.push(who)`. It looks for the key once. A struct that is read, changed and put back, as in `evals/heldout2/limiter`, took 1.2 times as long as Rust with `get` and `m[k] = v`, and takes as long as Rust with `entry`. `start` is worked out whether the key is there or not.
+- **Sorting is as fast as Rust's or faster, except `sort_by`.** `sort()` and `sort_by_key` take 0.5 to 0.75 of the time Rust takes for 300,000 numbers, keys or names (before: 1.6 to 3.9 times), and a list that is in order already is left alone. A heap in the order of its elements (`heap.new<i64>()`, `Heap.from`) and any heap of 32 KB or more take about what Rust's takes (before: 1.4 times). Every result is the same as before, for every input: `tests/run/sort_same` holds the new code to what the last release gives. `sort_by` is as it was.
+- **A build without Zig.** `tools/bootstrap.sh` builds the compiler from itself as one C file, with a C compiler and nothing else, and `tests/bootstrap.py` holds the result to what the way through Zig gives. This changes nothing for users.
 
 ## 0.0.3 (2027-01-01)
 

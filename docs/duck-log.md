@@ -20909,3 +20909,193 @@ This repairs a test that was red once in three runs of one commit, by taking awa
 The notes of the release lead to `CHANGELOG.md` at the tag and not to `squid-lang.org/changelog/`: that page is not public yet, because the cluster cannot fetch the image of the new repository until its package is public.
 
 `tests/kept/0.0.3` holds what 0.0.3 compiled, and `tests/kept.py` now asks it of every change: 186 programs, 1,452 signatures of the library and 236 of its tests. The next version is 0.0.4-dev.
+
+## Round 50: what the compiler in Zig is still needed for, 2026-12-31
+
+The owner asked whether the compiler written in Zig will be deprecated. The answer had been: not now, first stop carrying its copies of the tools, and retire it when a build can start without it, the planted faults are in the Squid sources, and the comparison has been quiet for a while. This round looked at what that answer stands on. Nothing was removed. The whole of it is in the proposal that went to the owner.
+
+**The copies of the tools are not where the double work is.** `lsp.zig`, `format.zig`, `doc.zig`, `profile.zig`, `topics.zig`, the `.js` writer in `web.zig` and their commands in `main.zig` are 2,592 of 13,933 lines. Since there are two compilers, 3,325 lines of Zig were changed in 74 commits, and 72 of those also changed `self/src`. The tools had 98 of those lines, in 9 commits. The rest is `codegen`, `check`, `main`, `sema`, `constants`: the referee. So "first the copies" tidies up and saves almost nothing.
+
+**Three of the copies are compared with nothing.** `tests/self.py compare` holds `doc` and the language server equal (2,567 and 4,102 answers a run), and not `fmt`, `profile`, `guide` or the `.js` and `.d.ts` files. Tried by hand: both formatters lay out all 910 `.sq` files of the repository the same.
+
+**Found on the way: two suites never run with the compiler that is released.** `profile` and `wasm` are in `tests/all.py`, which GitHub runs with the Zig compiler, and not among the 24 that `tests/self.py` runs with the Squid one. Neither are `confine`, `kept`, `lsp`, `https`, `http2`, `http3`, but `kept` and `lsp` reach it by other ways. The site's image is built with the Squid compiler, so its `.js` writer is used there; the profiler is run by no job. `lsp`, `kept`, `confine`, `wasm` and `profile` pass with `squidc-self` here; the three for HTTP were not tried on a busy machine.
+
+**What the comparison found, and what it missed.** On GitHub it was red in 3 of 45 runs, for two causes: Clang on x86-64 changed a caller's struct, which made the Squid compiler write other C for 52 of 188 programs (429b809, repaired in cea76e6 for every program); and the Zig compiler loaded test files in the order of the folder (8c55f44). It missed the number of `!ffi` in the Squid compiler, which a reviewer found, and the trap at `each(|x| { xs[0] = x })`, which the check of `loud` found after 0.2.1 had gone out with it.
+
+**A build can start without Zig, from the compiler as one C file.** `squidc build self --emit-c` writes 11,926,003 bytes (1.38 MB with xz), the same for every system. `cc` turns it into a squidc in 30 seconds with 1.0 GB. `tools/bootstrap.sh FILE` goes on from there: that compiler builds today's source, the result builds it again, until one writes the C that it was built from; that one builds the compiler that counts, which has to write the same C and build the same file once more.
+
+| Start: the compiler as C, from | Commits back | Result | Processor time |
+|---|---:|---|---:|
+| today's source | 0 | same C, same binary as by way of Zig | 103 s |
+| fbde981 | 4 | same | 109 s |
+| 725f6e0, before a change of the language | 10 | same, one round more | 151 s |
+| c4fb922, before the smaller programs | 19 | same, one round and one build more | 209 s |
+| 469f4d1, where the debugger arrives | 44 | same, one round and one build more | 203 s |
+| 2cae6ab, one commit earlier | 45 | fails: 21 errors | |
+| 0.2.1, as C from its tag | | fails: 24 errors | |
+| 0.2.1, the released binary | | fails: the same 24 errors | |
+
+By way of Zig it is 56 seconds (`zig build` 16, the compiler in Squid 41). All of it on a Mac whose cores were busy with other work, so these are seconds of processor time.
+
+**What did not work: the last release.** 0.2.1 lacks 13 functions of `std/native` that the compiler calls now, for our own machine code and the debugger. It is not the syntax: 0.2.1 reads and checks all 41 files and objects to nothing else. A saved compiler has its own library and runtime inside, and the compiler in Zig has the tree's. That is what it gives as a start, and what a file cannot: it is never a step behind.
+
+**Two mistakes of my own on the way.** The first form of the script took the compiler of the round that came to rest. With the start from c4fb922 that one was not the file that the way through Zig gives, although its C was: it had been linked by a compiler that still had the old runtime inside, which has a say in how a program is put together. Now the compiler that comes to rest builds the one that counts, and that one has to write the same C and build the same file again. And the C file is only the same if it is made from the root with the path `self`; any other path is written into it, 4,105 times with an absolute one.
+
+**Linux.** In a container of the shared machine (Ubuntu 24.04 on ARM, GCC 13.3, `sh` is dash, 3 cores and 3 GB, a copy of the source of its own and no Zig in it) the C file made on the Mac became a squidc, and the chain ended after one round at the same C (`9dd53194…`). The compiler at the end runs a program and refuses a wrong one. 20 minutes on the clock, 28 of processor time: GCC is far slower with this file than Clang. Not compared there: the binary with the one that the way through Zig gives on Linux.
+
+**Codex looked seven times, and every finding was taken.** The first look had eight: the folder that the script emptied was guarded by a file that anybody could have, and the start itself could lie in it; a last compiler that differed was not asked for its C; the test wrote `self/src/library.sq` in the checkout, took `$CC` before `$SQUID_CC`, could not see Zig behind the name `cc`, and lost a message of one line; a folder with `|` in its name broke the last line. The second had four, two of them again about what is deleted, so the rule became the simple one: the folder has to be new or empty, and nothing is deleted that the run did not make. The third to the sixth had eleven more, smaller each time: `new/../full` got past the check; `cd` read a path otherwise than `mkdir`; squidc itself takes `..` out of a path by its letters, so such a folder is refused now; and the new part of the test, which runs the script with a shell script in the place of the compiler, did not yet look at what was left, at the number of rounds, at the caches. The seventh found nothing. Eleven wrong forms of the script (one round too few, one too many, the wrong compiler handed over, the last C not asked for, a shared cache, and so on) are each caught by that part of the test, which takes two seconds.
+
+**The test.** `python3 tests/bootstrap.py` passes from the C file made here (one round, 143 to 169 seconds of processor time in three runs) and with `SQUID_SEED` from the files of 19 and of 44 commits back (two rounds and the extra build; 292 and 239 seconds). With the binary of 0.2.1 as the start it fails, as it should, with the compiler's 24 errors. It is in no job and in neither list of suites yet: that is a change to existing files.
+
+**The gate**, on a machine whose cores other work kept busy (load 50 to 140). `zig build` and `zig build test` pass. `python3 tests/all.py`: 30 of 32. `http_stress` fails (22,788 requests a second where 40,000 are asked) and `http3` fails (answers that come too late, connections that are gone); run alone, both fail again (20,432 a second; one answer after 45 seconds). A first run had 29 of 32, and I cut its list of failures off with my own `tail`: only `http_stress` is known of it. `python3 tests/self.py all`: 840 of 840 programs and 1,000 of 1,000 random ones equal, stage 2 and 3 write the same C, 23 of 24 suites pass; `http_stress` fails (20,087), and again alone (26,126). This round changed no file that these suites read.
+
+**Left to the owner**: whether the compiler's source keeps to what the last release has (rule a), or the file to start from moves when the source needs more (rule b, which I recommend); how long the comparison has to be quiet; whether the tidying is wanted at all. The proposal names each change to an existing file (`tools/release.sh`, `release.yml`, `tests/self.py`, `ci.yml`, `claims/`) and makes none.
+
+## Round 51: sorting by bytes, and a heap that the runtime works, 2027-01-01
+
+The need, measured on 31 December with 300,000 elements and the setup taken off: `ints.sort()` took 2.9 times as long as Rust, `rows.sort_by_key(|r| r.name)` 2.4, `rows.sort_by_key(|r| r.key)` 1.7, `ints.sort_by(|a, b| a > b)` 4.6, and a program around `std/heap` 1.4.
+
+**The test came first.** `tests/run/sort_same.sq` prints 40 lines of digests, and `sort_same.out` was written by the compiler of 34eb1df, before anything changed; it is written again by that compiler whenever the test grows. It tries `sort()` on every ordered type, `sort_by_key` with keys of eight types, `sort_by` on four shapes of element with seven orders, of which four are no order at all, and the heap in both kinds. Lengths go around 8, 12, 128 and their multiples up to 70,001. Keys are random over all bits, three values, in order, reversed, all equal, nearly in order, only high bytes. Texts share beginnings, hold NUL bytes, are prefixes of each other. Numbers with a fraction hold both zeros and NaN with bits of their own, so that "equal and not the same" shows. For `sort_by` every question is written down in the order it is asked.
+
+**What changed.**
+
+- `sort()` and `sort_by_key`, from 128 elements on, distribute by the bytes of a key, lowest byte first (`SQ_RADIX` in `squid.c`). A byte that is the same in every key gets no pass; a pass reads each element once, because it counts for the pass after it while it places. Signed numbers turn their sign bit; `f64` goes by a key in which NaN is greatest and the two zeros are one; a text goes by the eight bytes after what all the texts share, and texts that are equal there are merged by the whole text. Below 128 the merge sort from before stays: it was measured, the two meet near 128 for keys of eight bytes.
+- A list whose keys are in order already is left alone: no room is taken and nothing moves.
+- `heap.new<T>()` and `Heap.from` are worked in C (`SQ_HEAP`), for the ten types that have an order. It is the Squid of `Heap.push` and `Heap.down` line for line: same questions, same turn, so equal elements come out as they did. Such a heap is known by its order: `heap.new` lets the runtime put its own `<` in the place of the closure, and `push` and `pop` know that function by its address.
+- A heap of 32 KB or more, of either kind, tells the processor which four places it will read two steps down (`__builtin_prefetch`), before it compares the two below. On the way down each step waited for memory.
+
+**What went wrong on the way.**
+
+- The first heap in C asked all questions in Squid and moved afterwards in C. It took half again as many instructions as the old one (1,453 against 965 million): every element was read twice, and a move of a size that is only known while the program runs is a call of `memcpy`. Taken out.
+- The first hint passed the list to C inside the loop. The generator then no longer keeps length and address at hand for that loop (a list that is written to and also handed on may be shared), and small heaps got slower. Now the address is taken once before the loop, as a number; a hint reads nothing, so an address that is out of date does no harm.
+- To have only the heap of its own type in a program, the C was moved into `squid.h`. It made no difference: a program is compiled in parts, and the description of a type lies in another part, so the C compiler cannot choose by it. Back in `squid.c`, one copy.
+- Codex, five rounds. It found: (1) a subtraction in the hint that overflows for a length near the smallest number, guarded; (2) that my flag for "plain order" made `Heap` 32 bytes from 24, so that a fixed array of 2,048 to 2,730 heaps no longer compiled, which is how the flag became the function above and the struct stayed as it was; (3) that sorting `f64` took 32 bytes of room for each element where the merge took 8, now 8 again, with the key worked out where it is needed; (4) three gaps in the test: texts that only their length tells apart, `f64` lists that need one pass or none, NaN that signals. All are in the test now, and a result left in the wrong buffer is caught, which it was not before. One finding I did not take: a list that is in order keeps a buffer larger than its length, where the old code happened to make a new one of the exact size. Nothing promises that, and lists of `i64` never did it. Rounds four and five found nothing new.
+- Mutations: 5 of 5 faults planted in the sort were caught (no zero made one, no second look at equal texts, places filled backwards, prefix bytes with a sign, the shared beginning counted wrong); 6 of 6 in the heap; 2 of 2 for a result left in the room; 2 of 2 in the pass that counts ahead. Four changes that are no fault (NaN one below the greatest key, a hint past the end, a pass for a byte that does not differ) changed nothing, as they should.
+
+- Twice I stopped a test run of my own with `pkill` and its command line. Other branches run the same command on this machine, and a run of theirs may have gone with mine. After that, only by process number.
+- The gate ran on a machine with a load of 60 to 130. `http_stress` asks for 40,000 requests a second and got 16,309; with the compiler from before the change, minutes later, 20,325. `audit` ran out of its 30 seconds twice beside the other suites and passed alone in 19. `http3` failed beside the others and once alone, at two different places, and passed alone the second time. None of the three uses a sort or a heap.
+
+**Numbers.** 300,000 elements, setup-only program taken off, old (34eb1df), new (ce8db51) and Rust in turns, medians of 15. The machine was never quiet (load 70 to 120, other work of ours), so these are processor cycles of the program itself, in millions, with the quartiles; seconds are in the report and say the same.
+
+| | old | new | Rust | old / Rust | new / Rust |
+|---|---|---|---|---|---|
+| `ints.sort()` | 43.6 (37–47) | 7.9 (3–9) | 15.6 (6–19) | 2.8 | 0.5 |
+| `rows.sort_by_key(\|r\| r.key)` | 80.3 (69–87) | 33.0 (23–43) | 50.1 (45–56) | 1.6 | 0.7 |
+| `rows.sort_by_key(\|r\| r.name)` | 305 (299–331) | 67.5 (50–78) | 122 (98–133) | 2.5 | 0.55 |
+| `fs.sort()`, `f64` | 75.0 (72–79) | 14.4 (12–17) | 19.1 (14–24) | 3.9 | 0.75 |
+| `ints.sort_by(\|a, b\| a > b)` | 68.0 (64–69) | 71.3 (62–73) | 12.5 (3–17) | 5.4 | 5.7, the same |
+| the larger probe, five sorts | 1,579 | 535 | 297 | 5.3 | 1.8 |
+
+Sorting rows by name after they were sorted by key was the worst case before, ten times Rust: the texts then lie anywhere in memory and every comparison went to fetch two of them. Now the key is read once for each text.
+
+The queue workload is my own (`tmp/pq/pq.sq` with `pq.rs`, 200,000): events that come back later, in an order of two fields (a heap of 3.2 MB); 64 sorted runs merged through `heap.new<i64>()`; cheapest ways over a grid, a heap of a few thousand small structs in an order the program gives.
+
+| | old | new | Rust | old / Rust | new / Rust |
+|---|---|---|---|---|---|
+| all three | 553 | 397 | 449 | 1.23 | 0.88 |
+| events, long heap | 438 | 283 | 308 | 1.42 | 0.92 |
+| merge, plain order | 47.8 | 35.9 | 33.7 | 1.42 | 1.07 |
+| grid, short heap, own order | 53.5 | 50.7 | 37.2 | 1.44 | 1.36 |
+
+The hint is worth more the longer the heap: nothing at 128 KB, 15% at 512 KB, 24% at 3.2 MB, 44% at 16 MB, where Squid then takes 0.72 of Rust. On the early, quieter machine the events part stood at 1.09 and not 0.92: a busy machine hurts the program without hints more.
+
+**Guards.** The tables of `evals/heldout`, `evals/heldout2` and `bench` were taken before the change on a machine with some load, and after it on one with a load of 100 to 140, where every program took five to ten times as long; they are in the report and prove little. What does: of the 29 programs, 27 come out of the new compiler as the same C as out of the old one, but for the runtime's own lines and for places in `core.sq`, which moved by two lines of comment. The other two use `std/heap`. Old, new and Rust in turns, in cycles: `dijkstra` 660, 628, 475 (1.39 to 1.32 of Rust), `huffman` 441, 441, 438, `groupby` 234, 236, 357, `particles` 567, 567, 532. `dijkstra` was not used for tuning, and it is the case that is not reached: a short heap of small structs in an order of its own.
+
+**Not reached, and why.**
+
+- The short heap with an order of the program's own stays at 1.36. A copy of the heap module with the comparison written in for one type takes 1.28, so the call through a pointer is about a third of the gap. The rest is what Squid code carries on every level: four tests that an index is in range, which the C compiler does not see are the same test, and the check that the list is not shared. The comparison is a value kept in the heap; once the heap has been handed to any function by address, C cannot see which function it is.
+- `sort_by` is untouched: 4.6 to 5.7 for numbers, 5 to 7 for rows by a field. How much of it is the call: in the probe none, because with one place that sorts, the C compiler puts the sort and the closure into `main`. With two places it is a call, and costs 30% more. The same merge in C on the same numbers takes 12.0 ms with the comparison written in, 13.0 through a pointer, 15.7 by position through two calls; Rust 3.9. So three times Rust is the merge itself. Its questions and their order are held by `tests/run/sort_calls`, which is among the kept programs of 0.2.0: another algorithm would ask other questions, and a closure that writes something down would show it. That is a change of meaning and a question for the owner, not made.
+- For rows there are two more costs, both outside this task: a struct of 17 to 64 bytes is copied for every call of a closure (the generators pass by address only above 64 bytes), and the rows are reached through a list of numbers, which misses the fastest memory.
+
+**Left open.** May `sort_by` ask its questions in another order? Should structs above 16 bytes go to functions by address? A list written in place and only read by index (`[1, -1, 0, 0][d]`) is built again each time, a quarter of a loop in the first draft of the workload. The hint is measured on Apple processors only.
+
+## Round 52: one search for an entry that may not be there, 2027-01-01
+
+**The need**, seen three times. Codex, writing the second held-out set from the guide, noted "no way to change an entry of a map or make it". `limiter` there takes 1.2 times as long as Rust: it reads a client with `get`, changes it and writes it back with `clients[id] = bucket`, two searches, and Rust's `entry(id).or_insert(...)` is one. The README said that both search twice. That was wrong, and nobody had looked. And `teams[team].scores[who].push(n)` stops the program when `who` is new, so every nested collection was built with `get`, `??` and a write back, one search more for each level.
+
+**Five candidates.** The three cases were a counter by word, a struct that is read, changed and put back, and a list inside a struct inside a map, where the outer key may be new.
+
+| | The counter | One search | The compilers |
+|---|---|---|---|
+| A. `m.update(k, start, \|mut v\| ...)`, a closure | wordy | yes | nothing new |
+| B. `m.ensure(k, start)`, then `m[k]` | two lines | no, two | nothing new |
+| C. `m.entry(k, start)`, a method that is a place | `m.entry(k, 0) += 1` | yes | a place more, in both, and in the prover |
+| D. `m[k, start]` or `m[k default: start]` | short | yes | as C, and parser, formatter, grammar, editors |
+| E. `m[k]` makes what is missing | as today | yes | changes what programs of today mean |
+
+E was out at once: `m[k]` on a missing key stops the program, and programs rely on that. B is what one can write today in two lines.
+
+**Codex was for A**, before anything was measured: it needs nothing in the compilers, and the guide already teaches the shape with `Mutex.with`. So A was built first, in the library over two operations of the runtime, and timed against C as handwritten C (what the compiler would emit, with the counts and copies that it would need). Against Rust:
+
+| | as today | A | C |
+|---|---|---|---|
+| counter | 0.78 | 0.98 | 0.82 |
+| a struct by number | 1.19 | 0.95 | 1.03 |
+| limiter | 1.17 | 1.07 | 1.03 |
+| nested | 2.0 to 2.5 | **3.2 to 4.2** | 2.0 to 2.8 |
+
+A lost where the operation was needed most. Each update of a nested place is two closures, and each closure that captures something gets memory of its own for it: two `malloc` and two `free` for one `push`. With the captures on the stack (tried by hand in the C) A came level with C, so the cost is the closures' and not the idea's; but that is another piece of work, in the backend, with its own risks. Shown the numbers, Codex changed its mind: "It turns out to charge for that simplicity on every iteration of precisely the example that most needs the operation."
+
+**What was built: C.** `HashMap.entry` is declared in `core.sq` like any method (`mut self`, `!alloc`, gives a `V`). Both compilers know that a call of it is a place where it is changed: the target of `=` and `+=`, a `mut` argument, the receiver of a method that changes `self`. Read as a value it is an ordinary call, makes the entry at once and gives a copy. The rule for when things happen is the one for `m[k]`: key and `start` are worked out in reading order, where the place is written; the entry is made when the address is taken, after the right side and the other arguments. So `f(mut m.entry(k, 0), m.len())` sees the old length, and a `?` in the right side leaves no entry behind. Everything that is refused for `m[k]` is refused here: a captured map, a binding without `mut`, a temporary, two `mut` arguments from the same map. `!alloc` shows in the signature like for `m[k] = v`.
+
+Not built: a closure form, bracket syntax, a lazy `start`.
+
+**What it costs where it does not help.** `start` is always worked out. For `0`, `[]`, `HashMap.new()` and a struct of numbers that is nothing. A list with something in it is made and thrown away every time the key is there: the case `eager` below takes half as many instructions again as the old form. The book says so and says what to write there. A start that is only made for a missing key would be either a closure (A's cost) or a rule of its own about when an argument is worked out.
+
+**Numbers.** `SQUIDC_OLD=<the compiler of 34eb1df> python3 bench/maps/run.py 16`, at f61d640 with the compiler of c92f825: five programs, each with its twin in Rust (`-O`, overflow checks), four builds in turns: the compiler before the branch with the old form, the new one with the old form, the new one with `entry`, and Rust. Millions of cycles, the median of sixteen runs with its quartiles, and that median over Rust's; below it millions of instructions, the least of sixteen.
+
+| | before, old form | new, old form | new, `entry` | Rust |
+|---|---|---|---|---|
+| `counter`, a count by word | 330 (282..391) 0.74 | 319 (274..430) 0.71 | 417 (316..448) 0.94 | 446 (359..674) |
+| | 492.5 | 492.0 | 532.1 | 820.9 |
+| `stats`, a struct read, changed, put back | 174 (144..219) 1.45 | 170 (142..215) 1.42 | **123 (117..128) 1.02** | 120 (100..134) |
+| | 446.4 | 446.1 | 229.7 | 296.8 |
+| `teams`, a list in a map in a struct in a map | 874 (782..929) 1.79 | 844 (743..901) 1.73 | 902 (744..980) 1.85 | 488 (415..526) |
+| | 527.4 | 528.6 | 409.0 | 573.4 |
+| `fresh`, every key is new | 325 (288..338) 1.67 | 317 (298..347) 1.63 | 268 (245..284) 1.37 | 195 (169..225) |
+| | 418.0 | 419.5 | 317.1 | 420.7 |
+| `eager`, a start that has to be made | 146 (129..153) 1.36 | 139 (125..150) 1.29 | **191 (181..205) 1.78** | 107 (100..119) |
+| | 312.8 | 312.0 | 467.0 | 325.2 |
+
+The runner printed the time on the clock at first. The machine was shared with six other agents the whole night (load 50 to 130), and three runs gave three different tables, so it counts cycles and instructions now, which belong to the program alone. Cycles still move with the load (a busy machine puts a program on its slow cores): a run an hour earlier had the counter at 492 (442..539) for the old form and 495 (467..561) for `entry`.
+
+- **A struct by number** (`stats`) and **`limiter`** are what this was for: they took 1.2 to 1.45 times what Rust takes and take what Rust takes. `limiter`, a copy written with `entry`, sixteen rounds in turns on the clock, before the machine was put to sleep: 71.5 ms (70.4..83.8) as it stands, 59.5 (57.5..61.1) with `entry`, Rust 59.7; 480, 262 and 343 million instructions.
+- **The counter is not faster, and may be slower.** `m.entry(k, 0) += 1` takes 8% more instructions than `m[k] = (m.get(k) ?? 0) + 1`, which the compilers have known as one search for a long time. In cycles one run has them level and one has `entry` 30% above, with quartiles that overlap. Squid is ahead of Rust here either way. See "Left open".
+- **The nested case** takes a fifth fewer instructions and the same time: what it waits for is memory, and that it waited for before.
+- **A map that only grows** is a sixth better, from the runtime having one body for each kind of key, found by counting instructions after the first table.
+- **A start that has to be made** (`eager`) is worse by a third and more, as said above.
+
+The guard, `evals/heldout2/run.py --rounds 10`, which times nothing of this branch: geometric mean 1.15 before and 1.12 after, on the same busy machine, `limiter` 1.27 and 1.28 (its program is not rewritten), `prefixes` 5.4 and 5.3 (2.7 when the machine is quiet). The script ends with a `NameError` where it means to say no: `sys` is not imported.
+
+**Codex reviewed it three times and found eleven things, all real.** Its fourth and fifth pass were refused by its own filter ("This content was flagged for possible cybersecurity risk"), both times while it was reading `check.zig`; nothing was rephrased to get around that. A Claude that had not seen the work read the checker instead, with the three compilers at hand (before, Zig, Squid), four times.
+
+- First pass, four. The prover proved a false length: `m.entry(1, []).reserve(1)` makes an entry, and the prover thought that only a write does. My first test for it passed with and without the repair, because the prover does not know the length of `HashMap.new()`; the case now starts from a map that a contract says is empty. A trait of the program that gives one map type its own `entry` lost to the new method: a program of 0.2.1 would have changed its meaning, and `tests/kept.py` could not see it, since none of its 156 programs does that. Type arguments written out were dropped where the call is a place. And nested entries were checked twice at each level: 22 levels took 10 s.
+- Second pass, three. The repair for the trait had a hole: a generic function was checked by itself with the map's own `entry`, and each use of it with the trait's, effects and all, so `!io` got past a signature. The prover was still exponential in nested entries. A receiver was still checked twice.
+- Third pass, four, **one of them a fault that my repair of the second pass had put in**: `m.entry(k, []).push(x)` was refused inside a generic function. No test had it; `tests/run/map_entry.sq` has it now. The other three were the same two themes again in the defaults of fields of generic structs.
+- The other reviewer, first reading, four. **A program that compiled before the branch was refused.** A struct that is made inside one of its own defaults uses a later default before the checker has read that one by itself, so my sentence "the first time is always the code by itself" was false, and the `impl` of the first map type was handed to the second. The same order made it depend on the order of two fields whether a program compiled. Then: a struct with a bound, `struct Box<T: Ledger>`, used with a map that lacks the trait, got the map's own `entry` in its default, with `!alloc` in no signature. Before the branch that was "no method", and that message was the only thing that noticed the unmet bound (see "Left open"). And `xs[0..2].entry(1, 2).push(3)`, with a trait's `entry` on the list, **stopped both compilers in the backend**: a part of a list was taken for one of its elements, and the shortcut from the third round took any call with three arguments for the checked `entry`. That one was mine again.
+- Second reading, three, **two of them put in by the repair of the first**. I had made the checker read all later defaults at once when a struct is made inside one of its own. Inside a closure that is read twice, the messages of the first reading are thrown away, and a default that had been read in there was never read again: a default with `print` in it compiled and printed. And a later default that reads a constant which is still being worked out got "the constant depends on itself", in a program that compiled before the branch. The third was left over from Codex's third pass: a receiver that a trait's method changes was still checked twice, 18 levels in 13 s.
+- Third reading, two, **one put in by the repair of the second**: the default that is read early was read again after a thrown-away reading also where the checker before the branch would never have said its messages, so two programs that compile today were refused. The messages were true. But it is not for this branch to close a hole that programs may lean on, and whether it was closed depended on who else made the struct. Each round of defaults has a number now, and a default gets its second reading only if the round of its struct began before the reading that was thrown away. The other, small, is left as it is: beside a mistake in a default that is read early, a second message about the expression around it is not said until the first is mended (see "Left open").
+- Fourth reading: nothing. Forty programs, nineteen by hand around rounds and readings inside each other and twenty-one made at random, all say what the compiler before the branch says, byte for byte, in both compilers. The reviewer tried to build a round that begins only in a closure's second reading and could not.
+- What holds now: for each place in the source where `entry` is called on a map, what it meant when the checker read the code by itself is kept, and every use of that code gets the same answer. Where the code by itself asked a trait through a bound, each use gets that trait's method for its own type, or "no method". The default that a struct literal needs is read by itself before that use, also when its turn has not come.
+- Twenty findings in six readings, for one method, and a seventh reading with none. Eleven are about one rule: generic code is checked once by itself and once for each use, and until now nothing could mean one thing in the first and another in the second. A new name in `core.sq` can. Five are the same expression checked twice at every level. And of the six repairs, five had a fault of their own that no test of mine saw and the next reading did. A repair in the checker is not done when its test passes.
+
+**The gate ran on a machine that was asleep most of the time.** The laptop's lid was closed at 01:33 (`pmset -g log`: "Clamshell Sleep"), and from then on it woke for a minute in every ten to twenty. The programs went on in those minutes. Tests that measure time did not survive it.
+
+- `zig build` and `zig build test`: exit 0. `tests/all.py` on c92f825: `28 of 32 in 6299 s`. `ws`, `https`, `http3` and `http_stress` failed, with a ten-second wait measured as 3.2 s and QUIC connections gone.
+- Each of the four once more by itself: `ws`, `https` and `http_stress` (69,358 requests a second) passed, `http3` failed again. Then `http3` in turns with the compiler before the branch in its own tree: before failed, branch passed, before failed, branch failed. The same for `http_stress`: 66,715 before, then 28,761 with the branch, 32,182 before, 20,385 with the branch, where 40,000 are asked. The server that the suite builds is the same file, byte for byte, from both compilers, and ten rounds in turns gave 32,142 (27,482..37,325) and 28,599 (27,230..32,356).
+- `tests/self.py all` on c92f825: `845/845 programs equal on all selected commands`, `stage 2 and 3 C identical (12002197 bytes)`, 23 of 24 suites, and two failures: `http_stress` (23,492 requests a second), and `random: 999/1000 equal`, a program on which the two compilers word a message differently with and without this branch (see "Left open").
+- `tests/fuzz.py 3000 1` and `tests/flow.py 3000 1` ran with the compiler of 225538c, the last commit that touches the runtime or what is emitted: `3000 of 3000 programs agree with the model` twice (895 and 1563 end in the trap that it foresees; one too long to run). They took three and a half hours. The compiler of c92f825 emits the same C for all 6000 programs (7500 files compared), so they were not run again.
+- `tests/native.py` and `tests/native_machine.py` on f61d640: 79 of 79 programs, 108 of 108 modules, `native execution, trap frames and loader checks passed`.
+- f61d640 differs from c92f825 in `bench/maps/run.py` alone.
+
+**Left open.**
+
+- `m[k] += 1` and `m.entry(k, 0) += 1` with a text as key count the key up and down around the update, although nothing in between can change it. In the counter that is about 8% of all instructions, measured by taking it out by hand in the emitted C. The recognised `m[k] = (m.get(k) ?? 0) + 1` does not, which is why it is still the shortest counter.
+- The nested case takes 1.7 to 1.9 times what Rust takes with either form, with fewer instructions than Rust. Where the memory goes was not looked into; the layout of maps and lists was not part of this.
+- A map that only grows takes 1.3 to 1.4 times Rust's time.
+- **A bound of a struct is not looked at where the struct is used.** `struct Box<T: Rep>` can be made with a `T` that has no `Rep`, and a call in a default that asked the trait then goes to a method of that name which the type has by itself, with effects that no signature shows. With `str.repeat` it is so before this branch. For `entry` on maps this branch says "no method"; the hole itself is open.
+- **A generic struct that is first made inside a closure which is read twice loses the messages of its defaults**, and so does a constant that is first read there: a default or a constant with `print` in it compiles. Older than this branch; kept as it was, with a case in `tests/run/default_needed.sq` so that it is closed on purpose.
+- Any method that `core.sq` gains can shadow a method that a program's trait gave the same type. `checked_add` of 0.0.3 has the same hole for a program with a trait that gives `i64` a `checked_add`. `tests/kept.py` has no such program.
+- Where a default is read by itself before its turn, a mistake in it is said in the words of the default by itself ("found `T`" where it was "found `str`"), and a second message about the expression around it (`TYP_NOT_GENERIC`, `TYP_CANNOT_INFER`) comes only after the first mistake is mended. Such programs are refused either way.
+- The two compilers word one message differently: for `match x { [.., true] => 1 }` on a `[bool; 7]` the one in Zig says `[..false]` is not covered and the one in Squid `[.., false]`. `tests/self.py all` finds it (`random: 999/1000 equal`) with and without this branch.
+- `tests/fuzz.py` and `tests/flow.py` do not make `entry` yet; they were being rewritten on another branch. The shapes they should learn are in the report of this branch.
