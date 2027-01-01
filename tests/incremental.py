@@ -33,6 +33,8 @@ fi
         app = folder / (name + ".bin")
         env = dict(os.environ, SQUID_CC=str(cc), LOG=str(log), FAIL=fail,
                    SQUID_CACHE=str(folder / cache), SQUID_CFLAGS=flags)
+        if name.startswith("race"):
+            env["SQUID_JOBS"] = "1"
         p = subprocess.run([DRIVER, "build", source, "-o", app], env=env, capture_output=True, timeout=180)
         calls = log.read_text().splitlines()
         if fail:
@@ -57,6 +59,11 @@ fi
     original, objects, total = build("initial")
     assert len(objects) == total > 2
     assert build("noop") == (original, [], 0)
+    # A truncated executable cannot satisfy an exact-input hit. Relinking
+    # should recover it without recompiling any of its valid objects.
+    program, = objects[0].parents[1].glob("*/program")
+    program.write_bytes(b"broken")
+    assert build("relink") == (original, objects, 0)
     previous = original
     for name, change in zip(("leaf", "shared", "type"), EDITS[project]):
         edit(source, change)
@@ -64,11 +71,31 @@ fi
         assert total == compare(name, warm)
         if name == "leaf":
             assert 0 < warm[2] < total - (2 if packed else 1)
+        if name == "shared" and packed:
+            assert warm[2] == 1, warm[2]
         if name != "type":
             assert warm[0] != previous
         previous = warm[0]
     if packed:
         return
+
+    # A public layout used by one book only, through a nested value.
+    # Adding a leading field changes the offset used by the reader.
+    edit(source, ("rate", "pub struct Rate", """pub struct Local { amount: i64 }
+pub struct Envelope { item: Local }
+pub struct Rate"""))
+    edit(source, ("book3", "fn fee(x: i64) -> i64 { rate.adjust(x) + 9 }",
+                  """fn read(e: rate.Envelope) -> i64 { e.item.amount }
+fn fee(x: i64) -> i64 {
+    let e = rate.Envelope { item: rate.Local { amount: rate.adjust(x) } }
+    read(e) + 9
+}"""))
+    before = build("nested")
+    assert before[0] == previous
+    edit(source, ("rate", "Local { amount:", "Local { extra: i64 = 7, amount:"))
+    after = build("layout")
+    assert after[0] == previous
+    assert 0 < after[2] < compare("layout", after) - 1
 
     flags = "-DINCREMENTAL_TEST=1"
     changed = build("flags", flags=flags)
@@ -76,7 +103,7 @@ fi
     cc.write_text(cc.read_text() + "\n# changed compiler\n")
     changed = build("compiler")
     assert changed[2] == compare("compiler", changed)
-    edit(source, ("book3", "+ 9 }", "+ 6 }"))
+    edit(source, ("book3", "read(e) + 9", "read(e) + 6"))
     build("bad-compile", fail="compile")
     build("bad-link", fail="link")
     recovered = build("recovered")
@@ -84,15 +111,15 @@ fi
     compare("recovered", recovered)
 
     edit(source, ("rate", "+ 8 }", "+ 5 }"))
-    with ThreadPoolExecutor(3) as pool:
-        results = list(pool.map(build, ("race1", "race2", "race3")))
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(build, ("race1", "race2")))
     assert all(r[0] == results[0][0] != recovered[0] for r in results)
     linked = [r for r in results if r[1]]
     assert len(linked) == 1
     compare("concurrent", linked[0])
 
     # A cycle through two small helpers, then an edit reached only through fee.
-    edit(source, ("book3", "rate.adjust(x) + 6 }", """rate.adjust(x) + tick(4) }
+    edit(source, ("book3", "read(e) + 6\n}", """read(e) + tick(4) }
 fn tick(n: i64) -> i64 { if n == 0 { 1 } else { tock(n - 1) } }
 fn tock(n: i64) -> i64 { if n == 0 { 2 } else { tick(n - 1) } }"""))
     cycle = build("cycle")

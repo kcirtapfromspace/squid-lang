@@ -85,6 +85,7 @@ def measure(folder, project, packed, compilers, pairs):
     samples = collections.defaultdict(list)
     outputs = {}
     for i in range(pairs + 1):
+        print(project, i, "load", os.getloadavg(), flush=True)
         source = folder / project
         if source.exists():
             shutil.rmtree(source)
@@ -117,6 +118,8 @@ def measure(folder, project, packed, compilers, pairs):
                 if not step:
                     units[k] = hits["compile"]
                 assert hits["link"] == (label != "noop"), hits
+                if label == "noop":
+                    assert hits["compile"] == 0, hits
                 out = observe(app, project)
                 assert outputs.setdefault(label, out) == out
                 if label in ("leaf", "shared"):

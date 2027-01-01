@@ -21752,3 +21752,13 @@ Compared emitted C with 7ba10f4. The table and text examples move one drop ahead
 Changing the guide error message in self rebuilt twelve program objects. Its small function lived in the common header, so every part depended on the text of the message. Keep the prototypes there. Give each release part the inline function instances it reaches, including those called by other small functions. Scan the generated names literally, even in comments and strings, except for the final table of trace names. Follow shared helper references in every part. Keep the existing keys over the actual C bytes and leave development and profile builds alone.
 
 The guide edit now rebuilds one program object, a change to fatal rebuilds five, and a change to the layout of Pos still rebuilds twelve. tests/incremental.py compares the ordered object keys and bytes and the program's behavior with a clean build. It also covers recursive helpers, changes to flags and compiler, failed compiles and links and competing builders. bench/incremental.py times through linking. Independent review and regeneration of the two native version stamps remain for integration.
+
+## squid-r3-rebuild · 2027-01-01
+
+### Design and local review
+
+In a split release build, index generated declarations by their C names. For each part follow the names it uses through every declaration and definition, including nested types and the functions named by type descriptions. Mark before following to handle cycles. Keep unindexed lines everywhere and write selected records in source order. The runtime API stays shared. Small terminating functions get one object of their own, so changing an error message does not require compiling every caller. Keep the ordinary small arithmetic helpers available for inlining.
+
+Walking this graph made a repeat build more expensive. Look up a finished split release program first using the complete ordered C input, split revision, compiler identity and settings, cache root and link arguments. Future changes to the split must bump the revision. This hit refreshes only the program. Its parts can age out without use. On a miss the actual header and body bytes still determine which parts to compile.
+
+Five alternating pairs with two workers on the M5 Max reduced the median self fatal edit from 6307 to 388 ms, Pos from 11888 to 8270 ms and no-op from 204 to 164 ms. The ledger shared edit went from 711 to 696 ms. All four program parts still use that helper. The nested layout test rebuilt two of the four. Compare with python3 bench/incremental.py using the same packed self and embedded runtime. tests/incremental.py compares outputs and ordered object bytes with fresh builds. Independent review remains for integration.
