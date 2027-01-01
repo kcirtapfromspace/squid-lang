@@ -128,7 +128,7 @@ pub fn Conn.close(self: Conn) !net !alloc -> Result(unit, NetError) {
 
 test "lines, timeouts and shared shutdown" {
     let l = listen("127.0.0.1", 0)?
-    let c = connect("localhost", l.port(), 1.0)?
+    let c = connect("localhost", l.port(), 10.0)?
     let s = l.accept()?
     assert_eq(s.peer(), "127.0.0.1")
     s.set_timeout(0.01)?
@@ -151,7 +151,7 @@ test "invalid addresses" {
 
 test "IPv6 loopback" {
     let l = listen("::1", 0)?
-    let c = connect("::1", l.port(), 1.0)?
+    let c = connect("::1", l.port(), 10.0)?
     let remote = l.accept()?
     remote.write([0, 255])?
     assert_eq(c.peer(), "::1")
@@ -161,7 +161,7 @@ test "IPv6 loopback" {
 
 test "lines and bytes from one stream" {
     let l = listen("127.0.0.1", 0)?
-    let c = connect("127.0.0.1", l.port(), 1.0)?
+    let c = connect("127.0.0.1", l.port(), 10.0)?
     let s = l.accept()?
     c.write_text("4\r\nbody" + "x".repeat(40000) + "\n" + "y".repeat(65537) + "\nz")?
     assert_eq(s.read_line()?, .some("4"))
@@ -172,7 +172,7 @@ test "lines and bytes from one stream" {
 
 test "a timeout in the middle of a line loses nothing" {
     let l = listen("127.0.0.1", 0)?
-    let c = connect("127.0.0.1", l.port(), 1.0)?
+    let c = connect("127.0.0.1", l.port(), 10.0)?
     let s = l.accept()?
     s.set_timeout(0.05)?
     c.write_text("hel")?

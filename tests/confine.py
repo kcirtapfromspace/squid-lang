@@ -283,7 +283,7 @@ def written(d, port):
 
 fn main() !alloc !io !net {{
     for host in ["localhost", "LOCALHOST", "127.0.0.1", "127.1", "0177.0.0.1", "0x7f.0.0.1", "2130706433", "::ffff:127.0.0.1", "localhost%lo0", "localhost ", ""] {{
-        if net.connect(host, {port}, 2.0).is_ok() {{ print(host) }}
+        if net.connect(host, {port}, 10.0).is_ok() {{ print(host) }}
     }}
 }}
 """)

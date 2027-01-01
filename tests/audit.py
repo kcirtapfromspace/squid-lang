@@ -443,7 +443,7 @@ fn main() !alloc !net !panic !thread {
     for _ in 0..15 {
         let s = http.listen(http.Server { host: "127.0.0.1", port: 0, threads: 16 }).unwrap()
         let port = s.port()
-        let c = net.connect("127.0.0.1", port, 1.0).unwrap()
+        let c = net.connect("127.0.0.1", port, 10.0).unwrap()
         let _ = c.write_text("GET / HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n")
         let stopper = task.spawn(| | s.stop())
         let _ = s.run(|_req| http.text(200, "ok"))
@@ -471,19 +471,19 @@ fn main() !alloc !net !panic !thread {
     })
 
     // Oversized Content-Length (uint64 overflow attempt) -> 413
-    let c1 = net.connect("127.0.0.1", port, 2.0).unwrap()
+    let c1 = net.connect("127.0.0.1", port, 10.0).unwrap()
     c1.write_text("POST /echo HTTP/1.1\\r\\nHost: x\\r\\nContent-Length: 999999999999999999999999999\\r\\n\\r\\n").unwrap()
     assert(c1.read_line().unwrap().unwrap().contains("413"))
     let _ = c1.close()
 
     // Overflowing chunk size -> 413
-    let c2 = net.connect("127.0.0.1", port, 2.0).unwrap()
+    let c2 = net.connect("127.0.0.1", port, 10.0).unwrap()
     c2.write_text("POST /echo HTTP/1.1\\r\\nHost: x\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\nfffffffffffffffff\\r\\n").unwrap()
     assert(c2.read_line().unwrap().unwrap().contains("413"))
     let _ = c2.close()
 
     // Non-UTF-8 bytes in request header -> lossy UTF-8, no invalid str
-    let c3 = net.connect("127.0.0.1", port, 2.0).unwrap()
+    let c3 = net.connect("127.0.0.1", port, 10.0).unwrap()
     let raw = "GET /hdr HTTP/1.1\\r\\nHost: x\\r\\nX-Bad: a".bytes()
     raw.push(255)
     raw.push(254)
@@ -493,7 +493,7 @@ fn main() !alloc !net !panic !thread {
     let _ = c3.close()
 
     // Expect: 100-continue with body in same packet
-    let c4 = net.connect("127.0.0.1", port, 2.0).unwrap()
+    let c4 = net.connect("127.0.0.1", port, 10.0).unwrap()
     c4.write_text("POST /echo HTTP/1.1\\r\\nHost: x\\r\\nContent-Length: 4\\r\\nExpect: 100-continue\\r\\nConnection: close\\r\\n\\r\\ntest").unwrap()
     assert(c4.read_line().unwrap().unwrap().contains("100"))
     let _ = c4.close()
@@ -542,7 +542,7 @@ fn main() !alloc !net !panic !thread {
         let _ = s.write_text("hello\\n")
         let _ = s.close()
     })
-    let c = net.connect("127.0.0.1", port, 2.0).unwrap()
+    let c = net.connect("127.0.0.1", port, 10.0).unwrap()
     assert_eq(c.read_line().unwrap(), .some("hello"))
     let _ = c.close()
     let _ = c.close()

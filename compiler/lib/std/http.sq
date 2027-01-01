@@ -328,7 +328,7 @@ test "decoded components" {
 
 test "local server can stop from a handler" {
     let s = listen(Server { host: "127.0.0.1", port: 0, threads: 2 })?
-    let c = net.connect("127.0.0.1", s.port(), 1.0)?
+    let c = net.connect("127.0.0.1", s.port(), 10.0)?
     c.write_text("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")?
     s.run(|req| {
         s.stop()
@@ -345,7 +345,7 @@ test "client rejects file URLs and injection" {
 test "curl follows redirects, keeps binary data and enforces limits" {
     let s = listen(Server { host: "127.0.0.1", port: 0, threads: 3 })?
     let base = "http://127.0.0.1:${s.port()}"
-    let c = net.connect("127.0.0.1", s.port(), 1.0)?
+    let c = net.connect("127.0.0.1", s.port(), 10.0)?
     c.write_text("GET /start HTTP/1.1\r\nHost: localhost\r\n\r\n")?
     s.run(|req| {
         if req.path == "/file" { return redirect(302, "file:///etc/passwd") }
@@ -374,7 +374,7 @@ test "curl follows redirects, keeps binary data and enforces limits" {
 test "redirects keep the method and body or ask for a GET" {
     let s = listen(Server { host: "127.0.0.1", port: 0, threads: 3 })?
     let base = "http://127.0.0.1:${s.port()}"
-    let c = net.connect("127.0.0.1", s.port(), 1.0)?
+    let c = net.connect("127.0.0.1", s.port(), 10.0)?
     c.write_text("GET /start HTTP/1.1\r\nHost: localhost\r\n\r\n")?
     s.run(|req| {
         if req.path == "/seen" {

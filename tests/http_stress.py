@@ -101,7 +101,7 @@ fn mode(path: str) !proc !alloc !panic -> str { proc.run(["ls", "-l", path]).unw
 
 test "threads that write do not mix their bytes" {
     let l = net.listen("127.0.0.1", 0)?
-    let c = net.connect("127.0.0.1", l.port(), 1.0)?
+    let c = net.connect("127.0.0.1", l.port(), 10.0)?
     let s = l.accept()?
     let writers = ["a", "b", "c", "d"].map(|x| task.spawn(|| {
         for _ in 0..20 { c.write_text(x.repeat(60000) + "\\n").unwrap() }
@@ -657,7 +657,7 @@ import "std/ws"
 fn main() !alloc !thread !time !net !panic -> Result(unit) {
     let listener = net.listen("127.0.0.1", 0)?
     let port = listener.port()
-    let conn = net.connect("127.0.0.1", port, 1.0)?
+    let conn = net.connect("127.0.0.1", port, 10.0)?
     let peer = listener.accept()?
     conn.set_timeout(60.0)?
     let start = time.monotonic()

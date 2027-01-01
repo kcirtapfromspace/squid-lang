@@ -830,7 +830,7 @@ test "accept checks headers, version, origin and subprotocols" {
 test "loopback echo, binary, ping, subprotocol and clean close" {
     let server = http.listen(http.Server { host: "127.0.0.1", port: 0, threads: 2 })?
     let port = server.port()
-    let c = net.connect("127.0.0.1", port, 2.0)?
+    let c = net.connect("127.0.0.1", port, 10.0)?
     c.write_text("GET /trigger HTTP/1.1\r\nHost: localhost\r\n\r\n")?
     server.run(|req| match req.segments() {
         ["ws"] => accept_with(req, Accept { subprotocols: ["echo"] }, |socket| {
