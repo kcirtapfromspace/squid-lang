@@ -20838,3 +20838,19 @@ The owner moved the repository to the organisation `bilateralco`, and asked for 
 A test of the site that no workflow runs, `site/tests/live.py`, had been wrong since `/try/` started a program of its own: it expected `script-src 'none'` there. It is repaired in the new repository, and not in the copy here.
 
 **Left open**: `site/` here, as said. The cluster still names the image of the old owner. Nothing of this is deployed.
+
+## Round 45: a thread that had not begun, 2027-01-01
+
+The run on PR #4 with the repair of round 43 was green where it had been red: `test (ubuntu-24.04-arm, all)`, with the suite `wasm` under Node 22. Another job was red, `test (ubuntu-24.04-arm, self)`, by one case of 364 in the suite `debug`: "editor_noise, machine code".
+
+    AssertionError: {'seq': 34, 'type': 'response', 'request_seq': 26, 'success': False, 'command': 'stackTrace', 'message': 'that thread is running'}
+
+**The cause** is in the test. Its program starts a thread that prints without end, and the test pauses the first thread five times, stops it at a breakpoint, steps out, and then asks for the stack of thread 2. The program's side of the debugger knows a thread from the moment it enters its first function. Message 34 of the adapter is the 26 answers and eight events: `initialized` and seven stops. There was no `output` event among them, and the text that the test had collected was empty. So the second thread had not run at all when it was asked for: on a runner with four processors and four suites at once, the system had not started it in the few milliseconds that the whole exchange takes. For the adapter there was no thread 2, and it says of such a one what it says of a thread that is not held.
+
+A program whose second thread starts after two thousand million rounds of the first gets the same answer to the same request 26, with no output, by machine code and by C. Here, with a load of 50 on 18 processors, the case as it was passed 40 times of 40: it is rare.
+
+**The repair**: the test waits for the first line of the other thread before it begins. Only then is there the noise that the test is about, and a thread 2. It passed 30 of 30 in both ways, and the suite 364 of 364.
+
+**Codex** read the change and the three places in the debugger, and found nothing against either: the answer is refused only when the program is not held or the thread is not in the list taken at the stop, the first is ruled out by the answers about thread 1 just before, and a thread inside `print` is listed and has its frame. It found no other case in the suite that takes a thread for begun; the others wait at a breakpoint inside the thread. It ran nothing.
+
+**Not done**: the words "that thread is running" for a number that no thread has. An editor only asks for threads that `threads` has listed, so nobody is told a wrong thing; a test that writes the number by hand is.

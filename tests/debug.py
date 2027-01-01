@@ -596,6 +596,8 @@ def editor_noise(tmp, way):
     e = Editor(way, cwd=tmp)
     try:
         e.begin(program)
+        # Only with its first line is the other thread there: the system may start it late, and until then nothing prints and nobody is thread 2.
+        e.event("output")
         for _ in range(5):
             e.ask("threads")
             e.ask("pause", threadId=1)
