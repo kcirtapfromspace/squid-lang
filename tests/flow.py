@@ -96,7 +96,7 @@ class Leave(Exception):
     def __init__(self, kind, value=None): self.kind, self.value = kind, value
 
 
-class Trap(Exception): pass
+class Trap(Exception): pass  # with the word that the program's own trap says
 
 
 class Slow(Exception): pass
@@ -197,7 +197,7 @@ class Gen:
                 if t2 == A: b, fb = self.near(b, fb)
                 def run(env):
                     xs, i = fa(env), fb(env)
-                    if not 0 <= i < len(xs): raise Trap
+                    if not 0 <= i < len(xs): raise Trap("index")
                     return xs[i]
                 return f"{self.tight(a)}[{b}]", run
             if op == "len":
@@ -207,7 +207,7 @@ class Gen:
             if op == "%":
                 def run(env):
                     x, y = fa(env), fb(env)
-                    if y == 0: raise Trap
+                    if y == 0: raise Trap("division")
                     return abs(x) % abs(y) * (1 if x >= 0 else -1)
                 return f"({a} % {b})", run
             # Kept small, so that nothing overflows.
@@ -388,7 +388,7 @@ class Gen:
             def run(env):
                 if start: env[v] = start(env)
                 i, x = fa(env), fb(env)
-                if not 0 <= i < 2: raise Trap
+                if not 0 <= i < 2: raise Trap("index")
                 env[v] = [(y + x if more else x) if k == i else y for k, y in enumerate(env[v])]
                 self.out.append(show(env[v]))
             return (f"let {v}: {A} = {c}\n" if start else "") + f"{v}[{a}] {'+=' if more else '='} {b}\nsay(\"${{{v}}}\")", run, False
@@ -515,10 +515,10 @@ class Gen:
         text += "fn main() !io !alloc {\nownership(" + x + ")\n" + "\n".join(l[0] for l in lines) + "\n}\n"
         ty = self.r.choice([I, B, S, O, R, V, A])
         text += f'test "short circuit" (xs: Vec({ty}), i: i64) requires i >= 0 {{ assert(i >= xs.len() || xs[i] == xs[i]) }}\n'
-        code = 0
+        code, self.trap = 0, ""
         try:
             for _, name, call, args in lines: self.out.append(f"{name} {show(call(args))}")
-        except Trap: code = 134
+        except Trap as t: code, self.trap = 134, t.args[0]
         return text, "".join(l + "\n" for l in self.out), code
 
 

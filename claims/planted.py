@@ -7,6 +7,7 @@ from pathlib import Path
 RUNTIME, MAIN, STD = "compiler/lib/runtime/confine.c", "compiler/main.zig", "compiler/lib/std/"
 STOP = 'cannot be held to the limits in its squid.toml: %s\\n", sq_confine_why);\n    _exit(1);'
 HEAD = "compiler/lib/runtime/squid.h"
+CODE, CORE, SQUID_C = "compiler/codegen.zig", "compiler/lib/std/core.sq", "compiler/lib/runtime/squid.c"
 BOTH = ("linux", "macos")
 
 FAULTS = [
@@ -47,6 +48,28 @@ FAULTS = [
     ("loud", "a case that is missing is not told of", BOTH, [("compiler/check.zig", "        if (gap) |w| {\n            if (std.mem.eql(u8, w[0], \"_\")", "        if (gap) |w| {\n            if (w.len > 0) return;\n            if (std.mem.eql(u8, w[0], \"_\")")]),
     ("loud", "a closure may change its copy", BOTH, [("compiler/check.zig", "                    .let_, .param_mut => {},\n                    .param => return c.failNote(\"MUT_PARAM\", e.span, l.span, \"it is declared here\"", "                    .let_, .param_mut, .captured => {},\n                    .param => return c.failNote(\"MUT_PARAM\", e.span, l.span, \"it is declared here\""),
         ("compiler/check.zig", '                    .captured => return c.fail("MUT_CAPTURED", e.span, "a closure holds a copy of `{s}`, so changing it here would be lost; return the new value, or share a `Mutex`", .{name}),\n', "")]),
+    # The claim `memory`, by the one who wrote its check: a copy left out before a change,
+    ("memory", "a value that was read is not copied although the same statement changes its variable afterwards", BOTH, [(CODE, "        for (later) |x| if (Mutates.check_(x, r)) return f.keep(v);\n", "        for (later) |x| if (Mutates.check_(x, r)) break;\n")]),
+    ("memory", "a list that two variables hold is changed in place", BOTH, [(HEAD, "if (x ? SQ_UNLIKELY(!sq_unique(&x->h) || extra > x->cap - x->len) : extra != 0) sq_vec_make(v, extra, t);", "if (x ? SQ_UNLIKELY(extra > x->cap - x->len) : extra != 0) sq_vec_make(v, extra, t);")]),
+    ("memory", "an entry of a map that two variables hold is changed in place", BOTH, [(HEAD, "    sq_map_own(m, k, v);\n    return sq_map_value(*m, i);", "    return sq_map_value(*m, i);")]),
+    ("memory", "a loop that writes a list by its index keeps the old address after the list was copied", BOTH, [(HEAD, "        sq_vec_own(v, 0, t);\n        *data = (*v)->data;\n        *mine = true;", "        sq_vec_own(v, 0, t);\n        *mine = true;")]),
+    # a count dropped a statement too early,
+    ("memory", "a variable is emptied for `return` although a `defer` still reads it", BOTH, [(CODE, "            .defer_ => return false, // It may still read the variable.\n", "            .defer_ => {},\n")]),
+    ("memory", "the error that `?` passes on is not counted", BOTH, [(CODE, "                        f.line(\"{s}\", .{g.retainText(from, code)});\n", "")]),
+    ("memory", "`extend` does not count the elements that it copies", BOTH, [(SQUID_C, "    if (t->retain)\n        for (int64_t i = 0; i < n; i++) t->retain(at + i * t->size);\n    (*v)->len += n;\n}", "    (*v)->len += n;\n}")]),
+    ("memory", "`truncate` lets go of the last element that it keeps", BOTH, [(SQUID_C, "        for (int64_t i = n; i < old; i++) t->drop((*v)->data + i * t->size);", "        for (int64_t i = n > 0 ? n - 1 : 0; i < old; i++) t->drop((*v)->data + i * t->size);")]),
+    # a borrowed value kept past its owner,
+    ("memory", "a closure does not count what it takes along", BOTH, [(CODE, "            f.line(\"{s}\", .{g.retainText(b.locals[k.inner].ty, at)});\n", "")]),
+    ("memory", "the names of a pattern stay borrowed although the body changes what they were taken from", BOTH, [(CODE, "            later.append(f.g.a, then) catch oom();\n            const v = f.subject(c.node, later.items);", "            const v = f.subject(c.node, later.items);")]),
+    ("memory", "the key of `m[k] = ...` stays borrowed from the map that is written", BOTH, [(CODE, "const own_key = if (x.index.kind == .str) f.owned(m.key, i.code) else f.keep(i);", "const own_key = if (x.index.kind == .str) f.owned(m.key, i.code) else f.alias(i);")]),
+    ("memory", "the length of a row is taken before the loop although its index changes the list (67eee35)", BOTH, [(CODE, "if (u.g.isLen(c.inst) and u.isRow(c.args[0].node) and !Mutates.check_(c.args[0].node.kind.index.index, root(c.args[0].node).?)) {", "if (u.g.isLen(c.inst) and u.isRow(c.args[0].node)) {")]),
+    ("memory", "the text whose pieces a loop goes through stays borrowed although the body changes it", BOTH, [(CODE, "                        var v = f.steady(x.node, f.expr(x.node), later);\n                        if (!v.cheap) v = f.alias(v);", "                        var v = f.steady(x.node, f.expr(x.node), later[0..0]);\n                        if (!v.cheap) v = f.alias(v);")]),
+    ("memory", "`map.get` reads the entry before the first for a key that is not there", BOTH, [(CORE, "if slot < 0 { .none } else { .some(self._value(slot)) }", "if slot < -1 { .none } else { .some(self._value(slot)) }")]),
+    # and a `mut` argument that is also read.
+    ("memory", "`f(mut a, a?)`: nobody knows that what `a?` gives lies in `a` (0.2.0)", BOTH, [(CODE, "        .try_ => |t| root(t.value),\n", "")]),
+    ("memory", "`f(mut a, a.x)`: what is read from the variable that the call changes is not copied", BOTH, [(CODE, "            if (!v.owned and a.node.kind != .str) if (g.holder(a.node)) |r| for (args) |x| {\n                if (x.is_mut and root(x.node) == r) {", "            if (!v.owned and a.node.kind != .str) if (g.holder(a.node)) |r| for (args) |x| {\n                if (x.is_mut and root(x.node) == r and a.is_mut) {")]),
+    ("memory", "`xs.insert(0, xs[1])`: what a function of the library reads from the list that it changes is not copied", BOTH, [(CODE, "            } else if (!v.owned and !copes and a.node.kind != .str) if (g.holder(a.node)) |r| for (args) |x| {\n                if (x.is_mut and root(x.node) == r) {", "            } else if (!v.owned and !copes and a.node.kind != .str) if (g.holder(a.node)) |r| for (args) |x| {\n                if (x.is_mut and root(x.node) == r and a.is_mut) {")]),
+    ("memory", "`xs.extend(xs[a..b])` reads the old elements after the list has moved", BOTH, [(HEAD, "    if (same) more = x;\n", "")]),
 ]
 
 # By somebody who had not seen the checks, and who wanted them to miss something.

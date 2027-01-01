@@ -5,7 +5,7 @@ from pathlib import Path
 from planted import FAULTS
 
 ROOT = Path(__file__).resolve().parents[1]
-C = {k: v for k, v in tomllib.loads((ROOT / "claims/claims.toml").read_text()).items() if "cases" in v}
+C = {k: v for k, v in tomllib.loads((ROOT / "claims/claims.toml").read_text()).items() if "cases" in v and "waits" not in v}
 TARGETS = {"squidc-aarch64-macos": ("macos", "arm64 27"), "squidc-x86_64-macos": ("macos", "x86_64 24"), "squidc-aarch64-linux": ("linux", "aarch64 6"), "squidc-x86_64-linux": ("linux", "x86_64 6")}
 bad = []
 

@@ -43,7 +43,14 @@ broke = ["2026-12-31 0.2.0 on Macs: C code got out of the sandbox (0.2.1)"]
 
 [memory]
 says = "A program that calls no C of its own cannot touch memory that is not its own."
-waits = "The random programs are the same ones each time. They need new seeds, a least number of finished ones, and planted faults."
+under = "Random programs of three makers, each next to a model that copies every value, with new seeds on every run: tests/fuzz.py and tests/flow.py with their fixed types, and tests/shapes.py, where every program has types of its own (structs with default fields and closures in them, enums that contain themselves, maps of structs of lists, sets, arrays, constants, failures that hold text and lists) and is made of tables: the methods of lists, text, maps, sets and `Option` that its table names, patterns, `?` and `??`, `defer`, loops over what their body changes, traits and generic functions, closures that are kept and called later, threads, channels, a mutex and groups, JSON there and back; and everywhere a copy that is changed next to its original, a later part of a statement that changes what an earlier part has read, a call that empties what one of its own arguments is read from, and a pattern or a loop whose body changes what it looks into. Each program under the sanitizers for addresses, undefined behaviour and leaks (`squidc run --sanitize`), with threads in it also under the one for threads, and optimised by `squidc build`; every second as `squidc run` runs it and every fourth as tests. Then tests/alias.py and tests/lengths.py. macOS and Linux. Not: a program with C of its own or a package that is trusted with C; the C of the library that reads what comes from outside, which is the claim `input`; WebAssembly; floats, bits, conversions, `Error`, sorting by a rule of one's own, and every other shape that no maker makes."
+refuted = "A program of one of the makers that prints something else than its model, ends otherwise, or in which a sanitizer finds something. Or any program without C of its own, by anybody, that reads or writes memory that is not its own."
+way = "tested"
+every = "change"
+on = ["linux", "macos"]
+check = "claims/checks/memory.py"
+cases = { linux = 50, macos = 50 }
+waits = "It has no record and no day to count from, it has not been tried on Linux, and it has not met the faults of somebody who had not seen its check."
 broke = ["2026-12-30 `?` on an Option inside its own type read freed memory (67eee35)", "2026-12-31 0.2.0: `f(mut a, a?)` read freed memory (0.2.1)"]
 
 [proved]

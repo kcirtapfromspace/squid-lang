@@ -1349,4 +1349,4 @@ def main():
     sys.exit(bad > 0)
 
 
-main()
+if __name__ == "__main__": main()

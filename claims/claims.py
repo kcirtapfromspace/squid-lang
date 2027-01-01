@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """What Squid says about itself, tried. README.md has the rules.
 
-    claims/claims.py try [NAME...]     the check of a claim, with $SQUIDC or the compiler in zig-out
+    claims/claims.py try [NAME...]     the check of a claim, with $SQUIDC or the compiler in zig-out; without a name, every claim on the label
     claims/claims.py proof [NAME...]   the same check against compilers with planted faults: how many does it find?
     claims/claims.py plan              can every fault still be planted?
     claims/claims.py label             what the records say
@@ -17,13 +17,20 @@ from planted import FAULTS, FIRST
 HERE, ROOT = Path(__file__).resolve().parent, Path(__file__).resolve().parents[1]
 SYSTEM = {"darwin": "macos"}.get(sys.platform, sys.platform)
 CLAIMS = tomllib.loads((HERE / "claims.toml").read_text())
-TRIED = {k: v for k, v in CLAIMS.items() if v.get("cases")}
+# A claim with a check can be tried and proved by its name. It is on the label, in every run and in the guarantee only when nothing `waits`.
+CHECKED = {k: v for k, v in CLAIMS.items() if v.get("cases")}
+TRIED = {k: v for k, v in CHECKED.items() if "waits" not in v}
 
 
 def cases(name, root, squidc):
     """What each case of a check says: held, broken or unclear. A check that breaks off has said nothing about the rest."""
     env = dict(os.environ, SQUIDC=str(squidc), SQUID_TEST_JOBS="4")
-    p = subprocess.run([sys.executable, root / CLAIMS[name]["check"]], cwd=root, env=env, capture_output=True, text=True, timeout=900)
+    # A check that is asked for more cases than for every change, as before a release, may take its time.
+    try: p = subprocess.run([sys.executable, root / CLAIMS[name]["check"]], cwd=root, env=env, capture_output=True, text=True, timeout=7200 if os.environ.get("SQUID_CLAIMS_SIZE") == "release" else 900)
+    except subprocess.TimeoutExpired as t:
+        # What it said until then counts, and the rest is unclear.
+        text = lambda x: x.decode(errors="replace") if isinstance(x, bytes) else x or ""
+        p = subprocess.CompletedProcess(t.cmd, 124, text(t.stdout), text(t.stderr) + "\nthe check was not done in time")
     if name == "kept":
         found = [{"case": f"{v}, {kind}", "outcome": "held", "count": int(n)} for v, a, b, c, _ in re.findall(r"^([\d.]+): (\d+) of \d+ programs, (\d+) of \d+ signatures, (-?\d+) of \d+ tests of the library, (\d+) exceptions", p.stdout, re.M) for kind, n in (("programs", a), ("signatures", b), ("tests of the library", c))]
         # Whoever writes an exception down has a reason. It is a break all the same.
@@ -31,7 +38,14 @@ def cases(name, root, squidc):
         found += [{"case": x, "outcome": "broken"} for x in re.findall(r"^FAIL (.*)", p.stdout, re.M)]
         # A library that does not compile keeps nothing.
         if "does not compile" in p.stderr or "CalledProcessError" in p.stderr: found.append({"case": "the library compiles", "outcome": "broken", "said": p.stderr.strip()[-300:]})
-    else: found = [json.loads(x) for x in p.stdout.splitlines() if x.startswith("{")]
+    else:
+        found, lines = [], [x for x in p.stdout.splitlines() if x.startswith("{")]
+        for i, x in enumerate(lines):
+            try: found.append(json.loads(x))
+            except json.JSONDecodeError:
+                # A check that was ended while it wrote leaves half a line at the end, with no line end. Any other line that cannot be read may have been a finding.
+                half = p.returncode == 124 and i == len(lines) - 1 and not p.stdout.endswith("\n")
+                if not half: found.append({"case": "a line of the check that cannot be read", "outcome": "unclear", "said": x[:200]})
     return found, p
 
 
@@ -41,7 +55,9 @@ def tried(name, root, squidc):
     count = sum(c.get("count", 1) for c in found if c["outcome"] == "held")
     # Fewer cases than the claim asks for say nothing, and neither does a check that fails without a case.
     verdict = "broken" if "broken" in kinds else "unclear" if p.returncode or "unclear" in kinds or count < CLAIMS[name]["cases"][SYSTEM] else "held"
-    return {"verdict": verdict, "held": count, "asked": CLAIMS[name]["cases"][SYSTEM], "not": [c for c in found if c["outcome"] != "held"], "said": "" if verdict == "held" else (p.stdout + p.stderr).strip()[-600:]}
+    # A check with random cases says where they start, so that the same ones can be tried again. That is kept when all held, too.
+    seeds = sorted({c["seed"] for c in found if "seed" in c})
+    return {"verdict": verdict, "held": count, "asked": CLAIMS[name]["cases"][SYSTEM], "not": [c for c in found if c["outcome"] != "held"], "said": "" if verdict == "held" else (p.stdout + p.stderr).strip()[-600:], **({"seeds": seeds} if seeds else {})}
 
 
 def find_squidc():
@@ -69,7 +85,7 @@ def planted(fault, base):
     shutil.rmtree(tree)
     # Whoever changes the library sees that it does not compile. That is no fault that a check has to find.
     if any(x["case"] == "the library compiles" for x in r["not"]): return what, "not planted", r["not"][-1]["said"][-300:]
-    return what, r["verdict"], ", ".join(x["case"] for x in r["not"])[:200] or r["said"][-200:]
+    return what, r["verdict"], (", ".join(x["case"] for x in r["not"])[:200] or r["said"][-200:]) + (f" (from seed {', '.join(map(str, r['seeds']))})" if r.get("seeds") else "")
 
 
 def keep(name, kind, squidc, result, start):
@@ -88,8 +104,9 @@ def label():
     for name in CLAIMS:
         records = [json.loads(p.read_text()) for p in sorted((HERE / "records" / name).glob("*.json"))]
         broke = len(CLAIMS[name].get("broke", []))
-        if not records: print(f"{name:10}{'not on the label: ' + CLAIMS[name]['waits'][:90] if 'waits' in CLAIMS[name] else 'not tried yet'}")
-        for system in CLAIMS[name].get("on", []):
+        # What still waits is not on the label, with or without records of a trial.
+        if not records or "waits" in CLAIMS[name]: print(f"{name:10}{'not on the label: ' + CLAIMS[name]['waits'][:90] if 'waits' in CLAIMS[name] else 'not tried yet'}")
+        for system in CLAIMS[name].get("on", []) if "waits" not in CLAIMS[name] else []:
             here = [r for r in records if r["system"] == system]
             tries, since = [r for r in here if r["kind"] == "try"], None
             # Another sentence, or other conditions, is another claim, and starts again.
@@ -176,13 +193,13 @@ def main():
     if what == "label": return label()
     if what == "plan": return plan()
     if what == "guarantee" and len(args) == 2: return guarantee(Path(args[0]), Path(args[1]), "--release" in sys.argv)
-    if what not in ("try", "proof") or any(x not in TRIED for x in args): sys.exit(__doc__ + f"\nClaims with a check: {', '.join(TRIED)}")
+    if what not in ("try", "proof") or any(x not in CHECKED for x in args): sys.exit(__doc__ + f"\nClaims with a check: {', '.join(CHECKED)}; without a name, those on the label: {', '.join(TRIED)}")
     squidc, worst = find_squidc(), 0
     for name in args or TRIED:
         start = datetime.datetime.now(datetime.UTC)
         if what == "try":
             r = tried(name, ROOT, squidc)
-            print(f"{name}: {r['verdict']}, {r['held']} cases of at least {r['asked']}" + "".join(f"\n  {x['outcome']}: {x['case']} {x.get('said', '')[:200]}" for x in r["not"]) + (f"\n{r['said']}" if r["verdict"] == "unclear" else ""))
+            print(f"{name}: {r['verdict']}, {r['held']} cases of at least {r['asked']}" + (f", from seed {', '.join(map(str, r['seeds']))}" if r.get("seeds") else "") + "".join(f"\n  {x['outcome']}: {x['case']} {x.get('said', '')[:200]}" for x in r["not"]) + (f"\n{r['said']}" if r["verdict"] == "unclear" else ""))
             worst = max(worst, {"held": 0, "unclear": 1, "broken": 2}[r["verdict"]])
         else:
             faults = [f for f in FAULTS if f[0] == name and SYSTEM in f[2]]

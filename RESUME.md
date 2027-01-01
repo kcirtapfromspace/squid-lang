@@ -33,6 +33,7 @@ python3 tests/fuzz.py 3000 1                            # after any change to co
 python3 tools/native_symbols.py && python3 tools/native_protos.py   # after any change to the runtime's functions,
 python3 tests/native.py && python3 tests/native_machine.py          # for the machine code of our own
 python3 tests/flow.py 3000 1                            # the same, about control flow
+python3 claims/claims.py try memory                     # the same again with new seeds, and a third maker of programs (tests/shapes.py)
 python3 tests/prove_fuzz.py 3000 1                      # after any change to the prover: "proved" must be true
 python3 tests/docs.py --write                           # puts what programs print into the guide; read the difference
 python3 bench/run.py                                    # after any change meant to make it faster
