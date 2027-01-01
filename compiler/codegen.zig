@@ -1952,15 +1952,64 @@ const Fun = struct {
         return size;
     }
 
+    // Only shorten the lifetime of an owned, direct alias with no user resources.
+    // The whole last statement (including its branches and loop) must finish first.
+    // Earlier exits still emit the ordinary frame cleanup. Escapes own their counts.
+    const AliasEnd = struct { id: u32, after: usize };
+
+    fn aliasEnd(f: *Fun, block: *const Node, start: usize) ?AliasEnd {
+        const b = block.kind.block;
+        const l = b.stmts[start].let_;
+        if (l.value.kind != .local) return null;
+        const ty = l.value.ty;
+        if (ty != .str) {
+            const k = f.g.s.types.kind(ty);
+            if (k != .vec or !(k.vec.isInt() or k.vec == .f64)) return null;
+        }
+        var uses: Count = .{ .id = l.local };
+        if (b.value) |v| walk(v, &uses);
+        if (uses.n != 0) return null;
+        var after = start + 1;
+        var one = block.*;
+        one.kind.block.value = null;
+        for (start + 1..b.stmts.len) |i| {
+            one.kind.block.stmts = b.stmts[i..][0..1];
+            uses.n = 0;
+            walk(&one, &uses);
+            if (uses.n == 0) continue;
+            if (b.stmts[i] == .defer_) return null;
+            after = i + 1;
+        }
+        if (after == b.stmts.len and b.value == null) return null;
+        return .{ .id = l.local, .after = after };
+    }
+
+    fn finishAliases(f: *Fun, pending: *std.ArrayList(AliasEnd), done: usize) void {
+        var i = pending.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (pending.items[i].after > done) continue;
+            const id = pending.orderedRemove(i).id;
+            const name = f.cName(id);
+            f.line("{s}", .{f.g.dropText(f.body.locals[id].ty, name)});
+            f.disown(name);
+        }
+    }
+
     // A named list used only by a loop in this block can stream too.
     // Evaluate and own both arguments here, even if the loop is much later.
     fn statements(f: *Fun, block: *const Node) void {
         const g = f.g;
         const stmts = block.kind.block.stmts;
         var streams: std.AutoHashMapUnmanaged(usize, []const u8) = .empty;
+        var pending: std.ArrayList(AliasEnd) = .empty;
         var until: usize = 0;
         outer: for (stmts, 0..) |s, i| {
             if (i < until) continue;
+            f.finishAliases(&pending, i);
+            if (s == .let_) if (f.aliasEnd(block, i)) |end| {
+                pending.append(g.a, end) catch oom();
+            };
             until = i + f.wordRun(stmts[i..]);
             if (until > i) continue;
             if (s == .let_) if (g.pieces(s.let_.value)) |next| {
@@ -1989,6 +2038,7 @@ const Fun = struct {
             };
             f.statement(s, streams.get(i));
         }
+        f.finishAliases(&pending, stmts.len);
     }
 
     fn statement(f: *Fun, s: tir.Stmt, stream: ?[]const u8) void {

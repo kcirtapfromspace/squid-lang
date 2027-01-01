@@ -1,0 +1,11 @@
+// Record the old end of each line before appending a delimiter.
+fn main() !alloc !io {
+    let text = "record: ".repeat(16384)
+    let offsets: Vec(i64) = []
+    for _ in 0..30000 {
+        let prefix = text
+        offsets.push(prefix.len())
+        text += "\n"
+    }
+    print(offsets[29999] + text.len())
+}
