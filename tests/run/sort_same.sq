@@ -1,0 +1,374 @@
+// The sorts and the heap give what they gave before they were made fast. `sort_same.out` was written by the compiler of
+// 31 December 2026 (34eb1df): every line is a sum over the results for many lengths and kinds of input, and for `sort_by` over
+// every question in the order in which it was asked. What is easy to say of a result is checked here as well, so a line
+// that differs is not the only sign: in order, nothing lost, equal elements in the order they came in.
+import "std/heap"
+import "std/task"
+
+struct Plain { id: i64, k: i64 }
+/// Its text is counted, so a sort may not copy or forget one.
+struct Row { id: i64, k: i64, name: str }
+/// More than 64 bytes: `sort_by` leaves these where they are until it knows the order.
+struct Wide { id: i64, k: i64, rest: [i64; 8] }
+
+struct Gen { s: u64 }
+fn Gen.next(mut self: Gen) -> u64 {
+    self.s = self.s.wrapping_add(0x9E3779B97F4A7C15)
+    let z = self.s
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB)
+    z ^ (z >> 31)
+}
+fn Gen.below(mut self: Gen, n: i64) -> i64 { (self.next() % n.to_u64()).to_i64() }
+
+fn mix(h: u64, x: u64) -> u64 {
+    let y = (h ^ x).wrapping_mul(0x9E3779B97F4A7C15)
+    y ^ (y >> 29)
+}
+fn word(x: i64) -> u64 { x.wrap_u64() }
+/// The same for every order of the same elements.
+fn bag(sum: u64, x: u64) -> u64 { sum.wrapping_add(mix(0x5151, x)) }
+fn text(s: str) -> u64 {
+    let h = word(s.len())
+    for i in 0..s.len() { h = mix(h, s.byte(i).to_u64()) }
+    h
+}
+fn must(ok: bool, what: str, n: i64, kind: i64) !panic !alloc {
+    if !ok { panic("${what}: wrong with ${n} elements of kind ${kind}") }
+}
+
+/// Lengths around every place where a sort changes its way: runs of 8 and 12, their doubles, and the hundreds.
+fn lengths() !alloc -> Vec(i64) {
+    let out = [0, 1, 2, 3, 5, 7, 8, 9, 11, 12, 13, 15, 16, 17, 23, 24, 25, 31, 32, 33, 47, 48, 49, 63, 64, 65, 95, 96, 97, 127, 128, 129]
+    out.extend([191, 192, 193, 255, 256, 257, 383, 384, 385, 511, 512, 513, 767, 768, 769, 1000, 1023, 1024, 1025, 2047, 2048, 2049, 4097])
+    out
+}
+const KINDS = 10
+fn keys(n: i64, kind: i64) !alloc -> Vec(i64) {
+    let g = Gen { s: word(n * 31 + kind) }
+    let out: Vec(i64) = []
+    for i in 0..n {
+        out.push(if kind == 0 { g.next().wrap_i64() }                  // every bit
+            else if kind == 1 { g.below(3) }                           // three values
+            else if kind == 2 { g.below(101) - 50 }
+            else if kind == 3 { i }                                    // in order
+            else if kind == 4 { n - i }                                // the other way round
+            else if kind == 5 { 7 }                                    // all equal
+            else if kind == 6 { i % 7 }
+            else if kind == 7 { if g.below(10) == 0 { g.below(n) } else { i } }     // nearly in order
+            else if kind == 8 { (g.below(1000) - 500) * 1099511627776 }             // only high bytes differ
+            else { g.below(70000) - 35000 })
+    }
+    out
+}
+
+/// Words that begin alike, so that the first bytes decide little: numbers, pieces of one long word, zero bytes, other scripts.
+fn name(k: i64) !alloc -> str {
+    let m = k.mod(7)
+    if m == 0 { "${k}" }
+    else if m == 1 { "abcdefghijklmnopqrstuvwxyz"[0..k.mod(27)] }
+    else if m == 2 { "shared beginning ${k.mod(13)}" }
+    else if m == 3 { "a" + "\0".repeat(k.mod(11)) }
+    else if m == 4 { "12345678" + "${k.mod(5)}" }
+    else if m == 5 { ["é", "e", "🦑", "z", "ü", "", "~"][k.mod(7 * 7) / 7] + "${k.mod(3)}" }
+    else { "1234567"[0..k.mod(8)] }
+}
+
+fn special(i: i64, k: i64) -> f64 {
+    let m = i % 23
+    if m == 3 { f64.from_bits(0x7ff8000000000000 + word(i)) }            // NaN, each with bits of its own
+    else if m == 5 { f64.from_bits(0xfff8000000000000 + word(i)) }
+    else if m == 7 { -0.0 }
+    else if m == 9 { 0.0 }
+    else if m == 11 { 1.0 / 0.0 }
+    else if m == 13 { -1.0 / 0.0 }
+    else if m == 15 { f64.from_bits(word(k.mod(5))) }                    // the smallest there are
+    else { k.to_f64() / 3.0 }
+}
+fn nan(x: f64) -> bool { x != x }
+fn under(a: f64, b: f64) -> bool { a < b || (nan(b) && !nan(a)) }
+
+fn whole<T: Ord>(xs: Vec(T), value: fn(T) -> u64, n: i64, kind: i64) !alloc !panic -> u64 {
+    let ys = xs
+    ys.sort()
+    let h: u64 = 0
+    let was: u64 = 0
+    let is: u64 = 0
+    for x in xs { was = bag(was, value(x)) }
+    for i, y in ys {
+        if i > 0 { must(!(y < ys[i - 1]), "sort", n, kind) }
+        is = bag(is, value(y))
+        h = mix(h, value(y))
+    }
+    must(was == is && xs.len() == ys.len(), "sort lost something", n, kind)
+    h
+}
+
+fn numbers() !alloc !panic !io {
+    let h: [u64; 10] = [0; 10]
+    let sizes = lengths()
+    sizes.extend([10007, 70001])
+    for n in sizes {
+        for kind in 0..KINDS {
+            if n > 5000 && kind != 0 && kind != 1 && kind != 9 { continue }
+            let xs = keys(n, kind)
+            h[0] = mix(h[0], whole(xs, |x| word(x), n, kind))
+            h[1] = mix(h[1], whole(xs.map(|x| x.wrap_u64()), |x| x, n, kind))
+            if n > 5000 { continue }
+            h[2] = mix(h[2], whole(xs.map(|x| x.wrap_u8()), |x| x.to_u64(), n, kind))
+            h[3] = mix(h[3], whole(xs.map(|x| x.wrap_i8()), |x| word(x.to_i64()), n, kind))
+            h[4] = mix(h[4], whole(xs.map(|x| x.wrap_i16()), |x| word(x.to_i64()), n, kind))
+            h[5] = mix(h[5], whole(xs.map(|x| x.wrap_u16()), |x| x.to_u64(), n, kind))
+            h[6] = mix(h[6], whole(xs.map(|x| x.wrap_i32()), |x| word(x.to_i64()), n, kind))
+            h[7] = mix(h[7], whole(xs.map(|x| x.wrap_u32()), |x| x.to_u64(), n, kind))
+            h[8] = mix(h[8], whole(xs.map(|x| name(x)), |s| text(s), n, kind))
+            h[9] = mix(h[9], floats(xs, n, kind))
+        }
+    }
+    for i, what in ["i64", "u64", "u8", "i8", "i16", "u16", "i32", "u32", "str", "f64"] { print("sort ${what} ${h[i].to_hex()}") }
+}
+
+/// NaN last; and the two zeros, and the NaNs among themselves, in the order they came in: they are equal and not the same.
+fn floats(ks: Vec(i64), n: i64, kind: i64) !alloc !panic -> u64 {
+    let xs: Vec(f64) = []
+    for i, k in ks { xs.push(special(i, k)) }
+    let ys = xs
+    ys.sort()
+    let h: u64 = 0
+    for i, y in ys {
+        if i > 0 { must(!under(y, ys[i - 1]), "sort f64", n, kind) }
+        h = mix(h, y.to_bits())
+    }
+    let zero = |x: f64| x == 0.0
+    must(xs.filter(zero).map(|x| x.to_bits()) == ys.filter(zero).map(|x| x.to_bits()), "sort f64, zeros", n, kind)
+    must(xs.filter(|x| nan(x)).map(|x| x.to_bits()) == ys.filter(|x| nan(x)).map(|x| x.to_bits()), "sort f64, NaN", n, kind)
+    must(xs.fold(0.to_u64(), |s, x| bag(s, x.to_bits())) == ys.fold(0.to_u64(), |s, x| bag(s, x.to_bits())), "sort f64 lost something", n, kind)
+    h
+}
+
+fn rows(n: i64, kind: i64) !alloc -> Vec(Row) {
+    let out: Vec(Row) = []
+    for i, k in keys(n, kind) { out.push(Row { id: i, k, name: name(k) }) }
+    out
+}
+
+/// Every element once, keys in order, and those with equal keys by their number.
+fn keyed<K: Ord>(all: Vec(Row), key: fn(Row) !any -> K, last: fn(K) -> bool, n: i64, kind: i64) !alloc !panic -> u64 {
+    let out = all
+    out.sort_by_key(key)
+    let h: u64 = 0
+    let is: u64 = 0
+    for i, r in out {
+        if i > 0 {
+            let a = key(out[i - 1])
+            let b = key(r)
+            let up = a < b || (last(b) && !last(a))
+            let down = b < a || (last(a) && !last(b))
+            must(!down && (up || out[i - 1].id < r.id), "sort_by_key", n, kind)
+        }
+        must(r.name == name(r.k), "sort_by_key, text", n, kind)
+        is = bag(is, word(r.id))
+        h = mix(h, word(r.id))
+    }
+    let was: u64 = 0
+    for i in 0..n { was = bag(was, word(i)) }
+    must(was == is && out.len() == n, "sort_by_key lost something", n, kind)
+    h
+}
+
+fn by_key() !alloc !panic !io !thread {
+    let h: [u64; 8] = [0; 8]
+    let sizes = lengths()
+    sizes.extend([10007, 40009])
+    for n in sizes {
+        for kind in 0..KINDS {
+            if n > 5000 && kind != 0 && kind != 2 { continue }
+            let all = rows(n, kind)
+            h[0] = mix(h[0], keyed(all, |r| r.k, |_| false, n, kind))
+            h[1] = mix(h[1], keyed(all, |r| r.name, |_| false, n, kind))
+            h[2] = mix(h[2], keyed(all, |r| special(r.id, r.k), |x| nan(x), n, kind))
+            h[3] = mix(h[3], keyed(all, |r| r.k.wrap_u64(), |_| false, n, kind))
+            if n > 5000 { continue }
+            h[4] = mix(h[4], keyed(all, |r| r.k.wrap_u8(), |_| false, n, kind))
+            h[5] = mix(h[5], keyed(all, |r| r.k.wrap_i16(), |_| false, n, kind))
+            h[6] = mix(h[6], keyed(all, |r| r.k.wrap_i32(), |_| false, n, kind))
+            h[7] = mix(h[7], keyed(all, |r| r.k.wrap_u32(), |_| false, n, kind))
+        }
+    }
+    for i, what in ["i64", "str", "f64", "u64", "u8", "i16", "i32", "u32"] { print("sort_by_key ${what} ${h[i].to_hex()}") }
+    // The key is asked for once for each element, from the first to the last.
+    let asked: task.Mutex(Vec(i64)) = task.Mutex.new([])
+    let some = rows(300, 2)
+    some.sort_by_key(|r| {
+        asked.with(|mut ids| ids.push(r.id))
+        r.k
+    })
+    let ids = asked.get()
+    for i, id in ids { must(id == i, "sort_by_key asked out of turn", 300, 2) }
+    print("sort_by_key asked ${ids.len()} times")
+}
+
+/// `way` 0 and 1 are orders. The others are not: whatever they answer, every element must still be there once, and
+/// the questions and the result are what they were. `placed` says that `id` is where the element was.
+fn by<T>(all: Vec(T), id: fn(T) -> i64, k: fn(T) -> i64, placed: bool, way: i64, n: i64, kind: i64) !alloc !panic !thread -> u64 {
+    let asked = task.Mutex.new(0.to_u64())
+    let calls = task.Mutex.new(0)
+    let out = all
+    out.sort_by(|a, b| {
+        asked.set(mix(mix(asked.get(), word(id(a))), word(id(b))))
+        if way == 0 { k(a) < k(b) }
+        else if way == 1 { k(a) > k(b) }
+        else if way == 2 { k(a) <= k(b) }
+        else if way == 3 { true }
+        else if way == 4 { false }
+        else if way == 5 { mix(word(id(a)), word(id(b))) % 2 == 0 }
+        else { calls.with(|mut c| {
+            c += 1
+            c % 3 == 0
+        }) }
+    })
+    let h = asked.get()
+    let is: u64 = 0
+    for i, x in out {
+        if i > 0 && way < 2 {
+            let a = k(out[i - 1])
+            let b = k(x)
+            must(if way == 0 { a <= b } else { a >= b }, "sort_by", n, kind)
+            must(a != b || !placed || id(out[i - 1]) < id(x), "sort_by, equal ones", n, kind)
+        }
+        is = bag(is, word(id(x)))
+        h = mix(h, word(id(x)))
+    }
+    let was: u64 = 0
+    for x in all { was = bag(was, word(id(x))) }
+    must(was == is && out.len() == all.len(), "sort_by lost something", n, kind)
+    h
+}
+
+fn by_question() !alloc !panic !io !thread {
+    let h: [u64; 4] = [0; 4]
+    let sizes = lengths()
+    sizes.push(10007)
+    for n in sizes {
+        for kind in 0..KINDS {
+            // The long ones take their time, so only some of them: all that has to do with runs and their doubles is in the short ones.
+            if n > 129 && kind != 0 && kind != 2 && (kind != 7 || n > 1025) { continue }
+            let all = rows(n, kind)
+            for way in 0..7 {
+                if (n > 129 || kind > 2) && way != 0 && way != 5 && way != 6 { continue }
+                if n > 1025 && way == 6 { continue }
+                h[0] = mix(h[0], by(all.map(|r| r.k), |x| x, |x| x / 3, false, way, n, kind))
+                h[1] = mix(h[1], by(all.map(|r| Plain { id: r.id, k: r.k }), |x| x.id, |x| x.k, true, way, n, kind))
+                h[2] = mix(h[2], by(all, |x| x.id, |x| x.k, true, way, n, kind))
+                for x in all { must(x.name == name(x.k), "sort_by, text", n, kind) }
+                if n > 300 { continue }
+                h[3] = mix(h[3], by(all.map(|r| Wide { id: r.id, k: r.k, rest: [r.k; 8] }), |x| x.id, |x| x.k + (x.rest[7] - x.rest[0]), true, way, n, kind))
+            }
+        }
+    }
+    for i, what in ["i64", "Plain", "Row", "Wide"] { print("sort_by ${what} ${h[i].to_hex()}") }
+    // A number does not say where it was. So the same numbers are sorted once more with their places beside them.
+    for n in lengths() {
+        for kind in 0..KINDS {
+            let numbers = keys(n, kind)
+            let placed: Vec(Plain) = []
+            for i, k in numbers { placed.push(Plain { id: i, k }) }
+            numbers.sort_by(|a, b| a / 3 < b / 3)
+            placed.sort_by(|a, b| a.k / 3 < b.k / 3)
+            for i in 1..n { must(placed[i - 1].k / 3 < placed[i].k / 3 || (placed[i - 1].k / 3 == placed[i].k / 3 && placed[i - 1].id < placed[i].id), "sort_by on pairs", n, kind) }
+            must(numbers == placed.map(|p| p.k), "sort_by on numbers, equal ones", n, kind)
+        }
+    }
+    // One that is held elsewhere is copied first, and a question may look at the list as it was.
+    let held = rows(100, 2)
+    let sorted = held
+    sorted.sort_by(|a, b| a.k + held[a.id].k < b.k + held[b.id].k)
+    for i, r in held { must(r.id == i, "sort_by changed a copy", 100, 2) }
+    for i in 1..100 { must(sorted[i - 1].k <= sorted[i].k, "sort_by with a copy", 100, 2) }
+}
+
+struct Job { id: i64, due: i64, name: str }
+
+/// Pushes and pops in turns. What comes out is the least of what is in, and which of several equal ones is as before.
+fn queue(n: i64, kind: i64) !alloc !panic -> u64 {
+    let g = Gen { s: word(n + kind) }
+    let jobs = heap.by<Job>(|a, b| a.due < b.due)
+    let numbers = heap.new<i64>()
+    let words = heap.new<str>()
+    let inside: Vec(i64) = Vec.filled(64, 0)
+    let h: u64 = 0
+    let id = 0
+    let taken = 0
+    for k in keys(n, kind) {
+        let due = k.mod(64)
+        for _ in 0..1 + g.below(3) {
+            jobs.push(Job { id, due, name: name(id) })
+            numbers.push(k)
+            words.push(name(k))
+            inside[due] += 1
+            id += 1
+        }
+        for _ in 0..g.below(4) {
+            let .some(job) = jobs.pop() else { break }
+            for less in 0..job.due { must(inside[less] == 0, "heap gave one that was not the least", n, kind) }
+            must(inside[job.due] > 0 && job.name == name(job.id), "heap gave one that was not there", n, kind)
+            inside[job.due] -= 1
+            taken += 1
+            h = mix(mix(h, word(job.id)), word(numbers.pop() ?? -1))
+            h = mix(h, text(words.pop() ?? "none"))
+        }
+        must(jobs.len() == id - taken && numbers.len() == id - taken, "heap length", n, kind)
+    }
+    let copy = jobs
+    let last = -1
+    while let .some(job) = jobs.pop() {
+        must(job.due >= last, "heap order", n, kind)
+        last = job.due
+        h = mix(h, word(job.id))
+        taken += 1
+    }
+    must(taken == id && jobs.is_empty() && copy.len() + numbers.len() == 2 * numbers.len(), "heap lost something", n, kind)
+    h
+}
+
+fn heaps() !alloc !panic !io {
+    let h: [u64; 4] = [0; 4]
+    for n in [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 33, 63, 64, 65, 127, 129, 500, 3000] {
+        for kind in 0..KINDS {
+            h[0] = mix(h[0], queue(n, kind))
+            let xs = keys(n, kind)
+            let all = heap.Heap.from(xs)
+            let sorted = xs
+            sorted.sort()
+            for x in sorted { must(all.pop() == .some(x), "Heap.from", n, kind) }
+            must(all.pop() == .none, "Heap.from, empty", n, kind)
+            for few in [-1, 0, 1, 5, n, n + 3] {
+                must(heap.smallest(xs, few) == sorted[0..min(max(few, 0), n)], "smallest", n, kind)
+                let plain = rows(n, kind).map(|r| Plain { id: r.id, k: r.k.mod(9) })
+                for p in heap.smallest_by(plain, few, |a, b| a.k > b.k) { h[1] = mix(h[1], word(p.id)) }
+            }
+            // An order that is none: all of them come out, each once.
+            let odd = heap.by<Row>(|a, b| mix(word(a.id), word(b.id)) % 2 == 0)
+            let was: u64 = 0
+            let is: u64 = 0
+            for r in rows(n, kind) {
+                was = bag(was, word(r.id))
+                odd.push(r)
+            }
+            while let .some(r) = odd.pop() {
+                must(r.name == name(r.k), "heap without an order, text", n, kind)
+                is = bag(is, word(r.id))
+                h[2] = mix(h[2], word(r.id))
+            }
+            must(was == is, "heap without an order lost something", n, kind)
+        }
+    }
+    for i, what in ["turns", "smallest_by", "no order"] { print("heap ${what} ${h[i].to_hex()}") }
+}
+
+fn main() !alloc !panic !io !thread {
+    numbers()
+    by_key()
+    by_question()
+    heaps()
+}

@@ -1,0 +1,26 @@
+sort i64 8fef5c38e4cef68d
+sort u64 7e6201194d7ca3e7
+sort u8 928a919eac15e219
+sort i8 25fdc356979a26f8
+sort i16 d2ff14c102d817ae
+sort u16 30685807c80ce6f3
+sort i32 31935d906524aaa3
+sort u32 be4b35a2885310c2
+sort str 11cb4c5f49d2bf14
+sort f64 ec3984bcda2144fb
+sort_by_key i64 cbe477a3c6151abc
+sort_by_key str 59d8cd6583f41fda
+sort_by_key f64 d320b3b3d476ce57
+sort_by_key u64 7e4555c4cf0118c8
+sort_by_key u8 69ed41d649d1e24a
+sort_by_key i16 582ce9c4016289d4
+sort_by_key i32 4eb2467950fa4dc6
+sort_by_key u32 33fc345655a040cd
+sort_by_key asked 300 times
+sort_by i64 1542932a8d5ab56
+sort_by Plain fd491a893f88449e
+sort_by Row fd491a893f88449e
+sort_by Wide 235f5b7d88496131
+heap turns 171d2756cdb6559a
+heap smallest_by c9503f6c8bdb958a
+heap no order f466d6759b1d72d4
