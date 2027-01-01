@@ -1237,18 +1237,20 @@ fn Ctx.place_type(mut self, e: tree.Expr) !alloc -> Option(i64) {
     }
 }
 
-/// The type of the map in `m.entry(key, start)`, the one call that is a place: `m[key]` that makes the entry when
-/// the key is missing.
+/// The type of the map in `m.entry(key, start)` or `m.entry_with(key, make)`, the calls that are places:
+/// `m[key]` that makes the entry when the key is missing.
 fn Ctx.entry_map(mut self, e: tree.Expr) !alloc -> Option(i64) {
     let .call(callee, _, _) = e.kind else { return .none }
     let .field(o, name) = callee.kind else { return .none }
-    if name.text != "entry" || self.path(o).is_some() { return .none }
+    let lazy = name.text == "entry_with"
+    if (!lazy && name.text != "entry") || self.path(o).is_some() { return .none }
     let ty = self.place_type(o)?
     let is_map = match self.s.types.kind(ty) { .map(_, _) => true, _ => false }
     if !is_map || self.asked_trait(ty, name) { return .none }
     // A method of that name which a trait gave the map is a call like any other.
     let m = self.trait_method(ty, name) ?? self.own_entry(ty, name) ?? self.method(ty, name.text)
-    if let .some(.func(id)) = m && id == self.s.core_methods["HashMap.entry"] { .some(ty) } else { .none }
+    let id = self.s.core_methods[if lazy { "HashMap.entry_with" } else { "HashMap.entry" }]
+    if let .some(.func(fid)) = m && fid == id { .some(ty) } else { .none }
 }
 
 fn Ctx.place(mut self, e: tree.Expr) !alloc !panic -> tir.Node { self.place_as(e, .none) }
@@ -1298,13 +1300,14 @@ fn Ctx.place_as(mut self, e: tree.Expr, checked: Option(tir.Node)) !alloc !panic
         }
         .call(callee, args, tys) => {
             let .some(of) = self.entry_map(e) else { return self.fail("MUT_NOT_A_PLACE", e.span, "only a variable, a field or an element can be changed") }
-            let id = self.s.core_methods["HashMap.entry"]
-            // The call as it was checked: of this map, and of `entry` where the node says of what (generic code
-            // by itself does not).
-            if let .some(n) = checked && let .call(inst, made) = n.kind && made.len() == 3 && made[0].node.ty == of && let .map(_, v) = self.s.types.kind(of) && n.ty == v && (inst == 0 || self.s.insts[inst].func == id) {
-                return node(n.ty, e.span, .entry(made[0].node, made[1].node, made[2].node))
-            }
             let .field(map, name) = callee.kind else { return bad(e.span) }
+            let lazy = name.text == "entry_with"
+            let id = self.s.core_methods[if lazy { "HashMap.entry_with" } else { "HashMap.entry" }]
+            // The call as it was checked: of this map, and of `entry` / `entry_with` where the node says of what
+            // (generic code by itself does not).
+            if let .some(n) = checked && let .call(inst, made) = n.kind && made.len() == 3 && made[0].node.ty == of && let .map(_, v) = self.s.types.kind(of) && n.ty == v && (inst == 0 || self.s.insts[inst].func == id) {
+                return node(n.ty, e.span, .entry(made[0].node, made[1].node, made[2].node, lazy))
+            }
             let obj = self.place(map)
             self.s.use_sym(name.span, .func(id))
             if obj.ty == ERR {
@@ -1316,7 +1319,7 @@ fn Ctx.place_as(mut self, e: tree.Expr, checked: Option(tir.Node)) !alloc !panic
             let n = self.call_fn(id, .some(obj), args, HOLE, name.span, e.span)
             if !tys.is_empty() { let _ = self.given.pop() }
             let .call(_, out) = n.kind else { return n }
-            node(n.ty, e.span, .entry(out[0].node, out[1].node, out[2].node))
+            node(n.ty, e.span, .entry(out[0].node, out[1].node, out[2].node, lazy))
         }
         _ => self.fail("MUT_NOT_A_PLACE", e.span, "only a variable, a field or an element can be changed")
     }
@@ -1328,7 +1331,7 @@ fn root(n: tir.Node) -> Option(i64) {
         .local(i) => .some(i)
         .field(o, _) => root(o)
         .index(o, _) => root(o)
-        .entry(o, _, _) => root(o)
+        .entry(o, _, _, _) => root(o)
         _ => .none
     }
 }

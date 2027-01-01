@@ -748,10 +748,20 @@ pub fn HashMap.remove<K: Hash, V>(mut self: HashMap(K, V), key: K) !alloc -> Opt
     if slot < 0 { .none } else { .some(self._take(slot)) }
 }
 
-// The compilers know this one: where it is changed, a call of it is a place (`place` in the checker, `prepare` in the backend).
+// The compilers know these two: where they are changed, a call of either is a place (`place` in the checker, `prepare` in the backend).
 /// `map[key]` that makes the entry where that would stop the program: a missing key gets `start` first.
 /// `counts.entry(word, 0) += 1`, `teams.entry(name, Team {}).members.push(who)`. `start` is worked out either way.
 pub extern fn HashMap.entry<K: Hash, V>(mut self: HashMap(K, V), key: K, start: V) !alloc -> V from "squid:move"
+
+/// Like `entry`, but calls `make` only when the key is missing.
+/// `teams.entry_with(name, || Team { members: [] }).members.push(who)`.
+pub fn HashMap.entry_with<K: Hash, V>(mut self: HashMap(K, V), key: K, make: fn() !any -> V) !alloc -> V {
+    let slot = self._slot(key)
+    if slot >= 0 { return self._value(slot) }
+    let value = make()
+    self.insert(key, value)
+    value
+}
 
 extern fn HashMap._slot<K: Hash, V>(self: HashMap(K, V), key: K) -> i64 from "squid"
 extern fn HashMap._value<K: Hash, V>(self: HashMap(K, V), slot: i64) -> V from "squid"

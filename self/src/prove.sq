@@ -586,7 +586,7 @@ pub fn Walk.expr(mut self, n: tir.Node) !alloc !panic -> i64 {
             let b = self.expr(i)
             self.look(a, b, xs.ty, n)
         }
-        .entry(_, _, _) => {
+        .entry(_, _, _, _) => {
             // The checker makes it only where something is changed. Read, it has still made the entry.
             let p = self.place(n)
             let v = self.read(p)
@@ -1035,10 +1035,10 @@ fn Walk.place(mut self, n: tir.Node) !alloc !panic -> Place {
             let k = self.expr(i)
             if self.s.elem_of(x.ty).is_some() { .item(p, k, x.ty, n.span) } else { .entry(p, k, n.ty, n.span) }
         }
-        .entry(x, key, start) => {
+        .entry(x, key, start, lazy) => {
             let p = self.place(x)
             let k = self.expr(key)
-            let _ = self.expr(start)
+            if lazy { let _ = self.call_value(n, start, []) } else { let _ = self.expr(start) }
             .made(p, k, n.ty)
         }
         .cell(x) => {
@@ -1536,7 +1536,7 @@ fn spot(n: tir.Node) !alloc -> Option(Spot) {
             let s = spot(x)?
             .some(s)
         }
-        .entry(x, _, _) => {
+        .entry(x, _, _, _) => {
             let s = spot(x)?
             .some(s)
         }

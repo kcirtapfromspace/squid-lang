@@ -1,0 +1,16 @@
+made value k
+first-val first-val
+new group a
+new group b
+a=[0, 1, 1, 1] b=[0, 1, 1]
+new team red
+red: ["alice", "bob"]
+init x
+init y
+x=18 y=13
+init z
+snap=18 has_z=false counts_x=19 counts_z=8
+nested=[99, 1, 2]
+init u
+init v
+seen=true has_v=true len=2

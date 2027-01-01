@@ -1906,8 +1906,8 @@ const Fun = struct {
         field: struct { obj: *const Place, index: u32 },
         elem: struct { obj: *const Place, index: Val, elem: Type, span: ast.Span, seen: ?Seen },
         entry: struct { obj: *const Place, key: Val, k: Type, v: Type, span: ast.Span },
-        /// `m.entry(key, start)`: the entry is made when the address is taken. Until then `start` is ours.
-        made: struct { obj: *const Place, key: Val, start: Val, k: Type, v: Type },
+        /// `m.entry(key, start)` or `m.entry_with(key, make)`: the entry is made when the address is taken.
+        made: struct { obj: *const Place, key: Val, start: Val, k: Type, v: Type, lazy: bool },
         /// An element of an array. `at` checks the index.
         slot: struct { obj: *const Place, at: []const u8, array: Type },
         cell: []const u8,
@@ -1941,7 +1941,7 @@ const Fun = struct {
                 const m = f.g.s.types.kind(x.obj.ty).map;
                 const k = f.expr(x.key);
                 const own_key = if (x.key.kind == .str) f.owned(m.key, k.code) else f.keep(k);
-                break :blk .{ .made = .{ .obj = obj, .key = own_key, .start = f.keep(f.expr(x.start)), .k = m.key, .v = m.value } };
+                break :blk .{ .made = .{ .obj = obj, .key = own_key, .start = f.keep(f.expr(x.start)), .k = m.key, .v = m.value, .lazy = x.lazy } };
             },
             .cell => |x| .{ .cell = f.expr(x).code },
             else => unreachable,
@@ -1988,9 +1988,32 @@ const Fun = struct {
             },
             .made => |x| {
                 const v = f.address(x.obj, .unit);
+                const kd = f.g.desc(x.k);
+                const vd = f.g.desc(x.v);
+                if (!x.lazy) {
+                    const t = f.temp();
+                    // The map takes `start` over, or drops it.
+                    f.line("{s} *{s} = sq_map_mut_or({s}, &{s}, &{s}, {s}, {s});", .{ f.g.cType(x.v), t, v, x.key.code, f.take(x.start), kd, vd });
+                    return t;
+                }
+                const idx = f.temp();
                 const t = f.temp();
-                // The map takes `start` over, or drops it.
-                f.line("{s} *{s} = sq_map_mut_or({s}, &{s}, &{s}, {s}, {s});", .{ f.g.cType(x.v), t, v, x.key.code, f.take(x.start), f.g.desc(x.k), f.g.desc(x.v) });
+                const vc = f.g.cType(x.v);
+                f.line("int64_t {s} = sq_map_find(*{s}, &{s}, {s});", .{ idx, v, x.key.code, kd });
+                f.line("{s} *{s};", .{ vc, t });
+                f.line("if ({s} >= 0) {{", .{idx});
+                f.line("    sq_map_own({s}, {s}, {s});", .{ v, kd, vd });
+                f.line("    {s} = sq_map_value(*{s}, {s});", .{ t, v, idx });
+                f.line("}} else {{", .{});
+                const val = f.temp();
+                if (x.v == .unit or x.v == .never) {
+                    f.line("    ((void (*)(SqEnv *)){s}.fn)({s}.env);", .{ x.start.code, x.start.code });
+                    f.line("    SqUnit {s} = 0;", .{val});
+                } else {
+                    f.line("    {s} {s} = (({s} (*)(SqEnv *)){s}.fn)({s}.env);", .{ vc, val, f.g.retType(x.v), x.start.code, x.start.code });
+                }
+                f.line("    {s} = sq_map_mut_or({s}, &{s}, &{s}, {s}, {s});", .{ t, v, x.key.code, val, kd, vd });
+                f.line("}}", .{});
                 return t;
             },
             .slot => |x| {
@@ -2095,36 +2118,76 @@ const Fun = struct {
         return size;
     }
 
-    // Only shorten the lifetime of an owned, direct alias with no user resources.
+    // Only shorten the lifetime of an owned, direct alias with no open resources.
     // The whole last statement (including its branches and loop) must finish first.
     // Earlier exits still emit the ordinary frame cleanup. Escapes own their counts.
     const AliasEnd = struct { id: u32, after: usize };
 
-    fn aliasEnd(f: *Fun, block: *const Node, start: usize) ?AliasEnd {
+    /// Records the last statement index where each local is referenced, or -1 if pinned by `defer` or block tail.
+    const LastUses = struct {
+        a: std.mem.Allocator,
+        last: *std.AutoHashMapUnmanaged(u32, i64),
+        at: i64,
+
+        fn mark(u: *LastUses, id: u32) void {
+            const gop = u.last.getOrPut(u.a, id) catch oom();
+            if (!gop.found_existing) {
+                gop.value_ptr.* = u.at;
+            } else if (gop.value_ptr.* != -1) {
+                if (u.at < 0 or u.at > gop.value_ptr.*) gop.value_ptr.* = u.at;
+            }
+        }
+
+        pub fn visit(u: *LastUses, n: *const Node) bool {
+            switch (n.kind) {
+                .local => |id| u.mark(id),
+                .lambda => |b| {
+                    for (b.captures) |k| u.mark(k.outer);
+                    return false;
+                },
+                else => {},
+            }
+            return true;
+        }
+    };
+
+    fn isAliasCandidate(f: *Fun, s: tir.Stmt) bool {
+        if (s != .let_) return false;
+        const l = s.let_;
+        if (l.value.kind != .local) return false;
+        const local = f.body.locals[l.local];
+        if (local.kind != .let_ or !f.g.managed(local.ty)) return false;
+        var seen: std.ArrayList(Type) = .empty;
+        return !f.g.keeps(local.ty, &seen);
+    }
+
+    fn aliasEnds(f: *Fun, block: *const Node) std.AutoHashMapUnmanaged(usize, AliasEnd) {
+        const g = f.g;
         const b = block.kind.block;
-        const l = b.stmts[start].let_;
-        if (l.value.kind != .local) return null;
-        const ty = l.value.ty;
-        if (ty != .str) {
-            const k = f.g.s.types.kind(ty);
-            if (k != .vec or !(k.vec.isInt() or k.vec == .f64)) return null;
+        var out: std.AutoHashMapUnmanaged(usize, AliasEnd) = .empty;
+        const any = for (b.stmts) |s| {
+            if (f.isAliasCandidate(s)) break true;
+        } else false;
+        if (!any) return out;
+        var last: std.AutoHashMapUnmanaged(u32, i64) = .empty;
+        for (b.stmts, 0..) |s, i| {
+            var u: LastUses = .{ .a = g.a, .last = &last, .at = if (s == .defer_) -1 else @intCast(i) };
+            tir.walkStmt(s, &u);
         }
-        var uses: Count = .{ .id = l.local };
-        if (b.value) |v| walk(v, &uses);
-        if (uses.n != 0) return null;
-        var after = start + 1;
-        var one = block.*;
-        one.kind.block.value = null;
-        for (start + 1..b.stmts.len) |i| {
-            one.kind.block.stmts = b.stmts[i..][0..1];
-            uses.n = 0;
-            walk(&one, &uses);
-            if (uses.n == 0) continue;
-            if (b.stmts[i] == .defer_) return null;
-            after = i + 1;
+        if (b.value) |v| {
+            var u: LastUses = .{ .a = g.a, .last = &last, .at = -1 };
+            walk(v, &u);
         }
-        if (after == b.stmts.len and b.value == null) return null;
-        return .{ .id = l.local, .after = after };
+        for (b.stmts, 0..) |s, start| {
+            if (!f.isAliasCandidate(s)) continue;
+            const id = s.let_.local;
+            const at = last.get(id) orelse @as(i64, @intCast(start));
+            if (at < 0) continue;
+            const after: usize = @intCast(at + 1);
+            if (after == b.stmts.len and b.value == null) continue;
+            out.put(g.a, start, .{ .id = id, .after = after }) catch oom();
+        }
+        return out;
     }
 
     fn finishAliases(f: *Fun, pending: *std.ArrayList(AliasEnd), done: usize) void {
@@ -2145,14 +2208,15 @@ const Fun = struct {
         const g = f.g;
         const stmts = block.kind.block.stmts;
         var streams: std.AutoHashMapUnmanaged(usize, []const u8) = .empty;
+        const ends = f.aliasEnds(block);
         var pending: std.ArrayList(AliasEnd) = .empty;
         var until: usize = 0;
         outer: for (stmts, 0..) |s, i| {
             if (i < until) continue;
             f.finishAliases(&pending, i);
-            if (s == .let_) if (f.aliasEnd(block, i)) |end| {
+            if (ends.get(i)) |end| {
                 pending.append(g.a, end) catch oom();
-            };
+            }
             until = i + f.wordRun(stmts[i..]);
             if (until > i) continue;
             if (s == .let_) if (g.pieces(s.let_.value)) |next| {

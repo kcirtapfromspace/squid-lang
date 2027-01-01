@@ -81,8 +81,8 @@ pub const Node = struct {
         field: struct { obj: *const Node, index: u32 },
         /// An element of a `Vec`, or the value of a key that must be in a `HashMap`.
         index: struct { obj: *const Node, index: *const Node },
-        /// `m.entry(key, start)` where it is changed: as `index`, but a missing key gets `start` first.
-        entry: struct { obj: *const Node, key: *const Node, start: *const Node },
+        /// `m.entry(key, start)` or `m.entry_with(key, make)` where it is changed: as `index`, but a missing key gets its value first.
+        entry: struct { obj: *const Node, key: *const Node, start: *const Node, lazy: bool = false },
         /// What a `Mutex` guards. Only `std/task` can write this.
         cell: *const Node,
         call: struct { inst: u32, args: []const Arg },

@@ -1182,17 +1182,19 @@ const Ctx = struct {
         }
     }
 
-    /// The type of the map in `m.entry(key, start)`, the one call that is a place: `m[key]` that makes the entry when
-    /// the key is missing.
+    /// The type of the map in `m.entry(key, start)` or `m.entry_with(key, make)`, the calls that are places:
+    /// `m[key]` that makes the entry when the key is missing.
     fn entryMap(c: *Ctx, e: *const ast.Expr) ?Type {
         if (e.kind != .call or e.kind.call.callee.kind != .field) return null;
         const f = e.kind.call.callee.kind.field;
-        if (!std.mem.eql(u8, f.name.text, "entry") or c.path(f.obj) != null) return null;
+        const lazy = std.mem.eql(u8, f.name.text, "entry_with");
+        if ((!lazy and !std.mem.eql(u8, f.name.text, "entry")) or c.path(f.obj) != null) return null;
         const ty = c.placeType(f.obj) orelse return null;
         if (c.s.types.kind(ty) != .map or c.askedTrait(ty, f.name)) return null;
         // A method of that name which a trait gave the map is a call like any other.
         const m = c.traitMethod(ty, f.name) orelse c.ownEntry(ty, f.name) orelse c.method(ty, f.name.text) orelse return null;
-        return if (m == .fn_ and m.fn_ == c.s.core_methods.get("HashMap.entry").?) ty else null;
+        const id = c.s.core_methods.get(if (lazy) "HashMap.entry_with" else "HashMap.entry").?;
+        return if (m == .fn_ and m.fn_ == id) ty else null;
     }
 
     fn place(c: *Ctx, e: *const ast.Expr) *const Node {
@@ -1241,13 +1243,14 @@ const Ctx = struct {
             },
             .call => |k| {
                 const map = c.entryMap(e) orelse return c.fail("MUT_NOT_A_PLACE", e.span, "only a variable, a field or an element can be changed", .{});
-                const id = s.core_methods.get("HashMap.entry").?;
-                // The call as it was checked: of this map, and of `entry` where the node says of what (generic code
-                // by itself does not).
+                const lazy = std.mem.eql(u8, k.callee.kind.field.name.text, "entry_with");
+                const id = s.core_methods.get(if (lazy) "HashMap.entry_with" else "HashMap.entry").?;
+                // The call as it was checked: of this map, and of `entry` / `entry_with` where the node says of what
+                // (generic code by itself does not).
                 if (checked) |n| if (n.kind == .call and n.kind.call.args.len == 3 and n.kind.call.args[0].node.ty == map and n.ty == s.types.kind(map).map.value) {
                     const made = n.kind.call;
                     if (made.inst == 0 or s.insts.items[made.inst].fn_ == id)
-                        return c.node(n.ty, e.span, .{ .entry = .{ .obj = made.args[0].node, .key = made.args[1].node, .start = made.args[2].node } });
+                        return c.node(n.ty, e.span, .{ .entry = .{ .obj = made.args[0].node, .key = made.args[1].node, .start = made.args[2].node, .lazy = lazy } });
                 };
                 const name = k.callee.kind.field.name;
                 const obj = c.place(k.callee.kind.field.obj);
@@ -1262,7 +1265,7 @@ const Ctx = struct {
                 if (k.types.len != 0) _ = c.given.pop();
                 if (n.kind != .call) return n;
                 const args = n.kind.call.args;
-                return c.node(n.ty, e.span, .{ .entry = .{ .obj = args[0].node, .key = args[1].node, .start = args[2].node } });
+                return c.node(n.ty, e.span, .{ .entry = .{ .obj = args[0].node, .key = args[1].node, .start = args[2].node, .lazy = lazy } });
             },
             else => return c.fail("MUT_NOT_A_PLACE", e.span, "only a variable, a field or an element can be changed", .{}),
         }
