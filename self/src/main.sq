@@ -751,18 +751,21 @@ fn App.cmd_guide(self) !alloc !io !proc {
     stdout(found.join("\n"), "BrokenPipe")
 }
 
+/// Also a link that leads nowhere: writing would follow it out of the folder.
+fn is_there(file: str) !alloc !fs -> bool { fs.exists(file) || fs.read_link(file).is_ok() }
+
 /// What somebody has put into the folder before stays.
 fn put(file: str, text: str) !alloc !fs !io !proc {
-    if !fs.exists(file) { ensure(fs.write_text(file, text)) }
+    if !is_there(file) { ensure(fs.write_text(file, text)) }
 }
 
 fn App.cmd_new(self) !alloc !fs !io !proc {
     let .some(dir) = self.paths.first() else { fatal("name the project: `squidc new NAME`") }
     let name = path.name(dir)
-    if name == "." || name == ".." { fatal("a project needs a name; the folder may be there: `squidc new NAME`, from outside of it") }
+    if name == "" || name == "." || name == ".." { fatal("a project needs a name; the folder may be there: `squidc new NAME`, from outside of it") }
     for file in ["squid.toml", "src/main.sq"] {
         let there = path.join(dir, file)
-        if fs.exists(there) { fatal("${there} is already there") }
+        if is_there(there) { fatal("${there} is already there") }
     }
     make_dir(path.join(dir, "src"))
     ensure(fs.write_text(path.join(dir, "squid.toml"), "[package]\nname = \"${name}\"\nversion = \"0.1.0\"\n"))

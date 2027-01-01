@@ -20719,3 +20719,14 @@ Left for now: `std/csv` gives all or nothing. Whoever wants the good records of 
 3. **Two answers.** Where something ran on in the background, a model answers twice, and the cost of the second answer was lost.
 
 What the tasks' solutions in Squid had turned up was changed after the round, not before: Round 38.
+
+**Codex reviewed** the guarantee, the repairs and the trial (fifteen findings, all taken, three of them in part). The worst:
+
+- **The guarantee believed too much.** It took a proof with no faults in it, a record with one case instead of 3,570, records of another run, and a release of which the ARM files had never been tried. Now every file needs its record or a reason in `claims.toml`, every planted fault an answer, and the numbers are counted there and not copied.
+  `claims/guarantee_test.py` hands it nineteen sets of evidence, seventeen of them bad. Every change now looks whether all faults can still be planted, which would otherwise have shown on the day of a release.
+- **The trial was not walled.** One run could have read the program of another. None did; the commands of all 60 say so. The runs have random names now, cannot list or read each other in the shell, and what the models said lies where they cannot read it. A round writes down first what it is, and refuses to go on as something else.
+- **Our advice about SQLite was wrong.** `BEGIN IMMEDIATE` by hand gives up the lock that `db.transaction` holds between threads, and stays open after an early `?`. So there is `db.write_transaction`: it takes the turn to write before the closure begins.
+- `squidc new` wrote through a link that led nowhere, out of the folder, and took an empty name. Medians were the eleventh of twenty. Both repaired.
+
+In part: the age of a claim is still a line that we keep by hand, and the text says so now. `squidc new` still goes through a folder `src` that is a link, as whoever made it will want that. And the workflow keeps a permission that the signing action asks for in its manual.
+

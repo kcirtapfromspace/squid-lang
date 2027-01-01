@@ -3,6 +3,7 @@
 
     claims/claims.py try [NAME...]     the check of a claim, with $SQUIDC or the compiler in zig-out
     claims/claims.py proof [NAME...]   the same check against compilers with planted faults: how many does it find?
+    claims/claims.py plan              can every fault still be planted?
     claims/claims.py label             what the records say
     claims/claims.py guarantee DIST RECORDS      GUARANTEE.json for the files of a release: what was tried on them, and what is missing.
                                        It is refused when a claim does not hold for one of them. With --release, the proofs have to be there.
@@ -73,8 +74,7 @@ def planted(fault, base):
 def keep(name, kind, squidc, result, start):
     entry = CLAIMS[name]
     record = {"claim": name, "kind": kind, "says": entry["says"], "under": entry["under"], "started": start.isoformat(timespec="seconds"), "seconds": round((datetime.datetime.now(datetime.UTC) - start).total_seconds()),
-              "commit": subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip(),
-              "changed": bool(subprocess.run(["git", "status", "--porcelain", "--", "compiler", "self", "tests", "claims/checks", "claims/claims.py", "claims/planted.py"], cwd=ROOT, capture_output=True, text=True).stdout),
+              "commit": git("rev-parse", "HEAD"), "changed": bool(git("status", "--porcelain")),
               "squidc": hashlib.sha256(squidc.read_bytes()).hexdigest(), "version": subprocess.run([squidc, "version"], capture_output=True, text=True).stdout.strip(),
               "system": SYSTEM, "machine": f"{platform.machine()} {platform.release()}", "run": os.environ.get("GITHUB_RUN_ID", ""), **result}
     folder = HERE / "records" / name
@@ -97,49 +97,76 @@ def label():
             if here: print(f"{name:10}{system:9}{since or 'does not hold':14}{len(tries):>6}  {(tries or here)[-1]['started'][:16].replace('T', ' '):18}{proof[-1]['proof'] if proof else '-':>8}   {broke or ''}")
 
 
+def git(*args): return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True, check=True).stdout.strip()
+
+
+def target(record):
+    """The name that a released file has for the machine on which something was tried."""
+    machine = record["machine"].split()[0]
+    return f"squidc-{ {'arm64': 'aarch64', 'AMD64': 'x86_64'}.get(machine, machine)}-{record['system']}.tar.gz"
+
+
 def guarantee(dist, folder, release):
-    """Nothing in here is asserted without a record of this very commit, and for a check that was tried, of this very file."""
+    """Nothing in here is asserted without a record of this very commit and run, and for a check that was tried, of this very file."""
     sha = lambda data: hashlib.sha256(data).hexdigest()
-    files, binaries = {}, {}
+    files, binaries, wrong = {}, {}, []
     for p in sorted(dist.iterdir()):
         if p.name == "GUARANTEE.json": continue
         files[p.name] = {"sha256": sha(p.read_bytes())}
         if p.name.startswith("squidc-") and p.name.endswith(".tar.gz"):
             with tarfile.open(p) as t: inner = sha(t.extractfile("squidc").read())
             files[p.name] |= {"squidc": inner}
+            if inner in binaries: wrong.append(f"{p.name} and {binaries[inner]} are the same")
             binaries[inner] = p.name
-    records = [json.loads(p.read_text()) for p in sorted(folder.rglob("*.json"))]
-    commit, wrong = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip(), []
-    for r in records:
-        if r["commit"] != commit or r["changed"]: wrong.append(f"{r['claim']}: a record of {r['commit'][:7]}{' with changes' if r['changed'] else ''}, and this is {commit[:7]}")
     if not binaries: wrong.append(f"no compilers in {dist}")
-    claims = []
+    commit, run, claims = git("rev-parse", "HEAD"), os.environ.get("GITHUB_RUN_ID", ""), []
+    records = [json.loads(p.read_text()) for p in sorted(folder.rglob("*.json"))]
+    for r in records:
+        entry, who = TRIED.get(r["claim"]), f"{r['claim']}, {r['kind']} on {r['machine']}"
+        if not entry: wrong.append(f"{who}: there is no such claim")
+        elif (r["says"], r["under"]) != (entry["says"], entry["under"]): wrong.append(f"{who}: a record of another sentence")
+        if r["commit"] != commit or r["changed"]: wrong.append(f"{who}: a record of {r['commit'][:7]}{' with changes' if r['changed'] else ''}, and this is {commit[:7]}")
+        if r["run"] != run: wrong.append(f"{who}: a record of the run {r['run'] or 'here'}, and this is {run or 'here'}")
     for name, entry in TRIED.items():
-        tries = [r for r in records if r["claim"] == name and r["kind"] == "try"]
-        if (entry["says"], entry["under"]) != tuple((tries or [entry])[0][k] for k in ("says", "under")): wrong.append(f"{name}: a record of another sentence")
-        tried_on = []
-        for r in tries:
-            if r["squidc"] not in binaries: wrong.append(f"{name}: tried on a compiler that is not released")
-            elif r["verdict"] != "held": wrong.append(f"{name}: {r['verdict']} with {binaries[r['squidc']]} on {r['machine']}")
-            tried_on.append({"file": binaries.get(r["squidc"]), "system": r["system"], "machine": r["machine"], "at": r["started"], "verdict": r["verdict"], "cases": r["held"], "asked": r["asked"]})
-        for system in entry["on"]:
-            if not any(t["system"] == system for t in tried_on): wrong.append(f"{name}: not tried on {system}")
-        proofs = [{"system": r["system"], "found": r["proof"], "blind": "{}/{}".format(*(sum(f["fault"].startswith("blind") and f["verdict"] in v for f in r["faults"]) for v in (("broken",), ("broken", "held")))),
-                   "missed": [f["fault"] for f in r["faults"] if f["verdict"] == "held"]} for r in records if r["claim"] == name and r["kind"] == "proof"]
-        if release and not proofs: wrong.append(f"{name}: no proof")
+        tried_on, proofs = [], []
+        for r in (r for r in records if r["claim"] == name and r["kind"] == "try"):
+            file, least = binaries.get(r["squidc"]), entry["cases"][r["system"]]
+            if not file: wrong.append(f"{name}: tried on a compiler that is not released, on {r['machine']}")
+            elif file != target(r): wrong.append(f"{name}: {file} tried on {r['machine']}, which is {target(r)}")
+            if r["verdict"] != "held" or r["held"] < least or r["not"]: wrong.append(f"{name}: {r['verdict']} in {r['held']} cases of at least {least} on {r['machine']}")
+            tried_on.append({"file": file, "system": r["system"], "machine": r["machine"], "at": r["started"], "verdict": r["verdict"], "cases": r["held"], "asked": least})
+        # Every file has to be tried, or there is a reason in claims.toml.
+        left = {file: entry.get("except", {}).get(file) for file in sorted(set(binaries.values()) - {t["file"] for t in tried_on})}
+        wrong += [f"{name}: not tried on {file}" for file, reason in left.items() if not reason]
+        wrong += [f"{name}: not tried on {system}" for system in entry["on"] if not any(t["system"] == system for t in tried_on)]
+        for r in (r for r in records if r["claim"] == name and r["kind"] == "proof"):
+            # Every fault that is planned for this system, and each with an answer. The numbers are counted here.
+            planned = sorted(what for claim, what, systems, _ in FAULTS if claim == name and r["system"] in systems)
+            if sorted(f["fault"] for f in r["faults"]) != planned: wrong.append(f"{name}: the proof on {r['system']} has other faults than those planned")
+            wrong += [f"{name}: {f['verdict']} on {r['system']}: {f['fault']}" for f in r["faults"] if f["verdict"] not in ("broken", "held")]
+            count = lambda faults: f"{sum(f['verdict'] == 'broken' for f in faults)}/{len(faults)}"
+            proofs.append({"system": r["system"], "at": r["started"], "found": count(r["faults"]), "blind": count([f for f in r["faults"] if f["fault"].startswith("blind")]), "missed": [f["fault"] for f in r["faults"] if f["verdict"] == "held"]})
+        if release: wrong += [f"{name}: no proof on {system}" for system in entry["on"] if not any(p["system"] == system for p in proofs)]
         if any(b[:10] > entry["since"] for b in entry.get("broke", [])): wrong.append(f"{name}: it broke after the day from which its age counts")
-        claims.append({"claim": name, **{k: entry[k] for k in ("says", "under", "refuted", "way", "every", "since")}, "broke": entry.get("broke", []), "tried": tried_on, "proof": proofs,
-                       "not tried on": sorted(set(binaries.values()) - {t["file"] for t in tried_on})})
+        claims.append({"claim": name, **{k: entry[k] for k in ("says", "under", "refuted", "way", "every", "since")}, "broke": entry.get("broke", []), "tried": tried_on, "proof": proofs, "not tried on": left})
     if wrong: sys.exit("no guarantee:\n  " + "\n  ".join(wrong))
     version = re.search(r'^pub const version = "(.*)"', (ROOT / "compiler/main.zig").read_text(), re.M)[1]
     print(json.dumps({"what": "These files passed these checks under these conditions, and here is what broke, what the checks miss and what is not checked. claims/README.md says what it means. The licence still says: no warranty.",
-                      "version": version, "commit": commit, "run": os.environ.get("GITHUB_RUN_ID", ""), "made": datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"), "files": files, "claims": claims,
+                      "since": "`since` is the day from which a claim counts its age. It is kept by hand in claims/claims.toml, and set back when a claim breaks.",
+                      "version": version, "commit": commit, "run": run, "made": datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"), "files": files, "claims": claims,
                       "said elsewhere, and not guaranteed": [{"says": v["says"], "waits": v["waits"], "broke": v.get("broke", [])} for v in CLAIMS.values() if "waits" in v]}, indent=1, ensure_ascii=False))
+
+
+def plan():
+    """Can every fault still be planted? It takes no compiler, so that a change finds out at once, and not the day of a release."""
+    gone = [f"{name}, {what}: {file} has it {n} times" for name, what, _, changes in FAULTS for file, old, _ in changes if (n := (ROOT / file).read_text().count(old)) != 1]
+    sys.exit("\n".join(gone) or print(f"all {len(FAULTS)} faults can be planted"))
 
 
 def main():
     what, args = (sys.argv[1:2] or [""])[0], [x for x in sys.argv[2:] if x not in ("--record", "--release")]
     if what == "label": return label()
+    if what == "plan": return plan()
     if what == "guarantee" and len(args) == 2: return guarantee(Path(args[0]), Path(args[1]), "--release" in sys.argv)
     if what not in ("try", "proof") or any(x not in TRIED for x in args): sys.exit(__doc__ + f"\nClaims with a check: {', '.join(TRIED)}")
     squidc, worst = find_squidc(), 0
