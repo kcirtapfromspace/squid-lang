@@ -1,5 +1,5 @@
 // Split builds must keep the element size known at each typed write.
-// From Calamari 1fece23. Run with python3 bench/calamari/run.py.
+// Run with python3 bench/split_loops/run.py.
 import "./more"
 
 fn main() !alloc !io {

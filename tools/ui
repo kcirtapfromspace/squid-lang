@@ -13,10 +13,9 @@ if [ "${1:-}" = compare ]; then
     fi
 fi
 cd "$base/ui"
-compiler=${SQUIDC:-"$base/.tools/wt/browser/zig-out/bin/squidc"}
+compiler=${SQUIDC:-"$base/zig-out/bin/squidc"}
 case "${1:-help}" in
     test)
-        if [ -z "${SQUIDC:-}" ]; then compiler="$base/zig-out/bin/squidc"; fi
         for module in kit theme tabs; do
             "$compiler" test "src/$module.sq" --samples "${2:-1000}"
         done
@@ -26,20 +25,9 @@ case "${1:-help}" in
     *) echo "usage: tools/ui {gallery|build|test [samples]|audit|report [--live]|accessibility|live|inspect [--library] [--dark] [--narrow|--wide]|snapshot|compare DIR|bench}"; exit 2 ;;
 esac
 if [ "$(uname -s)" != Darwin ]; then echo "AppKit needs macOS. Use tools/ui test for portable checks." >&2; exit 1; fi
-# v1 lacks the Objective-C FFI. Build the pinned compiler without switching branches.
-if [ ! -x "$compiler" ] && [ -z "${SQUIDC:-}" ]; then
-    rev=bdf38321e8484efd61b89ee47085a981b4e7b8c1
-    tree="$out/$rev"
-    compiler="$tree/zig-out/bin/squidc"
-    if [ ! -x "$compiler" ]; then
-        if ! git cat-file -e "$rev^{commit}" 2>/dev/null; then
-            echo "Fetch origin/browser-needs or set SQUIDC to a compiler with AppKit FFI support." >&2
-            exit 1
-        fi
-        mkdir -p "$tree"
-        git archive "$rev" | tar -xf - -C "$tree"
-        (cd "$tree" && PATH="$base/.tools/zig:$PATH" zig build)
-    fi
+if [ ! -x "$compiler" ]; then
+    echo "Compiler not found at $compiler. Build with zig build or set SQUIDC." >&2
+    exit 1
 fi
 bin="$out/gallery"
 "$compiler" build gallery --unconfined -o "$bin"

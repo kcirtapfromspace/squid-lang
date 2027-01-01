@@ -30,5 +30,5 @@ def groups(source):
 if __name__ == "__main__":
     # The binding of an alias must separate the two pairs of stores.
     assert groups("tests/run/bytes_adjacent.sq") == [(0, 2), (0, 2), (1, 2), (1, 3), (2, 0), (2, 0)]
-    assert groups("bench/calamari/look.sq") == [(4, 0), (4, 4)]
+    assert groups("bench/split_loops/look.sq") == [(4, 0), (4, 4)]
     print("both emitters agree on groups and ownership checks")
