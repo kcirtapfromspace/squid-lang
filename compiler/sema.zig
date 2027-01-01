@@ -153,6 +153,9 @@ pub const Sema = struct {
     noted: usize = 0,
     /// Where the name of a trait's method stands in generic code, and where the trait has it. See `spot`.
     by_trait: std.AutoHashMapUnmanaged(u64, u64) = .empty,
+    /// Where `entry` is called on a map, and what that was when it was first checked: a trait's method of the
+    /// program, or 0 for the map's own. See `ownEntry` in the checker.
+    own_entry: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     /// There was a mistake in one of them.
     bad_constants: bool = false,
     /// Constants without a value that something takes as a length.

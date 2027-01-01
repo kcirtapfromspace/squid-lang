@@ -47,6 +47,18 @@ fn swap(mut a: i64, mut b: i64) {
 
 fn bump<K: Hash>(mut m: HashMap(K, i64), k: K) !alloc { m.entry(k, 0) += 1 }
 
+fn gather<K: Hash, V>(mut m: HashMap(K, Vec(V)), k: K, v: V) !alloc -> i64 {
+    m.entry(k, []).push(v)
+    swap_last(mut m.entry(k, []), v)
+    m.entry(k, []).len()
+}
+
+fn swap_last<V>(mut xs: Vec(V), v: V) !alloc {
+    let _ = xs.pop()
+    xs.push(v)
+    xs.push(v)
+}
+
 fn Book.note(mut self, word: str, shelf: i64) !alloc {
     self.counts.entry(word, 0) += 1
     while self.shelves.len() <= shelf { self.shelves.push(HashMap.new()) }
@@ -215,6 +227,8 @@ fn main() !io !alloc {
     for i in 0..10 { bump(mut ids, i * i % 7) }
     bump(mut counts, "a")
     print("${ids} ${counts["a"]}")
+    let groups: HashMap(bool, Vec(str)) = HashMap.new()
+    print("${gather(mut groups, true, "yes")} ${gather(mut groups, false, "no")} ${gather(mut groups, true, "aye")} ${groups}")
 
     // It leaves before the entry is made: then there is none.
     let kept: HashMap(str, Vec(i64)) = HashMap.new()

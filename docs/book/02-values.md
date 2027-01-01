@@ -131,9 +131,12 @@ ERROR: 2 [2, 5]
 INFO: 1 [4]
 ```
 
-`start` is worked out whether the key is there or not. Read as a value, `m.entry(k, start)` gives a copy of what
-is there and still makes the entry, so the map must be one that you may change. To look without changing the map,
-write `m.get(k) ?? start`.
+`start` is worked out whether the key is there or not. `0`, `[]` and a struct of numbers cost nothing. A list with
+something in it or text that is put together is made and thrown away each time the key is there; where that is nearly
+always, ask first: `if !m.contains(k) { m[k] = [first] }`.
+
+Read as a value, `m.entry(k, start)` gives a copy of what is there and still makes the entry, so the map must be one
+that you may change. To look without changing the map, write `m.get(k) ?? start`.
 
 ## Copies and why there are no references
 

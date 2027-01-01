@@ -1178,6 +1178,12 @@ const Ctx = struct {
     }
 
     fn place(c: *Ctx, e: *const ast.Expr) *const Node {
+        return c.placeAs(e, null);
+    }
+
+    /// `checked` is what checking `e` as a value has just given, where that was done: the receiver of a method that
+    /// changes it. A call of `entry` in it is not checked a second time.
+    fn placeAs(c: *Ctx, e: *const ast.Expr, checked: ?*const Node) *const Node {
         const s = c.s;
         switch (e.kind) {
             .ident => |name| {
@@ -1206,17 +1212,21 @@ const Ctx = struct {
                     const obj = c.expr(f.obj, .hole);
                     if (s.adtOf(obj.ty)) |a| if (std.mem.eql(u8, s.adts.items[a.id].name, "Mutex")) return c.fieldOf(obj, f.name, e.span);
                 }
-                const obj = c.place(f.obj);
+                const obj = c.placeAs(f.obj, if (checked) |n| (if (n.kind == .field) n.kind.field.obj else null) else null);
                 return c.fieldOf(obj, f.name, e.span);
             },
             .index => |x| {
-                const obj = c.place(x.obj);
+                const obj = c.placeAs(x.obj, if (checked) |n| (if (n.kind == .index) n.kind.index.obj else null) else null);
                 if (obj.ty == .str) return c.fail("MUT_STR", e.span, "a `str` cannot be changed in place; build a new one", .{});
                 if (s.types.kind(obj.ty) != .array) c.alloc(e.span, "writing into a `Vec` or `HashMap`, which copies it when it is shared");
                 return c.indexOf(obj, x.index, e.span);
             },
             .call => |k| {
                 if (c.entryMap(e) == null) return c.fail("MUT_NOT_A_PLACE", e.span, "only a variable, a field or an element can be changed", .{});
+                if (checked) |n| if (n.kind == .call and n.kind.call.args.len == 3) {
+                    const made = n.kind.call.args;
+                    return c.node(n.ty, e.span, .{ .entry = .{ .obj = made[0].node, .key = made[1].node, .start = made[2].node } });
+                };
                 const name = k.callee.kind.field.name;
                 const obj = c.place(k.callee.kind.field.obj);
                 const id = s.core_methods.get("HashMap.entry").?;
@@ -2210,19 +2220,19 @@ const Ctx = struct {
     }
 
     /// Maps got `entry` after 0.2.1. A map that a trait of the program gave a method of that name still means that one.
-    /// It is written down like what generic code asks of a trait: in one use of a generic function a map may be of
-    /// such a type where the function by itself means the map's own `entry`, and that is what the use gets.
+    /// What a call means is settled where it is first checked, and that is a function or the default of a field by
+    /// itself: one use of it may have such a map where the code by itself means the map's own `entry`.
     fn ownEntry(c: *Ctx, ty: Type, name: ast.Name) ?Method {
         const s = c.s;
-        // The default of a field is checked anew wherever it is used, so nothing is written down for it.
-        const once = s.open_defaults.items.len == 0;
-        if (s.types.kind(ty) != .map or !std.mem.eql(u8, name.text, "entry") or (once and c.isInstance())) return null;
-        for (s.impls.items) |im| if (im.target == ty) for (s.traits.items[im.trait].methods, im.methods) |m, id| {
-            if (id == 0 or !std.mem.eql(u8, m.name, "entry")) continue;
-            if (once) s.by_trait.put(s.arena, Sema.spot(name.span), Sema.spot(m.decl.name.span)) catch @panic("out of memory");
-            return .{ .fn_ = id };
+        if (s.types.kind(ty) != .map or !std.mem.eql(u8, name.text, "entry")) return null;
+        const at = s.own_entry.getOrPut(s.arena, Sema.spot(name.span)) catch @panic("out of memory");
+        if (!at.found_existing) at.value_ptr.* = found: {
+            for (s.impls.items) |im| if (im.target == ty) for (s.traits.items[im.trait].methods, im.methods) |m, id| {
+                if (id != 0 and std.mem.eql(u8, m.name, "entry")) break :found id;
+            };
+            break :found 0;
         };
-        return null;
+        return if (at.value_ptr.* == 0) null else .{ .fn_ = at.value_ptr.* };
     }
 
     /// What generic code asks of a trait is what the trait has, also where the type has a method of that name by itself.
@@ -2281,11 +2291,9 @@ const Ctx = struct {
                 if (info.params[0].is_mut) {
                     const o = obj_ast orelse return c.bad(span);
                     switch (o.kind) {
-                        .ident, .field, .index => receiver = c.place(o),
-                        // `m.entry(k, start)` is checked already, as the call that it is.
-                        else => if (c.entryMap(o) != null and obj.kind == .call and s.insts.items[obj.kind.call.inst].fn_ == s.core_methods.get("HashMap.entry").?) {
-                            const made = obj.kind.call.args;
-                            receiver = c.node(obj.ty, o.span, .{ .entry = .{ .obj = made[0].node, .key = made[1].node, .start = made[2].node } });
+                        .ident, .field, .index => receiver = c.placeAs(o, obj),
+                        else => if (c.entryMap(o) != null) {
+                            receiver = c.placeAs(o, obj);
                         } else return c.fail("MUT_NOT_A_PLACE", o.span, "`{s}` changes its receiver, but this value would be thrown away; give it a name with `let` first", .{name.text}),
                     }
                     if (receiver.ty == .err) {

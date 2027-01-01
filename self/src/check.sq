@@ -1230,7 +1230,11 @@ fn Ctx.entry_map(mut self, e: tree.Expr) !alloc -> Option(i64) {
     if let .some(.func(id)) = m && id == self.s.core_methods["HashMap.entry"] { .some(ty) } else { .none }
 }
 
-fn Ctx.place(mut self, e: tree.Expr) !alloc !panic -> tir.Node {
+fn Ctx.place(mut self, e: tree.Expr) !alloc !panic -> tir.Node { self.place_as(e, .none) }
+
+/// `checked` is what checking `e` as a value has just given, where that was done: the receiver of a method that
+/// changes it. A call of `entry` in it is not checked a second time.
+fn Ctx.place_as(mut self, e: tree.Expr, checked: Option(tir.Node)) !alloc !panic -> tir.Node {
     match e.kind {
         .ident(name) => {
             let .some(id) = self.lookup(name) else {
@@ -1260,17 +1264,20 @@ fn Ctx.place(mut self, e: tree.Expr) !alloc !panic -> tir.Node {
                 let obj = self.expr(o, HOLE)
                 if let .some(a) = self.s.adt_of(obj.ty) && self.s.adts[a.id].name == "Mutex" { return self.field_of(obj, name, e.span) }
             }
-            let obj = self.place(o)
+            let inner: Option(tir.Node) = if let .some(n) = checked && let .field(x, _) = n.kind { .some(x) } else { .none }
+            let obj = self.place_as(o, inner)
             self.field_of(obj, name, e.span)
         }
         .index(o, i) => {
-            let obj = self.place(o)
+            let inner: Option(tir.Node) = if let .some(n) = checked && let .index(x, _) = n.kind { .some(x) } else { .none }
+            let obj = self.place_as(o, inner)
             if obj.ty == STR { return self.fail("MUT_STR", e.span, "a `str` cannot be changed in place; build a new one") }
             if let .array(_, _) = self.s.types.kind(obj.ty) {} else { self.alloc(e.span, "writing into a `Vec` or `HashMap`, which copies it when it is shared") }
             self.index_of(obj, i, e.span)
         }
         .call(callee, args, tys) => {
             if self.entry_map(e).is_none() { return self.fail("MUT_NOT_A_PLACE", e.span, "only a variable, a field or an element can be changed") }
+            if let .some(n) = checked && let .call(_, made) = n.kind && made.len() == 3 { return node(n.ty, e.span, .entry(made[0].node, made[1].node, made[2].node)) }
             let .field(map, name) = callee.kind else { return bad(e.span) }
             let obj = self.place(map)
             let id = self.s.core_methods["HashMap.entry"]
@@ -2250,22 +2257,23 @@ fn Ctx.method(self, ty: i64, name: str) !alloc -> Option(Method) {
 }
 
 /// Maps got `entry` after 0.2.1. A map that a trait of the program gave a method of that name still means that one.
-/// It is written down like what generic code asks of a trait: in one use of a generic function a map may be of
-/// such a type where the function by itself means the map's own `entry`, and that is what the use gets.
+/// What a call means is settled where it is first checked, and that is a function or the default of a field by
+/// itself: one use of it may have such a map where the code by itself means the map's own `entry`.
 fn Ctx.own_entry(mut self, ty: i64, name: tree.Name) !alloc -> Option(Method) {
-    // The default of a field is checked anew wherever it is used, so nothing is written down for it.
-    let once = self.s.open_defaults.is_empty()
     let is_map = match self.s.types.kind(ty) { .map(_, _) => true, _ => false }
-    if !is_map || name.text != "entry" || (once && self.is_instance()) { return .none }
+    if !is_map || name.text != "entry" { return .none }
+    let at = sema.spot(name.span)
+    if !self.s.own_entry.contains(at) { self.s.own_entry[at] = self.entry_by_trait(ty) }
+    let id = self.s.own_entry[at]
+    if id == 0 { .none } else { .some(.func(id)) }
+}
+
+fn Ctx.entry_by_trait(self, ty: i64) -> i64 {
     for im in self.s.impls {
         if im.target != ty { continue }
-        for i, m in self.s.traits[im.of].methods {
-            if im.methods[i] == 0 || m.name != "entry" { continue }
-            if once { self.s.by_trait[sema.spot(name.span)] = sema.spot(m.decl.name.span) }
-            return .some(.func(im.methods[i]))
-        }
+        for i, m in self.s.traits[im.of].methods { if im.methods[i] != 0 && m.name == "entry" { return im.methods[i] } }
     }
-    .none
+    0
 }
 
 /// What generic code asks of a trait is what the trait has, also where the type has a method of that name by itself.
@@ -2327,17 +2335,12 @@ fn Ctx.method_call(mut self, obj: tir.Node, from: Option(tree.Expr), name: tree.
             if !self.s.fns[id].is_pub && self.s.fns[id].module != self.module { self.private(name, self.s.fns[id].module) }
             if !self.s.fns[id].params[0].is_mut { return self.call_fn(id, .some(obj), args, want, name.span, span) }
             let .some(o) = from else { return bad(span) }
-            let plain = match o.kind {
+            let is_place = match o.kind {
                 .ident(_) | .field(_, _) | .index(_, _) => true
-                _ => false
+                _ => self.entry_map(o).is_some()
             }
-            let receiver = obj
-            if plain { receiver = self.place(o) } else if self.entry_map(o).is_some() && let .call(inst, made) = obj.kind && self.s.insts[inst].func == self.s.core_methods["HashMap.entry"] {
-                // `m.entry(k, start)` is checked already, as the call that it is.
-                receiver = node(obj.ty, o.span, .entry(made[0].node, made[1].node, made[2].node))
-            } else {
-                return self.fail("MUT_NOT_A_PLACE", o.span, "`${name.text}` changes its receiver, but this value would be thrown away; give it a name with `let` first")
-            }
+            if !is_place { return self.fail("MUT_NOT_A_PLACE", o.span, "`${name.text}` changes its receiver, but this value would be thrown away; give it a name with `let` first") }
+            let receiver = self.place_as(o, .some(obj))
             if receiver.ty == ERR {
                 self.look_at(args, HOLE)
                 return receiver

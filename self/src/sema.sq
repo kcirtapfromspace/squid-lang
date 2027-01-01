@@ -163,6 +163,9 @@ pub struct Sema {
     noted: i64 = 0
     /// Where the name of a trait's method stands in generic code, and where the trait has it. See `spot`.
     by_trait: HashMap(i64, i64) = HashMap.new()
+    /// Where `entry` is called on a map, and what that was when it was first checked: a trait's method of the
+    /// program, or 0 for the map's own. See `own_entry` in the checker.
+    own_entry: HashMap(i64, i64) = HashMap.new()
     sizes: HashMap(i64, Size) = HashMap.new()
     /// There was a mistake in one of them.
     bad_constants: bool = false
