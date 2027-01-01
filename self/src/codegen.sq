@@ -2657,6 +2657,22 @@ fn Fun.finish_aliases(mut self, mut g: Gen, mut pending: Vec(AliasEnd), done: i6
     }
 }
 
+// The only write consumes the current element after its last read. No
+// future element can change, so the iterator needs no owning snapshot.
+fn replaces_current(mut g: Gen, iter: tir.Node, first: Option(i64), body: tir.Node) !alloc !panic -> bool {
+    let .some(id) = first else { return false }
+    let .local(xs) = iter.kind else { return false }
+    let .block(stmts, tail) = body.kind else { return false }
+    if tail.is_some() || stmts.len() != 1 { return false }
+    let .assign(target, .none, value, _) = stmts[0] else { return false }
+    let .index(obj, index) = target.kind else { return false }
+    let .local(base) = obj.kind else { return false }
+    let .local(at) = index.kind else { return false }
+    if base != xs || at != id { return false }
+    let .vec(e) = g.s.types.kind(iter.ty) else { return false }
+    !g.managed(e) && count_uses(value, xs) == 0
+}
+
 // Snapshot the arguments of a list used only by one loop in this block.
 fn Fun.statements(mut self, mut g: Gen, block: tir.Node, stmts: Vec(tir.Stmt)) !alloc !panic {
     let pending: Vec(AliasEnd) = []
@@ -2923,6 +2939,7 @@ fn Fun.statement(mut self, mut g: Gen, s: tir.Stmt, stream: str) !alloc !panic {
             let i = if let .some(f_id) = first && !is_map { self.c_name(f_id) } else { self.temp() }
             let more = ""
             let prefix = stream
+            let refresh = ""
             let next = g.pieces(iter)
             if !next.is_empty() && let .call(_, args) = iter.kind {
                 let from = ""
@@ -2972,9 +2989,10 @@ fn Fun.statement(mut self, mut g: Gen, s: tir.Stmt, stream: str) !alloc !panic {
                 more = "${i} < ${n}"
             } else {
                 let iter_ev = self.expr(mut g, iter)
-                let it = self.steady(mut g, iter, iter_ev, [body])
+                let replace = !self.watched && inv.is_empty() && replaces_current(mut g, iter, first, body)
+                let it = if replace { iter_ev } else { self.steady(mut g, iter, iter_ev, [body]) }
                 if !it.cheap { it = self.alias(mut g, it) }
-                // The body does not change what it goes through.
+                // The length of the iteration is fixed.
                 let len = self.temp()
                 self.line(g, "int64_t ${len} = ${if is_vec { "sq_vec_len" } else { "sq_map_len" }}(${it.code});")
                 match iter_kind {
@@ -2982,7 +3000,9 @@ fn Fun.statement(mut self, mut g: Gen, s: tir.Stmt, stream: str) !alloc !panic {
                         if let .some(x) = second {
                             let ec = g.c_type(e)
                             let data = self.temp()
-                            self.line(g, "${ec} *${data} = sq_vec_data(${it.code});")
+                            // An external snapshot can make the first store detach.
+                            let read = "${ec} *${data} = sq_vec_data(${it.code});"
+                            if replace { refresh = read } else { self.line(g, read) }
                             self.text[x] = "${data}[${i}]"
                         }
                     }
@@ -3008,6 +3028,7 @@ fn Fun.statement(mut self, mut g: Gen, s: tir.Stmt, stream: str) !alloc !panic {
                 for v in inv { self.contract(mut g, v, "an `invariant` is broken") }
                 self.line(g, "if (!(${more})) break;")
             }
+            if !refresh.is_empty() { self.line(g, refresh) }
             self.loops.push(self.frames.len())
             self.push_frame()
             self.now = here

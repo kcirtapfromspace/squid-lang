@@ -1,0 +1,3 @@
+tests/run/ownership_trap.sq:4:34: trap: index 1 is out of range; the length is 1
+  in main
+exit 134
