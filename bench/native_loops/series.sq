@@ -1,0 +1,13 @@
+import "std/env"
+
+// Two coupled, bounded integer recurrences.
+fn main() !env !alloc !panic !io {
+    let n = env.args()[0].to_i64().unwrap()
+    let x = 17
+    let y = 29
+    for _ in 0..n {
+        x = (x * 31 + y) % 1000003
+        y = (y * 13 - x) % 1000033
+    }
+    print(x + y)
+}

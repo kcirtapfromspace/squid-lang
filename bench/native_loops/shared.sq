@@ -1,0 +1,20 @@
+import "std/env"
+
+fn main() !env !alloc !panic !io {
+    let n = env.args()[0].to_i64().unwrap()
+    let values = Vec.filled(n, 0.0)
+    let signed: Vec(i16) = []
+    let words: Vec(u32) = []
+    for i in 0..n {
+        values[i] = (i % 127).to_f64()
+        signed.push((i % 97 - 48).to_i16())
+        words.push((i % 71).to_u32())
+    }
+    let original = values
+    for i in 0..n {
+        values[i] = original[n - 1 - i] + signed[i].to_f64() - words[i].to_f64()
+    }
+    let sum = 0.0
+    for i in 0..n { sum += values[i] * original[i] }
+    print(sum)
+}

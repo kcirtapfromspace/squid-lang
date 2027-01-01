@@ -14,7 +14,7 @@ os.environ["SQUID_JOBS"] = str(min(4, int(os.environ.get("SQUID_JOBS", "4"))))
 root = Path(__file__).resolve().parents[1]
 worktrees = root.parent if root.parent.name == "wt" else root / ".tools/wt"
 sc = worktrees / "self/zig-out/bin/squidc-self"
-if not sc.exists():
+if "SQUIDC_SELF" in os.environ or not sc.exists():
     sc = Path(os.environ.get("SQUIDC_SELF", root / "self/zig-out/bin/squidc-self"))
 intel = platform.machine() in ("x86_64", "AMD64")
 mac = platform.system() == "Darwin"
@@ -52,6 +52,18 @@ def encoder():
             else:
                 expr = name
         vectors[expr] = asm
+    for ty, load, store, scale in [
+        ("u8", "ldrb w9", "strb w9", 0), ("i8", "ldrsb x9", "strb w9", 0),
+        ("u16", "ldrh w9", "strh w9", 1), ("i16", "ldrsh x9", "strh w9", 1),
+        ("u32", "ldr w9", "str w9", 2), ("i32", "ldrsw x9", "str w9", 2),
+        ("u64", "ldr x9", "str x9", 3), ("i64", "ldr x9", "str x9", 3),
+        ("f64", "ldr d9", "str d9", 3),
+    ]:
+        for read, op in [("true", load), ("false", store)]:
+            for shift in range(0, scale + 1, max(1, scale)):
+                suffix = f",lsl #{shift}" if shift else ""
+                expr = f"tri(indexed_op(.{ty},{read},{str(bool(shift)).lower()}),9,13,23)"
+                vectors[expr] = f"{op},[x13,x23{suffix}]"
     assert len(vectors) >= 64
     (tmp / "check.s").write_text(".text\n" + "\n".join(vectors.values()) + "\n")
     run("cc", "-c", tmp / "check.s", "-o", tmp / "check.o")
@@ -125,7 +137,7 @@ def execute():
     for may in ((63,) if nested else (0, 1)):
         p = launch(tester, tmp / "policy.bin", may)
         assert p.returncode == 2 * (may & 1), p
-    for name in ("numbers", "abi", "pressure", "far", "calls", "edges"):
+    for name in ("numbers", "indexed", "abi", "pressure", "far", "calls", "edges"):
         p = launch(tester, tmp / f"{name}.bin")
         assert p.returncode == 0, p
 

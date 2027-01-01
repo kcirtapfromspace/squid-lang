@@ -21710,3 +21710,13 @@ Starting at 7ff9cb5, I brought the byte operations and bulk copies over from the
 The split-build loop gave 23949303 on each run. Its median fell from 204.1 to 53.3 million instructions in the first comparison and from 205.7 to 55.3 million in a repeat. The Mac held 31.3 MB after 40 grown vectors and 160.0 MB after 16 JSON loads, down from 486.4 and 1290.4 MB. These are retained sizes. See bench/calamari for reproduction.
 
 37 suites passed with 120 random programs per generator and seed 1. Both compilers agreed on 1,140 programs and 300 random programs. Stages two and three emitted identical C. The separate browser branch still needs its own compiler with AppKit. Calamari 2c9025b on ThinkStudio passed 405 web fixtures and 30 saved interaction checks. The GPU-free Tour differs from its saved visual reference equally on the prior and candidate builds.
+
+## squid-opt-native — ARM64 loop addresses and checked results, 2027-01-01
+
+### Codex design
+
+The held-out filter loop shifted each index, added it to a base, then loaded a word. Fold adjacent single-use address operations into register-offset loads and stores when the scale fits the access. Keep the original memory operation in order. Separate checks and possible aliases make grouping iterations for SIMD a larger change requiring proof of independence and trap order.
+
+A checked result can go straight to its register because it is undefined on the failing edge. Multiply must compute the high half before overwriting either operand. The machine test now exercises overlapping operands, a reused address and a stride differing from the access width. Explicit SQUIDC_SELF takes precedence over the sibling worktree.
+
+On Apple M5 Max, five paired forced-native samples after subtracting zero-work runs gave 21.2% fewer instructions for filter and 19.6% fewer for heat. The four other loops also improved. See bench/native_loops/run.py. These are instruction counts on one Mac.

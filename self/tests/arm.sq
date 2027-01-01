@@ -190,6 +190,7 @@ fn main() !env !io !fs !alloc !panic {
     refusals()
     reuse()
     numbers()
+    indexed()
     abi()
     pressure()
     far()
@@ -413,4 +414,31 @@ fn workers() !env !io !fs !alloc !panic {
     inner.slots = [ir.Slot { size: 8192, align: 16 }]
     inner.blocks = [ir.Block { insts: [.call(.func(3), [], .nothing)] }]
     save("overflow", [init(), entry, worker, inner], data, imports)
+}
+
+fn indexed() !env !io !fs !alloc !panic {
+    let f = main_fn(Vec.filled(15, ir.Ty.word), [
+        // The low half overwrites the left operand with zero. The high
+        // half must still detect overflow.
+        ir.Block { insts: [.int(0, 0x8000000000000000), .int(1, 2)],
+                   last: .checked(.mul, 0, 0, 1, .u64, 3, 1) },
+        ir.Block { insts: [.int(0, 7), .int(1, 6)],
+                   last: .checked(.mul, 1, 0, 1, .i64, 2, 3) },
+        ir.Block { insts: [
+            .slot(2, 0, 0), .zero(2, 32), .int(3, 2), .int(4, 3),
+            .op(.shl, 5, 3, 4), .op(.add, 6, 2, 5), .store(6, 0, 1, .u64),
+            // Mismatched width must preserve the eight-byte stride.
+            .op(.shl, 7, 3, 4), .op(.add, 8, 2, 7), .load(9, 8, 0, .i16),
+            // The address survives the first load.
+            .op(.shl, 10, 3, 4), .op(.add, 11, 2, 10), .load(12, 11, 0, .u64),
+            .load(13, 11, 0, .u64),
+            .int(14, 42), .call(.runtime(0), [.word(9), .word(14)], .nothing),
+            .call(.runtime(0), [.word(12), .word(14)], .nothing),
+            .call(.runtime(0), [.word(13), .word(14)], .nothing),
+            .int(0, 0)
+        ], last: .give(.word(0)) },
+        ir.Block { insts: [.int(0, 1)], last: .give(.word(0)) }
+    ])
+    f.slots = [ir.Slot { size: 32, align: 8 }]
+    save("indexed", [init(), f], [], ["expect"])
 }
