@@ -1,0 +1,5 @@
+- `1.py` Leaves the initial BOM in the first field.
+- `2.py` Normalizes quoted CRLF pairs to LF.
+- `3.py` Compares IDs by spelling instead of numeric value.
+- `4.py` Accepts invalid UTF-8 using replacement characters.
+- `5.py` Strips whitespace from numeric fields.

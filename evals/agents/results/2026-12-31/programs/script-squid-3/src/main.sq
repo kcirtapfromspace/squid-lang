@@ -1,0 +1,539 @@
+import "std/io"
+import "std/proc"
+
+const MAXV: i64 = 9223372036854775807
+const MINV: i64 = -9223372036854775807 - 1
+
+// A runtime value: an integer or a string.
+enum Value {
+    number(i64)
+    text(str)
+}
+
+enum Expr {
+    var_ref(str)
+    lit(i64)
+    lit_text(str)
+    call(str, Vec(Expr))
+    bin(str, Expr, Expr)
+}
+
+enum Stmt {
+    s_let(i64, str, Expr)
+    s_set(i64, str, Expr)
+    s_print(i64, Expr)
+    s_ret(i64, Expr)
+    s_if(i64, Expr, Vec(Stmt), Vec(Stmt))
+    s_while(i64, Expr, Vec(Stmt))
+}
+
+enum Flow {
+    normal
+    ret(Value)
+}
+
+struct Func {
+    name: str
+    params: Vec(str)
+    body: Vec(Stmt)
+    end_line: i64
+}
+
+struct Prog {
+    funcs: Vec(Func)
+    root: Vec(Stmt)
+}
+
+struct Line {
+    no: i64
+    toks: Vec(str)
+}
+
+struct Parser {
+    lines: Vec(Line)
+    pos: i64
+}
+
+struct Cur {
+    toks: Vec(str)
+    pos: i64
+}
+
+struct Binding {
+    name: str
+    scope: i64
+    val: Value
+}
+
+// Scope 0 is the top-level block. Bindings of the running frames sit above `frames` bases.
+struct Env {
+    vars: Vec(Binding)
+    frames: Vec(i64)
+    next_scope: i64
+}
+
+fn is_delim(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r' || c == '(' || c == ')' || c == '"'
+}
+
+fn tokenize(line: str) !alloc -> Vec(str) {
+    let out: Vec(str) = []
+    let n = line.len()
+    let i = 0
+    while i < n {
+        let c = line.byte(i)
+        if c == ' ' || c == '\t' || c == '\r' {
+            i += 1
+        } else if c == '(' || c == ')' {
+            out.push(line[i..i + 1])
+            i += 1
+        } else if c == '"' {
+            let j = i + 1
+            while j < n && line.byte(j) != '"' {
+                j += 1
+            }
+            let e = if j + 1 < n { j + 1 } else { n }
+            out.push(line[i..e])
+            i = e
+        } else {
+            let j = i
+            while j < n && !is_delim(line.byte(j)) {
+                j += 1
+            }
+            out.push(line[i..j])
+            i = j
+        }
+    }
+    out
+}
+
+fn is_int(t: str) -> bool {
+    if t.len() == 0 {
+        return false
+    }
+    let start = if t.byte(0) == '-' { 1 } else { 0 }
+    if start == t.len() {
+        return false
+    }
+    let i = start
+    while i < t.len() {
+        if t.byte(i) < '0' || t.byte(i) > '9' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn parse_expr(mut c: Cur) !alloc -> Expr {
+    let t = c.toks[c.pos]
+    c.pos += 1
+    if t == "(" {
+        if c.toks[c.pos] == "call" {
+            c.pos += 1
+            let name = c.toks[c.pos]
+            c.pos += 1
+            let args: Vec(Expr) = []
+            while c.toks[c.pos] != ")" {
+                args.push(parse_expr(mut c))
+            }
+            c.pos += 1
+            return .call(name, args)
+        }
+        let l = parse_expr(mut c)
+        let o = c.toks[c.pos]
+        c.pos += 1
+        let r = parse_expr(mut c)
+        c.pos += 1
+        return .bin(o, l, r)
+    }
+    if t.starts_with("\"") {
+        return .lit_text(t[1..t.len() - 1])
+    }
+    if is_int(t) {
+        return .lit(t.to_i64() ?? 0)
+    }
+    .var_ref(t)
+}
+
+fn expr_from(toks: Vec(str), at: i64) !alloc -> Expr {
+    let c = Cur { toks: toks, pos: at }
+    parse_expr(mut c)
+}
+
+fn parse_block(mut p: Parser) !alloc -> Vec(Stmt) {
+    let out: Vec(Stmt) = []
+    while p.pos < p.lines.len() {
+        let first = p.lines[p.pos].toks[0]
+        if first == "end" || first == "else" {
+            return out
+        }
+        out.push(parse_stmt(mut p))
+    }
+    out
+}
+
+fn parse_stmt(mut p: Parser) !alloc -> Stmt {
+    let line = p.lines[p.pos]
+    p.pos += 1
+    let no = line.no
+    let head = line.toks[0]
+    if head == "let" {
+        return .s_let(no, line.toks[1], expr_from(line.toks, 2))
+    }
+    if head == "set" {
+        return .s_set(no, line.toks[1], expr_from(line.toks, 2))
+    }
+    if head == "print" {
+        return .s_print(no, expr_from(line.toks, 1))
+    }
+    if head == "return" {
+        return .s_ret(no, expr_from(line.toks, 1))
+    }
+    if head == "if" {
+        let cond = expr_from(line.toks, 1)
+        let body = parse_block(mut p)
+        let alt: Vec(Stmt) = []
+        if p.lines[p.pos].toks[0] == "else" {
+            p.pos += 1
+            alt = parse_block(mut p)
+        }
+        p.pos += 1
+        return .s_if(no, cond, body, alt)
+    }
+    // while
+    let cond = expr_from(line.toks, 1)
+    let body = parse_block(mut p)
+    p.pos += 1
+    .s_while(no, cond, body)
+}
+
+fn parse_func(mut p: Parser) !alloc -> Func {
+    let line = p.lines[p.pos]
+    p.pos += 1
+    let body = parse_block(mut p)
+    let endl = p.lines[p.pos]
+    p.pos += 1
+    let params: Vec(str) = []
+    let k = 2
+    while k < line.toks.len() {
+        params.push(line.toks[k])
+        k += 1
+    }
+    Func { name: line.toks[1], params: params, body: body, end_line: endl.no }
+}
+
+fn parse_program(mut p: Parser) !alloc -> Prog {
+    let funcs: Vec(Func) = []
+    let root: Vec(Stmt) = []
+    while p.pos < p.lines.len() {
+        if p.lines[p.pos].toks[0] == "fn" {
+            funcs.push(parse_func(mut p))
+        } else {
+            root.push(parse_stmt(mut p))
+        }
+    }
+    Prog { funcs: funcs, root: root }
+}
+
+// Index of the nearest visible binding, or -1.
+fn find(env: Env, name: str) -> i64 {
+    let base = if env.frames.len() == 0 { 0 } else { env.frames[env.frames.len() - 1] }
+    let i = env.vars.len() - 1
+    while i >= base {
+        if env.vars[i].name == name {
+            return i
+        }
+        i -= 1
+    }
+    // top-level block: its bindings are the bottom entries with scope 0
+    let k = 0
+    while k < env.vars.len() && env.vars[k].scope == 0 {
+        if env.vars[k].name == name {
+            return k
+        }
+        k += 1
+    }
+    -1
+}
+
+fn declared_here(env: Env, scope: i64, name: str) -> bool {
+    let i = env.vars.len() - 1
+    while i >= 0 && env.vars[i].scope == scope {
+        if env.vars[i].name == name {
+            return true
+        }
+        i -= 1
+    }
+    false
+}
+
+fn pop_scope(mut env: Env, scope: i64) !alloc {
+    while env.vars.len() > 0 && env.vars[env.vars.len() - 1].scope == scope {
+        let _ = env.vars.pop()
+    }
+}
+
+fn find_func(funcs: Vec(Func), name: str) -> i64 {
+    let i = 0
+    while i < funcs.len() {
+        if funcs[i].name == name {
+            return i
+        }
+        i += 1
+    }
+    -1
+}
+
+fn bool_int(b: bool) -> i64 {
+    if b { 1 } else { 0 }
+}
+
+fn int_op(o: str, x: i64, y: i64, line: i64) -> Result(Value, i64) {
+    if o == "+" {
+        if y > 0 && x > MAXV - y {
+            return .err(line)
+        }
+        if y < 0 && x < MINV - y {
+            return .err(line)
+        }
+        return .ok(.number(x + y))
+    }
+    if o == "-" {
+        if y < 0 && x > MAXV + y {
+            return .err(line)
+        }
+        if y > 0 && x < MINV + y {
+            return .err(line)
+        }
+        return .ok(.number(x - y))
+    }
+    if o == "*" {
+        if x == 0 || y == 0 {
+            return .ok(.number(0))
+        }
+        if x == -1 && y == MINV {
+            return .err(line)
+        }
+        if y == -1 && x == MINV {
+            return .err(line)
+        }
+        if x > 0 && y > 0 && x > MAXV / y {
+            return .err(line)
+        }
+        if x > 0 && y < 0 && y < MINV / x {
+            return .err(line)
+        }
+        if x < 0 && y > 0 && x < MINV / y {
+            return .err(line)
+        }
+        if x < 0 && y < 0 && x < MAXV / y {
+            return .err(line)
+        }
+        return .ok(.number(x * y))
+    }
+    if o == "/" {
+        if y == 0 {
+            return .err(line)
+        }
+        if x == MINV && y == -1 {
+            return .err(line)
+        }
+        return .ok(.number(x / y))
+    }
+    if o == "<" {
+        return .ok(.number(bool_int(x < y)))
+    }
+    if o == "==" {
+        return .ok(.number(bool_int(x == y)))
+    }
+    .err(line)
+}
+
+fn binop(o: str, a: Value, b: Value, line: i64) !alloc -> Result(Value, i64) {
+    match a {
+        .number(x) => match b {
+            .number(y) => int_op(o, x, y, line)
+            .text(_) => .err(line)
+        }
+        .text(x) => match b {
+            .text(y) => {
+                if o == "+" {
+                    .ok(.text(x + y))
+                } else if o == "==" {
+                    .ok(.number(bool_int(x == y)))
+                } else {
+                    .err(line)
+                }
+            }
+            .number(_) => .err(line)
+        }
+    }
+}
+
+fn need_int(v: Value, line: i64) -> Result(i64, i64) {
+    match v {
+        .number(n) => .ok(n)
+        .text(_) => .err(line)
+    }
+}
+
+fn show(v: Value) !alloc -> str {
+    match v {
+        .number(n) => "${n}"
+        .text(s) => s
+    }
+}
+
+fn eval(mut env: Env, funcs: Vec(Func), e: Expr, line: i64) !alloc !io -> Result(Value, i64) {
+    match e {
+        .var_ref(name) => {
+            let i = find(env, name)
+            if i < 0 {
+                return .err(line)
+            }
+            .ok(env.vars[i].val)
+        }
+        .lit(n) => .ok(.number(n)),
+        .lit_text(s) => .ok(.text(s)),
+        .call(name, args) => {
+            let vals: Vec(Value) = []
+            for a in args {
+                vals.push(eval(mut env, funcs, a, line)?)
+            }
+            let fi = find_func(funcs, name)
+            if fi < 0 {
+                return .err(line)
+            }
+            let f = funcs[fi]
+            if f.params.len() != vals.len() {
+                return .err(line)
+            }
+            call_fn(mut env, funcs, f, vals)
+        }
+        .bin(o, l, r) => {
+            let a = eval(mut env, funcs, l, line)?
+            let b = eval(mut env, funcs, r, line)?
+            binop(o, a, b, line)
+        }
+    }
+}
+
+fn call_fn(mut env: Env, funcs: Vec(Func), f: Func, args: Vec(Value)) !alloc !io -> Result(Value, i64) {
+    let scope = env.next_scope
+    env.next_scope += 1
+    env.frames.push(env.vars.len())
+    let k = 0
+    while k < f.params.len() {
+        env.vars.push(Binding { name: f.params[k], scope: scope, val: args[k] })
+        k += 1
+    }
+    let fl = exec_stmts(mut env, funcs, scope, f.body)?
+    pop_scope(mut env, scope)
+    let _ = env.frames.pop()
+    match fl {
+        .ret(v) => .ok(v)
+        .normal => .err(f.end_line)
+    }
+}
+
+fn exec_block(mut env: Env, funcs: Vec(Func), stmts: Vec(Stmt)) !alloc !io -> Result(Flow, i64) {
+    let scope = env.next_scope
+    env.next_scope += 1
+    let fl = exec_stmts(mut env, funcs, scope, stmts)?
+    pop_scope(mut env, scope)
+    .ok(fl)
+}
+
+fn exec_stmts(mut env: Env, funcs: Vec(Func), scope: i64, stmts: Vec(Stmt)) !alloc !io -> Result(Flow, i64) {
+    for s in stmts {
+        let fl = exec_stmt(mut env, funcs, scope, s)?
+        match fl {
+            .ret(v) => return .ok(.ret(v))
+            .normal => {}
+        }
+    }
+    .ok(.normal)
+}
+
+fn exec_stmt(mut env: Env, funcs: Vec(Func), scope: i64, s: Stmt) !alloc !io -> Result(Flow, i64) {
+    match s {
+        .s_let(line, name, e) => {
+            let v = eval(mut env, funcs, e, line)?
+            if declared_here(env, scope, name) {
+                return .err(line)
+            }
+            env.vars.push(Binding { name: name, scope: scope, val: v })
+            .ok(.normal)
+        }
+        .s_set(line, name, e) => {
+            let v = eval(mut env, funcs, e, line)?
+            let i = find(env, name)
+            if i < 0 {
+                return .err(line)
+            }
+            env.vars[i].val = v
+            .ok(.normal)
+        }
+        .s_print(line, e) => {
+            let v = eval(mut env, funcs, e, line)?
+            print(show(v))
+            .ok(.normal)
+        }
+        .s_ret(line, e) => {
+            let v = eval(mut env, funcs, e, line)?
+            .ok(.ret(v))
+        }
+        .s_if(line, e, body, alt) => {
+            let c = eval(mut env, funcs, e, line)?
+            let n = need_int(c, line)?
+            if n != 0 {
+                exec_block(mut env, funcs, body)
+            } else {
+                exec_block(mut env, funcs, alt)
+            }
+        }
+        .s_while(line, e, body) => {
+            let go = true
+            while go {
+                let c = eval(mut env, funcs, e, line)?
+                let n = need_int(c, line)?
+                if n == 0 {
+                    go = false
+                } else {
+                    let fl = exec_block(mut env, funcs, body)?
+                    match fl {
+                        .ret(v) => return .ok(.ret(v))
+                        .normal => {}
+                    }
+                }
+            }
+            .ok(.normal)
+        }
+    }
+}
+
+fn main() !io !alloc !proc {
+    let text = io.read_all()
+    let parts = text.split("\n")
+    let lines: Vec(Line) = []
+    let i = 0
+    while i < parts.len() {
+        let toks = tokenize(parts[i])
+        if toks.len() > 0 {
+            lines.push(Line { no: i + 1, toks: toks })
+        }
+        i += 1
+    }
+    let p = Parser { lines: lines, pos: 0 }
+    let prog = parse_program(mut p)
+    let env = Env { vars: [], frames: [], next_scope: 1 }
+    match exec_stmts(mut env, prog.funcs, 0, prog.root) {
+        .ok(_) => {}
+        .err(n) => {
+            let _ = io.write_error("ERROR ${n}\n".bytes())
+            proc.exit(2)
+        }
+    }
+    let _ = io.flush()
+}

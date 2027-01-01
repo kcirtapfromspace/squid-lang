@@ -1,0 +1,227 @@
+import "std/io"
+
+// Balances are kept in cents. The limit is 90000000000000.00.
+const LIMIT = 9000000000000000
+
+enum Op {
+    open(str)
+    deposit(str, i64)
+    transfer(str, str, i64)
+    split(str, i64, Vec(str))
+    fee(str, i64)
+    balance(str)
+    bad
+}
+
+// Value of a string of ASCII digits, or -1 when it is empty, not all digits, or above cap.
+fn digits_value(s: str, cap: i64) -> i64 {
+    if s.len() == 0 { return -1 }
+    let v = 0
+    for i in 0..s.len() {
+        let c = s.byte(i).to_i64()
+        if c < 48 || c > 57 { return -1 }
+        v = v * 10 + (c - 48)
+        if v > cap { return -1 }
+    }
+    v
+}
+
+// Amount as cents, or -1 when malformed or above the limit. Zero is returned as 0.
+fn parse_amount(s: str) !alloc -> i64 {
+    let parts = s.split(".")
+    if parts.len() != 2 { return -1 }
+    if parts[1].len() != 2 { return -1 }
+    let whole = digits_value(parts[0], 90000000000000)
+    let frac = digits_value(parts[1], 99)
+    if whole < 0 || frac < 0 { return -1 }
+    let cents = whole * 100 + frac
+    if cents > LIMIT { return -1 }
+    cents
+}
+
+fn valid_name(s: str) -> bool {
+    if s.len() < 1 || s.len() > 16 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i).to_i64()
+        let letter = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        if !letter { return false }
+    }
+    true
+}
+
+fn parse_op(line: str) !alloc -> Op {
+    let t = line.split(" ")
+    let n = t.len()
+    if n == 2 && t[0] == "open" && valid_name(t[1]) { return .open(t[1]) }
+    if n == 2 && t[0] == "balance" && valid_name(t[1]) { return .balance(t[1]) }
+    if n == 3 && t[0] == "deposit" && valid_name(t[1]) {
+        let amt = parse_amount(t[2])
+        if amt > 0 { return .deposit(t[1], amt) }
+    }
+    if n == 4 && t[0] == "transfer" && valid_name(t[1]) && valid_name(t[2]) {
+        let amt = parse_amount(t[3])
+        if amt > 0 { return .transfer(t[1], t[2], amt) }
+    }
+    if n == 3 && t[0] == "fee" && valid_name(t[1]) {
+        let rate = digits_value(t[2], 10000)
+        if rate >= 0 { return .fee(t[1], rate) }
+    }
+    if n >= 5 && t[0] == "split" && valid_name(t[1]) {
+        let amt = parse_amount(t[2])
+        let cnt = digits_value(t[3], 100)
+        if amt > 0 && cnt >= 1 && n == 4 + cnt {
+            let names: Vec(str) = []
+            let ok = true
+            for i in 4..n {
+                if !valid_name(t[i]) { ok = false }
+                names.push(t[i])
+            }
+            if ok { return .split(t[1], amt, names) }
+        }
+    }
+    .bad
+}
+
+// Applies one operation. Every check happens before the first change, so a false result leaves `a` as it was.
+fn apply_op(mut a: HashMap(str, i64), op: Op) !alloc -> bool {
+    match op {
+        .open(name) => {
+            if a.contains(name) { return false }
+            a[name] = 0
+            true
+        }
+        .deposit(name, amt) => {
+            if !a.contains(name) { return false }
+            let nb = a[name] + amt
+            if nb > LIMIT { return false }
+            a[name] = nb
+            true
+        }
+        .transfer(from, to, amt) => {
+            if from == to || !a.contains(from) || !a.contains(to) { return false }
+            let fb = a[from]
+            let tb = a[to]
+            if fb < amt { return false }
+            if tb + amt > LIMIT { return false }
+            a[from] = fb - amt
+            a[to] = tb + amt
+            true
+        }
+        .split(from, amt, names) => {
+            let cnt = names.len()
+            if !a.contains(from) { return false }
+            for i in 0..cnt {
+                if !a.contains(names[i]) || names[i] == from { return false }
+                for j in 0..i {
+                    if names[j] == names[i] { return false }
+                }
+            }
+            if a[from] < amt { return false }
+            let q = amt / cnt
+            let r = amt % cnt
+            for i in 0..cnt {
+                let add = q + (if i < r { 1 } else { 0 })
+                if a[names[i]] + add > LIMIT { return false }
+            }
+            a[from] = a[from] - amt
+            for i in 0..cnt {
+                let add = q + (if i < r { 1 } else { 0 })
+                a[names[i]] = a[names[i]] + add
+            }
+            true
+        }
+        .fee(name, rate) => {
+            if !a.contains(name) { return false }
+            let bal = a[name]
+            let whole = bal / 10000
+            let p = (bal % 10000) * rate
+            let fee = whole * rate + p / 10000 + (if p % 10000 >= 5000 { 1 } else { 0 })
+            a[name] = bal - fee
+            true
+        }
+        .balance(_) => false
+        .bad => false
+    }
+}
+
+fn allowed_in_batch(op: Op) -> bool {
+    match op {
+        .open(_) => true
+        .deposit(_, _) => true
+        .transfer(_, _, _) => true
+        .split(_, _, _) => true
+        .fee(_, _) => true
+        _ => false
+    }
+}
+
+// Runs a whole batch atomically: any invalid line or failing operation leaves `accts` unchanged.
+fn run_batch(mut accts: HashMap(str, i64), body: Vec(str)) !alloc -> bool {
+    let ops: Vec(Op) = []
+    for line in body {
+        let op = parse_op(line)
+        if !allowed_in_batch(op) { return false }
+        ops.push(op)
+    }
+    let w = accts
+    for op in ops {
+        if !apply_op(mut w, op) { return false }
+    }
+    accts = w
+    true
+}
+
+fn show(c: i64) !alloc -> str {
+    let whole = c / 100
+    let frac = "${c % 100}".pad_start(2, "0")
+    "${whole}.${frac}"
+}
+
+fn main() !io !alloc {
+    let text = io.read_all()
+    let lines = text.split("\n")
+    let total = lines.len()
+    let count = if total > 0 && lines[total - 1] == "" { total - 1 } else { total }
+    let accts: HashMap(str, i64) = HashMap.new()
+    let i = 0
+    while i < count {
+        let line = lines[i]
+        if line == "begin" {
+            let j = i + 1
+            while j < count && lines[j] != "end" { j += 1 }
+            if j >= count {
+                // No `end`: the batch is invalid and it runs to the end of the input.
+                print("ERR")
+                i = count
+            } else {
+                if run_batch(mut accts, lines[i + 1..j]) {
+                    print("OK")
+                } else {
+                    print("ERR")
+                }
+                i = j + 1
+            }
+        } else {
+            match parse_op(line) {
+                .bad => {
+                    print("ERR")
+                }
+                .balance(name) => {
+                    if accts.contains(name) {
+                        print(show(accts[name]))
+                    } else {
+                        print("ERR")
+                    }
+                }
+                op => {
+                    if apply_op(mut accts, op) {
+                        print("OK")
+                    } else {
+                        print("ERR")
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+}

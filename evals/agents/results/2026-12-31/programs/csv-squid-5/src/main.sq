@@ -1,0 +1,264 @@
+import "std/io"
+
+// One parsed record: where the next one starts, whether it broke the quoting
+// rules, and its fields (unquoted, as bytes).
+struct Rec {
+    next: i64
+    syntax: bool
+    fields: Vec(Vec(u8))
+}
+
+// Skips through the next LF (or to EOF), ignoring quotes.
+fn skip_line(data: Vec(u8), from: i64) -> i64 {
+    let n = data.len()
+    let i = from
+    while i < n && data[i] != '\n' {
+        i += 1
+    }
+    if i < n { i + 1 } else { n }
+}
+
+// Parses one record starting at `start`.
+fn parse_record(data: Vec(u8), start: i64) !alloc -> Rec {
+    let n = data.len()
+    let i = start
+    let fields: Vec(Vec(u8)) = []
+    let cur: Vec(u8) = []
+    while true {
+        if i < n && data[i] == '"' {
+            // quoted field
+            i += 1
+            let closed = false
+            while !closed {
+                if i >= n {
+                    // EOF inside quotes: the unfinished record is rejected
+                    return Rec { next: n, syntax: true, fields: fields }
+                }
+                if data[i] == '"' {
+                    if i + 1 < n && data[i + 1] == '"' {
+                        cur.push('"')
+                        i += 2
+                    } else {
+                        i += 1
+                        closed = true
+                    }
+                } else {
+                    cur.push(data[i])
+                    i += 1
+                }
+            }
+            fields.push(cur)
+            cur = []
+            // a closing quote must be followed by a separator, record end or EOF
+            if i >= n {
+                return Rec { next: n, syntax: false, fields: fields }
+            }
+            if data[i] == ',' {
+                i += 1
+            } else if data[i] == '\n' {
+                return Rec { next: i + 1, syntax: false, fields: fields }
+            } else if data[i] == '\r' && i + 1 < n && data[i + 1] == '\n' {
+                return Rec { next: i + 2, syntax: false, fields: fields }
+            } else {
+                return Rec { next: skip_line(data, i), syntax: true, fields: fields }
+            }
+        } else {
+            // unquoted field
+            let done = false
+            while !done {
+                if i >= n {
+                    fields.push(cur)
+                    return Rec { next: n, syntax: false, fields: fields }
+                }
+                let b = data[i]
+                if b == ',' {
+                    fields.push(cur)
+                    cur = []
+                    i += 1
+                    done = true
+                } else if b == '\n' {
+                    fields.push(cur)
+                    return Rec { next: i + 1, syntax: false, fields: fields }
+                } else if b == '\r' && i + 1 < n && data[i + 1] == '\n' {
+                    fields.push(cur)
+                    return Rec { next: i + 2, syntax: false, fields: fields }
+                } else if b == '"' {
+                    return Rec { next: skip_line(data, i), syntax: true, fields: fields }
+                } else {
+                    cur.push(b)
+                    i += 1
+                }
+            }
+        }
+    }
+}
+
+// True when bytes from..to are well-formed UTF-8.
+fn utf8_ok(d: Vec(u8), from: i64, to: i64) -> bool {
+    let i = from
+    let ok = true
+    while ok && i < to {
+        let b = d[i]
+        let need = 0
+        let lo: u8 = 0x80
+        let hi: u8 = 0xBF
+        if b < 0x80 {
+            need = 0
+        } else if b >= 0xC2 && b <= 0xDF {
+            need = 1
+        } else if b == 0xE0 {
+            need = 2
+            lo = 0xA0
+        } else if b >= 0xE1 && b <= 0xEC {
+            need = 2
+        } else if b == 0xED {
+            need = 2
+            hi = 0x9F
+        } else if b >= 0xEE && b <= 0xEF {
+            need = 2
+        } else if b == 0xF0 {
+            need = 3
+            lo = 0x90
+        } else if b >= 0xF1 && b <= 0xF3 {
+            need = 3
+        } else if b == 0xF4 {
+            need = 3
+            hi = 0x8F
+        } else {
+            ok = false
+        }
+        i += 1
+        let k = 0
+        while ok && k < need {
+            if i >= to {
+                ok = false
+            } else {
+                let c = d[i]
+                let l = if k == 0 { lo } else { 0x80 }
+                let h = if k == 0 { hi } else { 0xBF }
+                if c < l || c > h {
+                    ok = false
+                }
+                i += 1
+            }
+            k += 1
+        }
+    }
+    ok
+}
+
+// Value of a run of ASCII digits, or -1 when it is empty or has other bytes.
+// Values above 10^10 are capped (they are out of range anyway).
+fn digits_value(f: Vec(u8)) -> i64 {
+    if f.len() == 0 {
+        return -1
+    }
+    let v: i64 = 0
+    for b in f {
+        if b < '0' || b > '9' {
+            return -1
+        }
+        if v <= 10000000000 {
+            let d = (b - '0').to_i64()
+            v = v * 10 + d
+        }
+    }
+    v
+}
+
+fn push_text(mut out: Vec(u8), text: str) !alloc {
+    for b in text.bytes() {
+        out.push(b)
+    }
+}
+
+fn push_label(mut out: Vec(u8), label: Vec(u8)) !alloc {
+    for b in label {
+        if b == '\\' {
+            out.push('\\')
+            out.push('\\')
+        } else if b == '\r' {
+            out.push('\\')
+            out.push('r')
+        } else if b == '\n' {
+            out.push('\\')
+            out.push('n')
+        } else {
+            out.push(b)
+        }
+    }
+}
+
+fn main() !io !alloc {
+    let raw = io.read_bytes()
+    let total = raw.len()
+    let start = if total >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF { 3 } else { 0 }
+    let data = raw[start..total]
+    let n = data.len()
+
+    let out: Vec(u8) = []
+    let seen: HashMap(i64, bool) = HashMap.new()
+    let num: i64 = 0
+    let accepted: i64 = 0
+    let rejected: i64 = 0
+    let i = 0
+    while i < n {
+        num += 1
+        let first = i
+        let r = parse_record(data, first)
+        i = r.next
+
+        let reason = ""
+        let accept = false
+        let id: i64 = 0
+        let qty: i64 = 0
+        if r.syntax {
+            reason = "SYNTAX"
+        } else if !utf8_ok(data, first, r.next) {
+            reason = "UTF8"
+        } else if r.fields.len() != 3 {
+            reason = "COUNT"
+        } else {
+            id = digits_value(r.fields[0])
+            let qty_ok = true
+            let qf = r.fields[2]
+            if qf.len() > 0 && qf[0] == '-' {
+                let m = digits_value(qf[1..qf.len()])
+                if m < 0 || m > 2147483648 {
+                    qty_ok = false
+                } else {
+                    qty = 0 - m
+                }
+            } else {
+                let m = digits_value(qf)
+                if m < 0 || m > 2147483647 {
+                    qty_ok = false
+                } else {
+                    qty = m
+                }
+            }
+            if id < 1 || id > 2147483647 {
+                reason = "ID"
+            } else if !qty_ok {
+                reason = "QTY"
+            } else if seen.contains(id) {
+                reason = "DUP"
+            } else {
+                accept = true
+            }
+        }
+
+        if accept {
+            seen[id] = true
+            accepted += 1
+            push_text(mut out, "OK ${num} ${id} ${qty} ")
+            push_label(mut out, r.fields[1])
+            out.push('\n')
+        } else {
+            rejected += 1
+            push_text(mut out, "ERR ${num} ${reason}\n")
+        }
+    }
+    push_text(mut out, "END ${accepted} ${rejected}\n")
+    let _ = io.write_bytes(out)
+}

@@ -1,0 +1,532 @@
+import "std/io"
+import "std/proc"
+
+const MAX_I = 9223372036854775807
+const MIN_I = -9223372036854775807 - 1
+
+enum Value {
+    num(i64),
+    txt(str),
+}
+
+enum Expr {
+    lit(Value),
+    read(str),
+    invoke(str, Vec(Expr)),
+    bin(str, Expr, Expr),
+}
+
+enum Stmt {
+    decl(i64, str, Expr),
+    assign(i64, str, Expr),
+    show(i64, Expr),
+    cond(i64, Expr, Vec(Stmt), Vec(Stmt)),
+    repeat(i64, Expr, Vec(Stmt)),
+    give(i64, Expr),
+}
+
+struct FnDef {
+    params: Vec(str)
+    body: Vec(Stmt)
+    end_line: i64
+}
+
+struct Line {
+    num: i64
+    toks: Vec(str)
+}
+
+struct Prog {
+    lines: Vec(Line)
+    pos: i64
+    fns: HashMap(str, FnDef)
+}
+
+struct Cursor {
+    toks: Vec(str)
+    pos: i64
+}
+
+struct Binding {
+    name: str
+    val: Value
+}
+
+enum Flow {
+    plain,
+    back(Value),
+}
+
+struct Machine {
+    vars: Vec(Binding)
+    marks: Vec(i64)
+    fn_base: i64
+    fns: HashMap(str, FnDef)
+}
+
+// ---------- lexing ----------
+
+fn is_word(c: u8) -> bool {
+    c != 32 && c != 9 && c != 13 && c != 40 && c != 41 && c != 34
+}
+
+fn tokenize(s: str) !alloc -> Vec(str) {
+    let toks: Vec(str) = []
+    let n = s.len()
+    let i = 0
+    while i < n {
+        let c = s.byte(i)
+        if c == 32 || c == 9 || c == 13 {
+            i += 1
+        } else if c == 40 || c == 41 {
+            toks.push(s[i..i + 1])
+            i += 1
+        } else if c == 34 {
+            let j = i + 1
+            while j < n && s.byte(j) != 34 {
+                j += 1
+            }
+            let e = j + 1
+            if e > n {
+                e = n
+            }
+            toks.push(s[i..e])
+            i = e
+        } else {
+            let j = i
+            while j < n && is_word(s.byte(j)) {
+                j += 1
+            }
+            toks.push(s[i..j])
+            i = j
+        }
+    }
+    toks
+}
+
+fn is_num(t: str) -> bool {
+    if t.len() == 0 {
+        return false
+    }
+    let c = t.byte(0)
+    if c >= 48 && c <= 57 {
+        return true
+    }
+    c == 45 && t.len() > 1
+}
+
+// accumulates negatively so that the most negative value never overflows
+fn parse_int(t: str) -> i64 {
+    let neg = t.byte(0) == 45
+    let i = 0
+    if neg {
+        i = 1
+    }
+    let v: i64 = 0
+    while i < t.len() {
+        v = v * 10 - (t.byte(i) - 48).to_i64()
+        i += 1
+    }
+    if neg {
+        v
+    } else {
+        -v
+    }
+}
+
+// ---------- parsing ----------
+
+fn parse_expr(mut c: Cursor) !alloc -> Expr {
+    let t = c.toks[c.pos]
+    if t == "(" {
+        c.pos += 1
+        if c.toks[c.pos] == "call" {
+            c.pos += 1
+            let fname = c.toks[c.pos]
+            c.pos += 1
+            let args: Vec(Expr) = []
+            while c.toks[c.pos] != ")" {
+                args.push(parse_expr(mut c))
+            }
+            c.pos += 1
+            return .invoke(fname, args)
+        }
+        let left = parse_expr(mut c)
+        let op = c.toks[c.pos]
+        c.pos += 1
+        let right = parse_expr(mut c)
+        c.pos += 1
+        return .bin(op, left, right)
+    }
+    c.pos += 1
+    if t.byte(0) == 34 {
+        return .lit(.txt(t[1..t.len() - 1]))
+    }
+    if is_num(t) {
+        return .lit(.num(parse_int(t)))
+    }
+    .read(t)
+}
+
+fn expr_from(toks: Vec(str), pos: i64) !alloc -> Expr {
+    let c = Cursor { toks: toks, pos: pos }
+    parse_expr(mut c)
+}
+
+fn parse_block(mut p: Prog) !alloc -> Vec(Stmt) {
+    let out: Vec(Stmt) = []
+    while p.pos < p.lines.len() {
+        let num = p.lines[p.pos].num
+        let toks = p.lines[p.pos].toks
+        let first = toks[0]
+        if first == "end" || first == "else" {
+            return out
+        }
+        if first == "fn" {
+            let params: Vec(str) = []
+            let k = 2
+            while k < toks.len() {
+                params.push(toks[k])
+                k += 1
+            }
+            p.pos += 1
+            let body = parse_block(mut p)
+            let end_line = p.lines[p.pos].num
+            p.pos += 1
+            p.fns[toks[1]] = FnDef { params: params, body: body, end_line: end_line }
+        } else if first == "if" {
+            let c = expr_from(toks, 1)
+            p.pos += 1
+            let then_b = parse_block(mut p)
+            let else_b: Vec(Stmt) = []
+            if p.lines[p.pos].toks[0] == "else" {
+                p.pos += 1
+                else_b = parse_block(mut p)
+            }
+            p.pos += 1
+            out.push(.cond(num, c, then_b, else_b))
+        } else if first == "while" {
+            let c = expr_from(toks, 1)
+            p.pos += 1
+            let body = parse_block(mut p)
+            p.pos += 1
+            out.push(.repeat(num, c, body))
+        } else if first == "let" {
+            let e = expr_from(toks, 2)
+            out.push(.decl(num, toks[1], e))
+            p.pos += 1
+        } else if first == "set" {
+            let e = expr_from(toks, 2)
+            out.push(.assign(num, toks[1], e))
+            p.pos += 1
+        } else if first == "print" {
+            let e = expr_from(toks, 1)
+            out.push(.show(num, e))
+            p.pos += 1
+        } else if first == "return" {
+            let e = expr_from(toks, 1)
+            out.push(.give(num, e))
+            p.pos += 1
+        } else {
+            p.pos += 1
+        }
+    }
+    out
+}
+
+// ---------- values ----------
+
+fn to_text(v: Value) !alloc -> str {
+    match v {
+        .num(n) => "${n}",
+        .txt(s) => s,
+    }
+}
+
+fn num_op(op: str, x: i64, y: i64) -> Option(Value) {
+    if op == "+" {
+        if y > 0 && x > MAX_I - y {
+            return .none
+        }
+        if y < 0 && x < MIN_I - y {
+            return .none
+        }
+        return .some(.num(x + y))
+    }
+    if op == "-" {
+        if y < 0 && x > MAX_I + y {
+            return .none
+        }
+        if y > 0 && x < MIN_I + y {
+            return .none
+        }
+        return .some(.num(x - y))
+    }
+    if op == "*" {
+        if x == 0 || y == 0 {
+            return .some(.num(0))
+        }
+        if x > 0 && y > 0 && x > MAX_I / y {
+            return .none
+        }
+        if x > 0 && y < 0 && y < MIN_I / x {
+            return .none
+        }
+        if x < 0 && y > 0 && x < MIN_I / y {
+            return .none
+        }
+        if x < 0 && y < 0 && x < MAX_I / y {
+            return .none
+        }
+        return .some(.num(x * y))
+    }
+    if op == "/" {
+        if y == 0 {
+            return .none
+        }
+        if x == MIN_I && y == -1 {
+            return .none
+        }
+        return .some(.num(x / y))
+    }
+    if op == "<" {
+        if x < y {
+            return .some(.num(1))
+        }
+        return .some(.num(0))
+    }
+    if op == "==" {
+        if x == y {
+            return .some(.num(1))
+        }
+        return .some(.num(0))
+    }
+    .none
+}
+
+fn text_op(op: str, s: str, t: str) !alloc -> Option(Value) {
+    if op == "+" {
+        return .some(.txt(s + t))
+    }
+    if op == "==" {
+        if s == t {
+            return .some(.num(1))
+        }
+        return .some(.num(0))
+    }
+    .none
+}
+
+fn apply(op: str, a: Value, b: Value) !alloc -> Option(Value) {
+    match a {
+        .num(x) => match b {
+            .num(y) => num_op(op, x, y),
+            .txt(_) => .none,
+        },
+        .txt(s) => match b {
+            .txt(t) => text_op(op, s, t),
+            .num(_) => .none,
+        },
+    }
+}
+
+// ---------- environment ----------
+// vars is one stack. marks holds where each open block starts. marks[0] is the
+// top-level block. Inside a function only its own frames (from fn_base up) and
+// the top-level bindings (below marks[1]) are visible.
+
+fn find(m: Machine, name: str) -> i64 {
+    let i = m.vars.len() - 1
+    while i >= m.fn_base {
+        if m.vars[i].name == name {
+            return i
+        }
+        i -= 1
+    }
+    if m.fn_base > 0 {
+        let g = m.vars.len()
+        if m.marks.len() > 1 {
+            g = m.marks[1]
+        }
+        let j = g - 1
+        while j >= 0 {
+            if m.vars[j].name == name {
+                return j
+            }
+            j -= 1
+        }
+    }
+    -1
+}
+
+fn declared_here(m: Machine, name: str) -> bool {
+    let i = m.marks[m.marks.len() - 1]
+    while i < m.vars.len() {
+        if m.vars[i].name == name {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn leave(mut m: Machine, mark: i64) !alloc {
+    while m.vars.len() > mark {
+        let _ = m.vars.pop()
+    }
+    let _ = m.marks.pop()
+}
+
+// ---------- evaluation ----------
+
+fn eval(mut m: Machine, e: Expr, line: i64) !alloc !io -> Result(Value, i64) {
+    match e {
+        .lit(v) => .ok(v),
+        .read(name) => {
+            let i = find(m, name)
+            if i < 0 {
+                return .err(line)
+            }
+            .ok(m.vars[i].val)
+        }
+        .invoke(name, args) => {
+            let vals: Vec(Value) = []
+            for a in args {
+                vals.push(eval(mut m, a, line)?)
+            }
+            let .some(def) = m.fns.get(name) else { return .err(line) }
+            if vals.len() != def.params.len() {
+                return .err(line)
+            }
+            call_fn(mut m, def, vals)
+        }
+        .bin(op, l, r) => {
+            let a = eval(mut m, l, line)?
+            let b = eval(mut m, r, line)?
+            match apply(op, a, b) {
+                .some(v) => .ok(v),
+                .none => .err(line),
+            }
+        }
+    }
+}
+
+fn truth(mut m: Machine, e: Expr, line: i64) !alloc !io -> Result(bool, i64) {
+    match eval(mut m, e, line)? {
+        .num(n) => .ok(n != 0),
+        .txt(_) => .err(line),
+    }
+}
+
+fn call_fn(mut m: Machine, def: FnDef, args: Vec(Value)) !alloc !io -> Result(Value, i64) {
+    let saved = m.fn_base
+    let mark = m.vars.len()
+    m.marks.push(mark)
+    m.fn_base = mark
+    let k = 0
+    while k < def.params.len() {
+        m.vars.push(Binding { name: def.params[k], val: args[k] })
+        k += 1
+    }
+    let r = exec_list(mut m, def.body)
+    leave(mut m, mark)
+    m.fn_base = saved
+    match r? {
+        .back(v) => .ok(v),
+        .plain => .err(def.end_line),
+    }
+}
+
+fn exec_list(mut m: Machine, stmts: Vec(Stmt)) !alloc !io -> Result(Flow, i64) {
+    for s in stmts {
+        match exec(mut m, s)? {
+            .back(v) => return .ok(.back(v)),
+            .plain => {}
+        }
+    }
+    .ok(.plain)
+}
+
+fn run_block(mut m: Machine, stmts: Vec(Stmt)) !alloc !io -> Result(Flow, i64) {
+    let mark = m.vars.len()
+    m.marks.push(mark)
+    let r = exec_list(mut m, stmts)
+    leave(mut m, mark)
+    r
+}
+
+fn exec(mut m: Machine, s: Stmt) !alloc !io -> Result(Flow, i64) {
+    match s {
+        .decl(line, name, e) => {
+            let v = eval(mut m, e, line)?
+            if declared_here(m, name) {
+                return .err(line)
+            }
+            m.vars.push(Binding { name: name, val: v })
+            .ok(.plain)
+        }
+        .assign(line, name, e) => {
+            let v = eval(mut m, e, line)?
+            let i = find(m, name)
+            if i < 0 {
+                return .err(line)
+            }
+            m.vars[i].val = v
+            .ok(.plain)
+        }
+        .show(line, e) => {
+            let v = eval(mut m, e, line)?
+            print(to_text(v))
+            .ok(.plain)
+        }
+        .give(line, e) => {
+            let v = eval(mut m, e, line)?
+            .ok(.back(v))
+        }
+        .cond(line, c, then_b, else_b) => {
+            if truth(mut m, c, line)? {
+                run_block(mut m, then_b)
+            } else {
+                run_block(mut m, else_b)
+            }
+        }
+        .repeat(line, c, body) => {
+            while truth(mut m, c, line)? {
+                match run_block(mut m, body)? {
+                    .back(v) => return .ok(.back(v)),
+                    .plain => {}
+                }
+            }
+            .ok(.plain)
+        }
+    }
+}
+
+// ---------- main ----------
+
+fn main() !io !alloc !proc {
+    let text = io.read_all()
+    let lines: Vec(Line) = []
+    let num = 0
+    for raw in text.split("\n") {
+        num += 1
+        let toks = tokenize(raw.trim())
+        if toks.len() > 0 {
+            lines.push(Line { num: num, toks: toks })
+        }
+    }
+    let fns: HashMap(str, FnDef) = HashMap.new()
+    let prog = Prog { lines: lines, pos: 0, fns: fns }
+    let body = parse_block(mut prog)
+    let marks: Vec(i64) = []
+    marks.push(0)
+    let vars: Vec(Binding) = []
+    let top = Machine { vars: vars, marks: marks, fn_base: 0, fns: prog.fns }
+    match exec_list(mut top, body) {
+        .ok(_) => {}
+        .err(line) => {
+            let _ = io.write_error("ERROR ${line}\n".bytes())
+            proc.exit(2)
+        }
+    }
+}

@@ -1,0 +1,175 @@
+import "std/fs"
+import "std/env"
+
+// Queue state lives in STATE: first line is the next ID to issue, then one line per
+// remaining job: ID TAB WORKER TAB EXPIRY TAB TEXT. WORKER is "-" while never leased.
+// Every command runs under an exclusive lock on LOCK and replaces STATE atomically
+// (write_atomic syncs and renames), so a killed process leaves either the old or the new state.
+const STATE = "queue.dat"
+const LOCK = "queue.lock"
+
+struct Job {
+    id: i64
+    worker: str
+    expiry: i64
+    text: str
+}
+
+struct State {
+    next: i64
+    jobs: Vec(Job)
+}
+
+fn number(s: str, least: i64) -> Option(i64) {
+    if s.len() == 0 || s.len() > 10 { return .none }
+    if s.len() > 1 && s.byte(0) == '0' { return .none }
+    for i in 0..s.len() {
+        if s.byte(i) < '0' || s.byte(i) > '9' { return .none }
+    }
+    let v = s.to_i64() ?? -1
+    if v < least || v > 1000000000 { return .none }
+    .some(v)
+}
+
+fn printable(s: str) -> bool {
+    if s.len() < 1 || s.len() > 200 { return false }
+    for i in 0..s.len() {
+        if s.byte(i) < 32 || s.byte(i) > 126 { return false }
+    }
+    true
+}
+
+fn worker_ok(w: str) -> bool {
+    if w.len() < 1 || w.len() > 20 { return false }
+    for i in 0..w.len() {
+        let b = w.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) { return false }
+    }
+    true
+}
+
+fn load() !alloc !fs -> Result(State) {
+    let st = State { next: 1, jobs: [] }
+    if !fs.exists(STATE) { return .ok(st) }
+    let lines = fs.read_text(STATE)?.lines()
+    st.next = lines[0].to_i64() ?? 1
+    for k in 1..lines.len() {
+        let p = lines[k].split("\t")
+        st.jobs.push(Job { id: p[0].to_i64() ?? 0, worker: p[1], expiry: p[2].to_i64() ?? 0, text: p[3] })
+    }
+    .ok(st)
+}
+
+fn save(st: State) !alloc !fs -> Result(unit) {
+    let out = "${st.next}\n"
+    for j in st.jobs {
+        out += "${j.id}\t${j.worker}\t${j.expiry}\t${j.text}\n"
+    }
+    fs.write_atomic(STATE, out.bytes())?
+    .ok
+}
+
+fn cmd_add(text: str) !alloc !fs -> Result(Vec(str)) {
+    if !printable(text) { return .err(error("bad text")) }
+    let st = load()?
+    let id = st.next
+    st.next += 1
+    st.jobs.push(Job { id: id, worker: "-", expiry: 0, text: text })
+    save(st)?
+    let out: Vec(str) = []
+    out.push("${id}")
+    .ok(out)
+}
+
+fn cmd_take(worker: str, secs: i64, now: i64) !alloc !fs -> Result(Vec(str)) {
+    let st = load()?
+    let found: i64 = -1
+    for i in 0..st.jobs.len() {
+        // unleased jobs have expiry 0, which every NOW reaches
+        if found < 0 && now >= st.jobs[i].expiry { found = i }
+    }
+    let out: Vec(str) = []
+    if found < 0 {
+        out.push("EMPTY")
+        return .ok(out)
+    }
+    st.jobs[found].worker = worker
+    st.jobs[found].expiry = now + secs
+    let j = st.jobs[found]
+    save(st)?
+    out.push("${j.id} ${j.text}")
+    .ok(out)
+}
+
+fn cmd_done(id: i64, worker: str, now: i64) !alloc !fs -> Result(Vec(str)) {
+    let st = load()?
+    let idx: i64 = -1
+    for i in 0..st.jobs.len() {
+        if st.jobs[i].id == id { idx = i }
+    }
+    if idx < 0 { return .err(error("no such job")) }
+    let j = st.jobs[idx]
+    if j.worker != worker || now >= j.expiry { return .err(error("not leased to worker")) }
+    let _ = st.jobs.remove(idx)
+    save(st)?
+    let out: Vec(str) = []
+    out.push("OK")
+    .ok(out)
+}
+
+fn cmd_list(now: i64) !alloc !fs -> Result(Vec(str)) {
+    let st = load()?
+    let out: Vec(str) = []
+    for j in st.jobs {
+        if now >= j.expiry {
+            out.push("${j.id} READY ${j.text}")
+        } else {
+            out.push("${j.id} ${j.worker} ${j.expiry} ${j.text}")
+        }
+    }
+    .ok(out)
+}
+
+fn run(argv: Vec(str)) !alloc !fs -> Result(Vec(str)) {
+    let n = argv.len()
+    if n == 0 { return .err(error("no action")) }
+    let cmd = argv[0]
+    if cmd == "add" && n == 2 && printable(argv[1]) {
+        return cmd_add(argv[1])
+    }
+    if cmd == "take" && n == 4 && worker_ok(argv[1]) {
+        let secs = number(argv[2], 1) ?? -1
+        let now = number(argv[3], 0) ?? -1
+        if secs < 0 || now < 0 { return .err(error("bad numbers")) }
+        return cmd_take(argv[1], secs, now)
+    }
+    if cmd == "done" && n == 4 && worker_ok(argv[2]) {
+        let id = number(argv[1], 1) ?? -1
+        let now = number(argv[3], 0) ?? -1
+        if id < 0 || now < 0 { return .err(error("bad numbers")) }
+        return cmd_done(id, argv[2], now)
+    }
+    if cmd == "list" && n == 2 {
+        match number(argv[1], 0) {
+            .some(now) => return cmd_list(now)
+            .none => return .err(error("bad NOW"))
+        }
+    }
+    .err(error("unknown action"))
+}
+
+fn main() !io !fs !env !alloc !time -> Result(unit) {
+    match fs.lock(LOCK, 60000) {
+        .err(_) => print("ERR")
+        .ok(guard) => {
+            match run(env.args()) {
+                .ok(lines) => {
+                    for l in lines { print(l) }
+                }
+                .err(_) => print("ERR")
+            }
+            let _ = guard
+        }
+    }
+    .ok
+}

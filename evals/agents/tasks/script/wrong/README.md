@@ -1,0 +1,5 @@
+- `1.py` Rounds division toward negative infinity.
+- `2.py` Makes the caller's local variables visible to the callee.
+- `3.py` Treats shadowing as redeclaration.
+- `4.py` Skips overflow checking for multiplication.
+- `5.py` Reports a missing return at the call site.

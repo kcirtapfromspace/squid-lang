@@ -1,0 +1,24 @@
+{
+ "task": "csv",
+ "language": "go",
+ "run": 1,
+ "model": "claude-haiku-5-5",
+ "said": "finished",
+ "stopped": "success",
+ "built": true,
+ "passed": 17,
+ "of": 18,
+ "failed": [
+  [
+   "quotes",
+   "expected (0, b'OK 1 1 3 a,\"b\"\\nEND 1 0\\n', b''), got (0, b'ERR 1 SYNTAX\\nEND 0 1\\n', b'')"
+  ]
+ ],
+ "minutes": 0.73,
+ "turns": 5,
+ "usd": 0.0083,
+ "output_tokens": 9811,
+ "compiled": 2,
+ "manual": 0,
+ "lines": 218
+}

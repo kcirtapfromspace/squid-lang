@@ -1,0 +1,314 @@
+import "std/io"
+
+const DQ = 34
+const COMMA = 44
+const CR = 13
+const LF = 10
+const BS = 92
+const QTY_BAD = 9000000000
+
+struct Rec {
+    next: i64
+    syntax: bool
+    content_end: i64
+    fields: Vec(Vec(u8))
+}
+
+struct Verdict {
+    reason: str
+    id: i64
+    qty: i64
+}
+
+// Skips through the next LF (or to EOF), ignoring quotes. The record is rejected.
+fn fail(b: Vec(u8), at: i64) -> Rec {
+    let p = at
+    while p < b.len() && b[p].to_i64() != LF {
+        p += 1
+    }
+    let next = p
+    if p < b.len() {
+        next = p + 1
+    }
+    Rec { next: next, syntax: true, content_end: p, fields: [] }
+}
+
+// Parses one record starting at `start`. Sets `syntax` on a quoting violation.
+fn parse_record(b: Vec(u8), start: i64) !alloc -> Rec {
+    let n = b.len()
+    let fields: Vec(Vec(u8)) = []
+    let p = start
+    while true {
+        let cur: Vec(u8) = []
+        if p < n && b[p].to_i64() == DQ {
+            p += 1
+            let closed = false
+            while !closed {
+                if p >= n {
+                    return fail(b, p)
+                }
+                if b[p].to_i64() == DQ {
+                    if p + 1 < n && b[p + 1].to_i64() == DQ {
+                        cur.push(34)
+                        p += 2
+                    } else {
+                        p += 1
+                        closed = true
+                    }
+                } else {
+                    cur.push(b[p])
+                    p += 1
+                }
+            }
+            // After the closing quote: separator, record end or EOF only.
+            if p < n {
+                let c = b[p].to_i64()
+                let crlf = c == CR && p + 1 < n && b[p + 1].to_i64() == LF
+                if c != COMMA && c != LF && !crlf {
+                    return fail(b, p)
+                }
+            }
+            fields.push(cur)
+            if p >= n {
+                return Rec { next: n, syntax: false, content_end: n, fields: fields }
+            }
+            let d = b[p].to_i64()
+            if d == COMMA {
+                p += 1
+                continue
+            }
+            if d == LF {
+                return Rec { next: p + 1, syntax: false, content_end: p, fields: fields }
+            }
+            return Rec { next: p + 2, syntax: false, content_end: p, fields: fields }
+        }
+        // Unquoted field.
+        while p < n {
+            let c = b[p].to_i64()
+            if c == COMMA || c == LF {
+                break
+            }
+            if c == CR && p + 1 < n && b[p + 1].to_i64() == LF {
+                break
+            }
+            if c == DQ {
+                return fail(b, p)
+            }
+            cur.push(b[p])
+            p += 1
+        }
+        fields.push(cur)
+        if p >= n {
+            return Rec { next: n, syntax: false, content_end: n, fields: fields }
+        }
+        let d = b[p].to_i64()
+        if d == COMMA {
+            p += 1
+            continue
+        }
+        if d == LF {
+            return Rec { next: p + 1, syntax: false, content_end: p, fields: fields }
+        }
+        return Rec { next: p + 2, syntax: false, content_end: p, fields: fields }
+    }
+}
+
+// Strict UTF-8 check of bytes [from, to).
+fn valid_utf8(b: Vec(u8), from: i64, to: i64) -> bool {
+    let i = from
+    while i < to {
+        let c = b[i].to_i64()
+        if c < 128 {
+            i += 1
+        } else {
+            let need = 0
+            let lo = 128
+            let hi = 191
+            if c >= 194 && c <= 223 {
+                need = 1
+            } else if c == 224 {
+                need = 2
+                lo = 160
+            } else if c >= 225 && c <= 236 {
+                need = 2
+            } else if c == 237 {
+                need = 2
+                hi = 159
+            } else if c >= 238 && c <= 239 {
+                need = 2
+            } else if c == 240 {
+                need = 3
+                lo = 144
+            } else if c >= 241 && c <= 243 {
+                need = 3
+            } else if c == 244 {
+                need = 3
+                hi = 143
+            } else {
+                return false
+            }
+            if i + need >= to {
+                return false
+            }
+            let second = b[i + 1].to_i64()
+            if second < lo || second > hi {
+                return false
+            }
+            let k = 2
+            while k <= need {
+                let t = b[i + k].to_i64()
+                if t < 128 || t > 191 {
+                    return false
+                }
+                k += 1
+            }
+            i += need + 1
+        }
+    }
+    true
+}
+
+// A positive id of 1 through 2147483647, or 0 when invalid.
+fn id_value(s: Vec(u8)) -> i64 {
+    if s.len() == 0 {
+        return 0
+    }
+    let v = 0
+    let big = false
+    let i = 0
+    while i < s.len() {
+        let c = s[i].to_i64()
+        if c < 48 || c > 57 {
+            return 0
+        }
+        if v >= 1000000000000 {
+            big = true
+        } else {
+            v = v * 10 + (c - 48)
+        }
+        i += 1
+    }
+    if big || v < 1 || v > 2147483647 {
+        return 0
+    }
+    v
+}
+
+// A quantity in -2147483648 through 2147483647, or QTY_BAD when invalid.
+fn qty_value(s: Vec(u8)) -> i64 {
+    let i = 0
+    let neg = false
+    if s.len() > 0 && s[0].to_i64() == 45 {
+        neg = true
+        i = 1
+    }
+    if i >= s.len() {
+        return QTY_BAD
+    }
+    let v = 0
+    let big = false
+    while i < s.len() {
+        let c = s[i].to_i64()
+        if c < 48 || c > 57 {
+            return QTY_BAD
+        }
+        if v >= 1000000000000 {
+            big = true
+        } else {
+            v = v * 10 + (c - 48)
+        }
+        i += 1
+    }
+    if big {
+        return QTY_BAD
+    }
+    if neg {
+        if v > 2147483648 {
+            return QTY_BAD
+        }
+        return 0 - v
+    }
+    if v > 2147483647 {
+        return QTY_BAD
+    }
+    v
+}
+
+fn verdict(raw: Vec(u8), start: i64, r: Rec, seen: HashMap(i64, bool)) -> Verdict {
+    if r.syntax {
+        return Verdict { reason: "SYNTAX", id: 0, qty: 0 }
+    }
+    if !valid_utf8(raw, start, r.content_end) {
+        return Verdict { reason: "UTF8", id: 0, qty: 0 }
+    }
+    if r.fields.len() != 3 {
+        return Verdict { reason: "COUNT", id: 0, qty: 0 }
+    }
+    let id = id_value(r.fields[0])
+    let qty = qty_value(r.fields[2])
+    if id == 0 {
+        return Verdict { reason: "ID", id: 0, qty: 0 }
+    }
+    if qty == QTY_BAD {
+        return Verdict { reason: "QTY", id: 0, qty: 0 }
+    }
+    if seen.contains(id) {
+        return Verdict { reason: "DUP", id: 0, qty: 0 }
+    }
+    Verdict { reason: "", id: id, qty: qty }
+}
+
+// Label escaping: backslash, CR and LF become \\, \r and \n.
+fn escape(s: Vec(u8)) !alloc -> Vec(u8) {
+    let out: Vec(u8) = []
+    for c in s {
+        let x = c.to_i64()
+        if x == BS {
+            out.push(92)
+            out.push(92)
+        } else if x == CR {
+            out.push(92)
+            out.push(114)
+        } else if x == LF {
+            out.push(92)
+            out.push(110)
+        } else {
+            out.push(c)
+        }
+    }
+    out
+}
+
+fn main() !io !alloc -> Result(unit) {
+    let raw = io.read_bytes()
+    let n = raw.len()
+    let pos = 0
+    if n >= 3 && raw[0].to_i64() == 239 && raw[1].to_i64() == 187 && raw[2].to_i64() == 191 {
+        pos = 3
+    }
+    let out: Vec(u8) = []
+    let seen: HashMap(i64, bool) = HashMap.new()
+    let num = 0
+    let accepted = 0
+    let rejected = 0
+    while pos < n {
+        num += 1
+        let start = pos
+        let r = parse_record(raw, pos)
+        pos = r.next
+        let v = verdict(raw, start, r, seen)
+        if v.reason == "" {
+            seen[v.id] = true
+            accepted += 1
+            out.extend("OK ${num} ${v.id} ${v.qty} ".bytes())
+            out.extend(escape(r.fields[1]))
+            out.push(10)
+        } else {
+            rejected += 1
+            out.extend("ERR ${num} ${v.reason}\n".bytes())
+        }
+    }
+    out.extend("END ${accepted} ${rejected}\n".bytes())
+    let _ = io.write_bytes(out)
+    .ok
+}

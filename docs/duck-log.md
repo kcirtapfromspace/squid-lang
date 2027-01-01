@@ -20709,3 +20709,13 @@ was before, and after that:
 4. `db.transaction` begins as a reader. Two processes that both read and then write get in each other's way; the chapter on databases says how to wait for the turn to write.
 
 Left for now: `std/csv` gives all or nothing. Whoever wants the good records of a broken file has to read it himself.
+
+## Round 39: the first trial with models, 2026-12-31
+
+60 runs of Claude Haiku 5.5 with four tasks in Squid, Go and Python. Squid 20 of 20, Go and Python 19 of 20 each: no difference that means anything, and tasks that were too easy. Squid takes twice the time and money. The text in `evals/agents/README.md` says both, and what went wrong on the way:
+
+1. **A round without a result.** The settings forbade every command that writes, so no model could try its program. Nobody would have seen it in the table alone: most programs passed all tests. What the models wrote about themselves gave it away ("not finished": could not run anything). So: read what the runs say before the numbers.
+2. **Tests that outlive their run.** A model started 300 loops to try its queue under load and could not stop them, as the cage hides processes. They ran for twenty minutes next to everything else. `run.py` now follows all that a run starts, by family and by name, and ends it.
+3. **Two answers.** Where something ran on in the background, a model answers twice, and the cost of the second answer was lost.
+
+What the tasks' solutions in Squid had turned up was changed after the round, not before: Round 38.

@@ -1,0 +1,5 @@
+- `1.py` Gives leftover cents to the last recipients.
+- `2.py` Rounds half-cent fees down.
+- `3.py` Applies batch updates directly to live balances.
+- `4.py` Converts decimal input through floating point and truncates.
+- `5.py` Allows repeated accounts in a command.

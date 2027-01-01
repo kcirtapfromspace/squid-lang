@@ -1,0 +1,193 @@
+import "std/bigint"
+import "std/io"
+import "std/proc"
+
+enum Value { number(i64), text(str) }
+
+struct Scope {
+    parent: i64
+    vars: HashMap(str, Value) = HashMap.new()
+}
+
+struct Program {
+    lines: Vec(Vec(str)) = []
+    jump: HashMap(i64, i64) = HashMap.new()
+    functions: HashMap(str, i64) = HashMap.new()
+}
+
+fn tokenize(line: str) !alloc -> Vec(str) {
+    let words: Vec(str) = []
+    let i = 0
+    while i < line.len() {
+        if line.byte(i) == ' ' {
+            i += 1
+            continue
+        }
+        let start = i
+        if line.byte(i) == '"' {
+            i += 1
+            while line.byte(i) != '"' { i += 1 }
+            i += 1
+        } else {
+            while i < line.len() && line.byte(i) != ' ' { i += 1 }
+        }
+        words.push(line[start..i])
+    }
+    words
+}
+
+// Link each block header to its next delimiter, and loop ends back to headers.
+fn parse(source: str) !alloc -> Program {
+    let p = Program {}
+    let stack: Vec(i64) = []
+    for i, line in source.split("\n") {
+        let words = tokenize(line)
+        p.lines.push(words)
+        if words.is_empty() { continue }
+        let op = words[0]
+        if op == "fn" { p.functions[words[1]] = i }
+        if op == "else" || op == "end" {
+            let start = stack.pop() ?? 0
+            p.jump[start] = i
+            if p.lines[start][0] == "while" { p.jump[i] = start }
+        }
+        if op == "if" || op == "while" || op == "fn" || op == "else" { stack.push(i) }
+    }
+    p
+}
+
+fn truth(b: bool) -> Value {
+    .number(if b { 1 } else { 0 })
+}
+
+// Narrow every intermediate result before evaluating the enclosing expression.
+fn binary(left: Value, op: str, right: Value) !alloc -> Option(Value) {
+    if let .text(a) = left {
+        let .text(b) = right else { return .none }
+        if op == "+" { return .some(.text(a + b)) }
+        if op == "==" { return .some(truth(a == b)) }
+        return .none
+    }
+    let .number(x) = left else { return .none }
+    let .number(y) = right else { return .none }
+    if op == "<" { return .some(truth(x < y)) }
+    if op == "==" { return .some(truth(x == y)) }
+    let a = bigint.from(x)
+    let b = bigint.from(y)
+    let result = match op {
+        "+" => a.add(b)
+        "-" => a.sub(b)
+        "*" => a.mul(b)
+        _ => {
+            let .ok(d) = a.divmod(b) else { return .none }
+            d.q
+        }
+    }
+    .some(.number(result.to_i64()?))
+}
+
+fn lookup(scopes: Vec(Scope), name: str) -> Option(i64) {
+    let i = scopes.len() - 1
+    while i >= 0 {
+        if scopes[i].vars.contains(name) { return .some(i) }
+        i = scopes[i].parent
+    }
+    .none
+}
+
+fn eval(p: Program, mut scopes: Vec(Scope), line: i64, mut pos: i64) !alloc !io -> Result(Value, i64) {
+    let words = p.lines[line]
+    let token = words[pos]
+    pos += 1
+    if token == "(" {
+        if words[pos] == "call" {
+            let name = words[pos + 1]
+            pos += 2
+            let args: Vec(Value) = []
+            while words[pos] != ")" {
+                args.push(eval(p, mut scopes, line, mut pos)?)
+            }
+            pos += 1
+            let start = p.functions.get(name).ok_or(line)?
+            let header = p.lines[start]
+            if args.len() != header.len() - 2 { return .err(line) }
+            // A function sees globals, never the caller's locals.
+            let frame = Scope { parent: 0 }
+            for i, value in args { frame.vars[header[i + 2]] = value }
+            let depth = scopes.len()
+            scopes.push(frame)
+            let result = execute(p, mut scopes, start + 1, p.jump[start])?
+            while scopes.len() > depth { let _ = scopes.pop() }
+            return result.ok_or(p.jump[start])
+        }
+        let left = eval(p, mut scopes, line, mut pos)?
+        let op = words[pos]
+        pos += 1
+        let right = eval(p, mut scopes, line, mut pos)?
+        pos += 1
+        return binary(left, op, right).ok_or(line)
+    }
+    if token.starts_with("\"") { return .ok(.text(token[1..token.len() - 1])) }
+    if let .some(n) = token.to_i64() { return .ok(.number(n)) }
+    let owner = lookup(scopes, token).ok_or(line)?
+    .ok(scopes[owner].vars[token])
+}
+
+fn execute(p: Program, mut scopes: Vec(Scope), start: i64, stop: i64) !alloc !io -> Result(Option(Value), i64) {
+    let pc = start
+    while pc < stop {
+        let line = pc
+        pc += 1
+        let words = p.lines[line]
+        if words.is_empty() { continue }
+        let op = words[0]
+        if op == "fn" {
+            pc = p.jump[line] + 1
+            continue
+        }
+        if op == "else" || op == "end" {
+            let _ = scopes.pop()
+            if op == "else" { pc = p.jump[line] + 1 }
+            else { pc = p.jump.get(line) ?? pc }
+            continue
+        }
+        let local = scopes.len() - 1
+        let pos = if op == "let" || op == "set" { 2 } else { 1 }
+        let value = eval(p, mut scopes, line, mut pos)?
+        match op {
+            "return" => return .ok(.some(value))
+            "print" => match value {
+                .number(n) => print("${n}")
+                .text(s) => print(s)
+            }
+            "let" => {
+                if scopes[local].vars.contains(words[1]) { return .err(line) }
+                scopes[local].vars[words[1]] = value
+            }
+            "set" => {
+                let owner = lookup(scopes, words[1]).ok_or(line)?
+                scopes[owner].vars[words[1]] = value
+            }
+            _ => {
+                let .number(n) = value else { return .err(line) }
+                if n == 0 {
+                    let next = p.jump[line]
+                    pc = next + 1
+                    if p.lines[next][0] == "end" { continue }
+                }
+                scopes.push(Scope { parent: local })
+            }
+        }
+    }
+    .ok(.none)
+}
+
+fn main() !alloc !io !proc {
+    let p = parse(io.read_all())
+    let scopes = [Scope { parent: -1 }]
+    if let .err(line) = execute(p, mut scopes, 0, p.lines.len()) {
+        let _ = io.flush()
+        let _ = io.write_error("ERROR ${line + 1}\n".bytes())
+        proc.exit(2)
+    }
+}

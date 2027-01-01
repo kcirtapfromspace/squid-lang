@@ -1,0 +1,19 @@
+{
+ "task": "ledger",
+ "language": "squid",
+ "run": 3,
+ "model": "claude-haiku-5-5",
+ "said": "finished",
+ "stopped": "success",
+ "built": true,
+ "passed": 21,
+ "of": 21,
+ "failed": [],
+ "minutes": 1.62,
+ "turns": 8,
+ "usd": 0.0198,
+ "output_tokens": 21921,
+ "compiled": 2,
+ "manual": 2,
+ "lines": 197
+}

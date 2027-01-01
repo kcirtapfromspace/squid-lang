@@ -1,0 +1,24 @@
+{
+ "task": "csv",
+ "language": "python",
+ "run": 3,
+ "model": "claude-haiku-5-5",
+ "said": "finished",
+ "stopped": "success",
+ "built": true,
+ "passed": 17,
+ "of": 18,
+ "failed": [
+  [
+   "id range",
+   "expected (0, b'ERR 1 ID\\nERR 2 ID\\nERR 3 ID\\nEND 0 3\\n', b''), got (1, b'', b'Traceback (most recent call last):\\n  File \"/private/tmp/squid-trial/runs/7e5c6476/main.py\", line 160, in <module>\\n    main()\\n    ~~~~^^\\n  File \"/private/tmp/squid-trial/runs/7e5c6476/main.py\", line 121, in main\\n    id_s = fields[0].decode(\\'ascii\\')\\nUnicodeDecodeError: \\'ascii\\' codec can\\'t decode byte 0xd9 in pos"
+  ]
+ ],
+ "minutes": 0.79,
+ "turns": 4,
+ "usd": 0.0088,
+ "output_tokens": 10771,
+ "compiled": 1,
+ "manual": 0,
+ "lines": 160
+}

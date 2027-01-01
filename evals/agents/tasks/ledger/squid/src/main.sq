@@ -1,0 +1,100 @@
+import "std/io"
+
+const LIMIT = 9000000000000000
+
+fn valid_name(s: str) !alloc -> bool {
+    s.len() >= 1 && s.len() <= 16 && s.bytes().all(|c| (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))
+}
+
+fn unsigned(s: str) -> i64 {
+    if s.starts_with("-") { return -1 }
+    s.to_i64() ?? -1
+}
+
+fn cents(s: str) !alloc -> i64 {
+    let [whole, fraction] = s.split(".") else { return 0 }
+    if fraction.len() != 2 || unsigned(whole) < 0 || unsigned(fraction) < 0 { return 0 }
+    let value = (whole + fraction).to_i64() ?? 0
+    if value > LIMIT { 0 } else { value }
+}
+
+fn move(mut accounts: HashMap(str, i64), source: str, amount: i64, targets: Vec(str)) !alloc -> bool {
+    let n = targets.len()
+    if amount == 0 || amount > accounts[source] || n < 1 || n > 100 { return false }
+    if targets.contains(source) || HashSet.from(targets).len() != n { return false }
+    let shares: Vec(i64) = []
+    for i, name in targets {
+        let share = amount / n + (if i < amount % n { 1 } else { 0 })
+        let .some(balance) = accounts.get(name) else { return false }
+        if balance + share > LIMIT { return false }
+        shares.push(share)
+    }
+    accounts[source] -= amount
+    for i, name in targets { accounts[name] += shares[i] }
+    true
+}
+
+fn apply(mut accounts: HashMap(str, i64), words: Vec(str)) !alloc -> bool {
+    if words.len() < 2 { return false }
+    let name = words[1]
+    if words[0] == "open" {
+        if words.len() != 2 || !valid_name(name) || accounts.contains(name) { return false }
+        accounts[name] = 0
+        return true
+    }
+    let .some(balance) = accounts.get(name) else { return false }
+    match words {
+        ["deposit", _, s] => {
+            let amount = cents(s)
+            if amount == 0 || balance + amount > LIMIT { return false }
+            accounts[name] += amount
+            true
+        }
+        ["fee", _, s] => {
+            let rate = unsigned(s)
+            if rate < 0 || rate > 10000 { return false }
+            // Multiply only the remainder before rounding, to stay within i64.
+            let fee = balance / 10000 * rate + (balance % 10000 * rate + 5000) / 10000
+            accounts[name] -= fee
+            true
+        }
+        ["transfer", _, target, s] => move(mut accounts, name, cents(s), [target])
+        ["split", _, s, count, ..] => {
+            if unsigned(count) != words.len() - 4 { return false }
+            move(mut accounts, name, cents(s), words[4..])
+        }
+        _ => false
+    }
+}
+
+fn main() !alloc !io {
+    let accounts: HashMap(str, i64) = HashMap.new()
+    let lines = io.read_all().split("\n")
+    let i = 0
+    while i < lines.len() {
+        let line = lines[i]
+        i += 1
+        if line == "" && i == lines.len() { break }
+        let ok = true
+        if line == "begin" {
+            let pending = accounts
+            while i < lines.len() && lines[i] != "end" {
+                if ok { ok = apply(mut pending, lines[i].split(" ")) }
+                i += 1
+            }
+            if i == lines.len() { ok = false }
+            if ok { accounts = pending }
+            i += 1
+        } else {
+            let words = line.split(" ")
+            if let ["balance", name] = words && accounts.contains(name) {
+                let value = accounts[name]
+                let fraction = "${value % 100}".pad_start(2, "0")
+                print("${value / 100}.${fraction}")
+                continue
+            }
+            ok = apply(mut accounts, words)
+        }
+        print(if ok { "OK" } else { "ERR" })
+    }
+}

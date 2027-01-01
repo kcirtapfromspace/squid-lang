@@ -1,0 +1,19 @@
+{
+ "task": "script",
+ "language": "go",
+ "run": 4,
+ "model": "claude-haiku-5-5",
+ "said": "finished",
+ "stopped": "success",
+ "built": true,
+ "passed": 24,
+ "of": 24,
+ "failed": [],
+ "minutes": 6.7,
+ "turns": 8,
+ "usd": 0.0205,
+ "output_tokens": 24552,
+ "compiled": 1,
+ "manual": 0,
+ "lines": 449
+}

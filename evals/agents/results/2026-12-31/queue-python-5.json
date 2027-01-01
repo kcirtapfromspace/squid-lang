@@ -1,0 +1,19 @@
+{
+ "task": "queue",
+ "language": "python",
+ "run": 5,
+ "model": "claude-haiku-5-5",
+ "said": "finished",
+ "stopped": "success",
+ "built": true,
+ "passed": 24,
+ "of": 24,
+ "failed": [],
+ "minutes": 0.72,
+ "turns": 5,
+ "usd": 0.0072,
+ "output_tokens": 8522,
+ "compiled": 2,
+ "manual": 0,
+ "lines": 146
+}
