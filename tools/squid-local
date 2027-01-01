@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""Run a pinned local Squid compiler. Emit a single report for a human or an agent."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+
+
+def fail(args, message):
+    if args.json:
+        print(json.dumps(dict(action=args.action, error=message, exit=2)))
+    else:
+        print(f"squid-local: {message}", file=sys.stderr)
+    return 2
+
+
+def check_edits(rows):
+    """Preview exactly the byte spans offered by the compiler. Never change files."""
+    edits = []
+    for row in rows:
+        if "fix" not in row:
+            continue
+        fix = row["fix"]
+        span = fix["span"]
+        path = Path(span["file"])
+        if path.suffix == ".sq" and path.is_file():
+            old = path.read_bytes()[span["start"]:span["end"]].decode()
+            edits.append({"span": span, "before": old, "after": fix["text"]})
+    return edits
+
+
+def explain_copy(row):
+    """A nearby assignment is a lead only. A sample does not identify the live owner."""
+    source = Path(row["file"])
+    if not source.is_file() or source.suffix != ".sq":
+        return
+    lines = source.read_text().splitlines()
+    at = row["line"] - 1
+    if not 0 <= at < len(lines):
+        return
+    row["statement"] = lines[at].strip()
+    name = re.match(r"(\w+)\s*(?:\.|\[|\+=)", row["statement"])
+    if not name:
+        return
+    target = name.group(1)
+    for i in range(at - 1, max(at - 25, -1), -1):
+        text = lines[i].strip()
+        if text.startswith(("fn ", "pub fn ", "}")):
+            break
+        binding = re.fullmatch(r"let\s+(\w+)\s*=\s*(\w+)", text)
+        if binding and target in binding.groups():
+            row["possible_alias"] = {"line": i + 1, "statement": text}
+            break
+        if re.match(r"(?:let\s+)?" + re.escape(target) + r"\s*=", text):
+            break
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--compiler", default=os.getenv("SQUIDC", "squidc"))
+    p.add_argument("--lock", type=Path, default=Path(".squid-toolchain.json"))
+    p.add_argument("--json", action="store_true")
+    p.add_argument("action", choices=["pin", "check", "test", "build", "profile"])
+    p.add_argument("args", nargs=argparse.REMAINDER, help="squidc arguments including --filter or --samples")
+    args = p.parse_args()
+    try:
+        return invoke(args)
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        return fail(args, str(exc))
+
+
+def invoke(args):
+    binary = shutil.which(args.compiler)
+    if not binary:
+        return fail(args, f"compiler not found: {args.compiler}")
+    binary = str(Path(binary).resolve())
+    pin = args.lock
+    if args.action == "pin" and args.args:
+        return fail(args, "pin takes no compiler arguments")
+    if args.action == "pin" and pin.exists():
+        return fail(args, f"pin already exists at {pin}")
+    wanted = json.loads(pin.read_text()) if pin.exists() else None
+    if pin.exists() and (not isinstance(wanted, dict) or not {"sha256", "version"} <= wanted.keys()):
+        return fail(args, f"invalid pin at {pin}")
+    actual = {"sha256": hashlib.sha256(Path(binary).read_bytes()).hexdigest()}
+    # Check identity before asking an incompatible compiler even for its version.
+    if wanted is None or wanted["sha256"] == actual["sha256"]:
+        actual["version"] = subprocess.check_output([binary, "version"], text=True).strip()
+    report = dict(compiler=actual, path=binary, lock=str(pin), action=args.action)
+    if args.action == "pin":
+        with pin.open("x") as f:
+            json.dump(actual, f, indent=2)
+            f.write("\n")
+        report.update(pinned=True, exit=0)
+    elif wanted is not None and wanted != actual:
+        report.update(error="Compiler differs from the project pin. Select the matching binary with --compiler.",
+                      expected=wanted, exit=2)
+    else:
+        cmd = [binary, args.action]
+        if args.action != "build":
+            cmd.append("--json")
+        cmd += args.args
+        r = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+        report.update(pinned=wanted is not None, argv=cmd, cwd=str(Path.cwd()), exit=r.returncode, stderr=r.stderr)
+        try:
+            if args.action == "profile":
+                # Program output precedes the final, multiline profile.
+                start = r.stdout.rfind('{\n "seconds":')
+                if start < 0:
+                    report["stdout"] = r.stdout
+                else:
+                    report["stdout"] = r.stdout[:start]
+                    report["profile"] = json.loads(r.stdout[start:])
+                    for row in report["profile"]["copies"]:
+                        explain_copy(row)
+            elif args.action in ("test", "check"):
+                rows = [json.loads(line) for line in r.stdout.splitlines() if line]
+                report["records"] = rows
+                if args.action == "check":
+                    report["edits"] = check_edits(rows)
+            else:
+                report["stdout"] = r.stdout
+        except json.JSONDecodeError:
+            report["stdout"] = r.stdout
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False))
+    else:
+        print(actual.get("version", "compiler"), actual["sha256"][:12], "pinned" if report.get("pinned") else "unverified")
+        if "error" in report:
+            print(report["error"], report["expected"], file=sys.stderr)
+        if "argv" in report:
+            print(shlex.join(report["argv"]))
+            for item in report.get("records", []):
+                if "span" in item and "message" in item:
+                    s = item["span"]
+                    print(f'{s["file"]}:{s["line"]}:{s["col"]} {item["code"]} {item["message"]}')
+                else:
+                    print(item)
+            for edit in report.get("edits", []):
+                print(f'  replace {edit["before"]!r} with {edit["after"]!r}')
+            if "profile" in report:
+                for row in sorted(report["profile"]["copies"], key=lambda x: -x["bytes"]):
+                    print(f'{row["file"]}:{row["line"]}  {row["bytes"]:,} bytes in {row["count"]:,} copies')
+                    if "possible_alias" in row:
+                        clue = row["possible_alias"]
+                        print(f'  possible alias at line {clue["line"]}: {clue["statement"]}')
+            print(report.get("stdout", ""), end="")
+            print(report["stderr"], end="", file=sys.stderr)
+    return report.get("exit", 0)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

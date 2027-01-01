@@ -1,0 +1,4 @@
+fn main() !alloc {
+    let xs = [1, 2, 3]
+    xs.copy_within(1, 9223372036854775807, 0)
+}

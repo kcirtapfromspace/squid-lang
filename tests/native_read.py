@@ -347,7 +347,7 @@ ROWS = [
             t = sq_add_i64(t, (int64_t)(*(uint16_t *)sq_vec_at(x, i, sizeof(uint16_t), &S0)), &S0); t = sq_add_i64(t, (*(T5 *)sq_vec_at(y, i, sizeof(T5), &S0)).f0, &S0);
         }
         say(t); SqVec * z = v; sq_retain((SqHdr *)z); (*(T3 *)sq_vec_mut(&z, ((int64_t)2), &D3, &S0)).f1 = ((int32_t)42); say((int64_t)((T3 *)v->data)[2].f1); say((int64_t)((T3 *)z->data)[2].f1);
-        void *data = sq_vec_data(z); bool mine = false; SqVec * u = z; sq_retain((SqHdr *)u); (*(T3 *)sq_seen_mut(&z, &data, &mine, n, ((int64_t)5), &D3, &S0)).f1 = ((int32_t)43); (*(T3 *)sq_seen_mut(&z, &data, &mine, n, ((int64_t)6), &D3, &S0)).f1 = ((int32_t)44);
+        void *data = sq_vec_data(z); bool mine = false; SqVec * u = z; sq_retain((SqHdr *)u); (*(T3 *)sq_seen_mut(&z, &data, &mine, n, ((int64_t)5), &D3, &S0, sizeof(T3))).f1 = ((int32_t)43); (*(T3 *)sq_seen_mut(&z, &data, &mine, n, ((int64_t)6), &D3, &S0, sizeof(T3))).f1 = ((int32_t)44);
         say((int64_t)mine); say((int64_t)((T3 *)u->data)[5].f1); say((int64_t)((T3 *)z->data)[5].f1); say((int64_t)((T3 *)z->data)[6].f1);
         sq_vec_drop(u, &D3); sq_vec_drop(z, &D3); sq_vec_drop(v, &D3); sq_vec_drop(w, &D7); sq_vec_drop(x, &sq_t_u16); sq_vec_drop(y, &D5); say(sq_vec_len(((SqVec *)0)));""", ""),
     ("trap: an element that is not there", "SqVec * v = ((SqVec *)0); say((*(int64_t *)sq_vec_at(v, ((int64_t)0), sizeof(int64_t), &S0)));", "index 0"),

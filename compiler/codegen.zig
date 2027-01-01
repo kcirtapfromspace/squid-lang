@@ -1833,7 +1833,7 @@ const Fun = struct {
                 };
                 const v = f.address(x.obj, .unit);
                 const t = f.temp();
-                if (x.seen) |l| f.line("{s} *{s} = sq_seen_mut({s}, &{s}, &{s}, {s}, {s}, {s}, {s});", .{ f.g.cType(x.elem), t, v, l.data, l.mine, l.len, x.index.code, f.g.desc(x.elem), f.site(x.span) }) else f.line("{s} *{s} = sq_vec_mut({s}, {s}, {s}, {s});", .{ f.g.cType(x.elem), t, v, x.index.code, f.g.desc(x.elem), f.site(x.span) });
+                if (x.seen) |l| f.line("{s} *{s} = sq_seen_mut({s}, &{s}, &{s}, {s}, {s}, {s}, {s}, sizeof({s}));", .{ f.g.cType(x.elem), t, v, l.data, l.mine, l.len, x.index.code, f.g.desc(x.elem), f.site(x.span), f.g.cType(x.elem) }) else f.line("{s} *{s} = sq_vec_mut({s}, {s}, {s}, {s});", .{ f.g.cType(x.elem), t, v, x.index.code, f.g.desc(x.elem), f.site(x.span) });
                 return t;
             },
             .entry => |x| {

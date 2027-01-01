@@ -178,11 +178,11 @@ static inline SqPool *sq_pool(void) {
     return SQ_LIKELY(p != 0) ? p : sq_pool_new();
 }
 
-/// A block whose size the one who frees it knows: `sq_block_free` gets the same `n`. A block that grows goes through `sq_block_grow`, with the size that it `had`.
+/// A block whose size the one who frees it knows: `sq_block_free` gets the same `n`. A block that grows goes through `sq_block_grow`, with the size that it `had`, and how much of that is `used`.
 #if defined(SQ_LEAKS) || defined(SQ_TSAN)
 // The tools want to see every block. That sizes agree is checked here.
 #define sq_block(n) sq_alloc(n)
-void *sq_block_grow(void *p, size_t had, size_t n);
+void *sq_block_grow(void *p, size_t had, size_t used, size_t n);
 void sq_block_free(void *p, size_t n);
 #else
 void *sq_block_new(SqPool *p, size_t k);
@@ -212,7 +212,7 @@ static inline void sq_block_free(void *block, size_t n) {
     }
     free(block);
 }
-void *sq_block_grow(void *p, size_t had, size_t n);
+void *sq_block_grow(void *p, size_t had, size_t used, size_t n);
 #endif
 
 // ---- types, described for the generic parts of the runtime
@@ -451,6 +451,7 @@ static inline void sq_vec_push(SqVec **v, const void *elem, const SqType *t) { s
 /// In a program the element is a variable of its type.
 #define sqx_Vec_push(v, elem, t) sq_vec_put(v, elem, t, sizeof *(elem))
 _Noreturn void sq_trap_slice(const SqSite *site, int64_t from, int64_t to, int64_t len);
+_Noreturn void sq_trap_word(const SqSite *site, int64_t at, int64_t n, int64_t len);
 /// `v.extend(more[from..to])` in one step. `more` may be `*v` itself.
 static inline void sq_vec_extend_part(SqVec **v, const SqVec *more, int64_t from, int64_t to, const SqType *t, const SqSite *site) {
     int64_t len = sq_vec_len(more);
@@ -495,18 +496,37 @@ static inline void sqx_heap__soon(int64_t far, int64_t i, int64_t n, const SqTyp
 // Four or eight bytes at once, the lowest first, as every system that we compile for has them in memory.
 static inline uint32_t sqx_bytes_u32_le(const SqVec *v, int64_t at, const SqSite *site) {
     int64_t len = sq_vec_len(v);
-    if (SQ_UNLIKELY(at < 0 || at > len - 4)) sq_trap_slice(site, at, (int64_t)((uint64_t)at + 4), len);
+    if (SQ_UNLIKELY(at < 0 || at > len - 4)) sq_trap_word(site, at, 4, len);
     uint32_t x;
     memcpy(&x, v->data + at, sizeof x);
     return x;
 }
 static inline uint64_t sqx_bytes_u64_le(const SqVec *v, int64_t at, const SqSite *site) {
     int64_t len = sq_vec_len(v);
-    if (SQ_UNLIKELY(at < 0 || at > len - 8)) sq_trap_slice(site, at, (int64_t)((uint64_t)at + 8), len);
+    if (SQ_UNLIKELY(at < 0 || at > len - 8)) sq_trap_word(site, at, 8, len);
     uint64_t x;
     memcpy(&x, v->data + at, sizeof x);
     return x;
 }
+static inline uint16_t sqx_bytes_u16_le(const SqVec *v, int64_t at, const SqSite *site) {
+    int64_t len = sq_vec_len(v);
+    if (SQ_UNLIKELY(at < 0 || at > len - 2)) sq_trap_word(site, at, 2, len);
+    uint16_t x;
+    memcpy(&x, v->data + at, sizeof x);
+    return x;
+}
+/// `sq_vec_own` for bytes that somebody else holds as well.
+void sq_bytes_own(SqVec **v);
+/// Where to write `n` bytes from `at` on. They have to be there already.
+static inline char *sq_bytes_place(SqVec **v, int64_t at, int64_t n, const SqSite *site) {
+    int64_t len = sq_vec_len(*v);
+    if (SQ_UNLIKELY(at < 0 || at > len - n)) sq_trap_word(site, at, n, len);
+    if (SQ_UNLIKELY(!sq_unique(&(*v)->h))) sq_bytes_own(v);
+    return (*v)->data + at;
+}
+static inline void sqx_bytes_set_u16_le(SqVec **v, int64_t at, uint16_t x, const SqSite *site) { memcpy(sq_bytes_place(v, at, 2, site), &x, sizeof x); }
+static inline void sqx_bytes_set_u32_le(SqVec **v, int64_t at, uint32_t x, const SqSite *site) { memcpy(sq_bytes_place(v, at, 4, site), &x, sizeof x); }
+static inline void sqx_bytes_set_u64_le(SqVec **v, int64_t at, uint64_t x, const SqSite *site) { memcpy(sq_bytes_place(v, at, 8, site), &x, sizeof x); }
 // How many bytes from `a[i]` and `b[j]` on are equal, `max` at most. Eight at a time: the lowest bit that differs is in the first byte that does.
 static inline int64_t sqx_bytes_same(const SqVec *a, int64_t i, const SqVec *b, int64_t j, int64_t max, const SqSite *site) {
     int64_t la = sq_vec_len(a), lb = sq_vec_len(b);
@@ -549,14 +569,14 @@ static inline void *sq_seen_at(void *data, int64_t len, int64_t i, uint32_t size
     return (char *)data + i * size;
 }
 /// `mine`: this loop has written before, so nobody else holds the elements.
-static inline void *sq_seen_mut(SqVec **v, void **data, bool *mine, int64_t len, int64_t i, const SqType *t, const SqSite *site) {
+static inline void *sq_seen_mut(SqVec **v, void **data, bool *mine, int64_t len, int64_t i, const SqType *t, const SqSite *site, uint32_t stride) {
     if (SQ_UNLIKELY((uint64_t)i >= (uint64_t)len)) sq_trap_index(site, i, len);
     if (SQ_UNLIKELY(!*mine)) {
         sq_vec_own(v, 0, t);
         *data = (*v)->data;
         *mine = true;
     }
-    return (char *)*data + i * t->size;
+    return (char *)*data + i * stride;
 }
 
 // `rows[at][i]` in a loop that changes neither `rows` nor `at`: `data` and `len` are those of `rows[at]`, or null and 0

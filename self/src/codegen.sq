@@ -2470,7 +2470,7 @@ fn Fun.address(mut self, mut g: Gen, p: Place, ty: i64) !alloc !panic -> str {
             let d = g.desc(elem)
             let st = self.site(mut g, span)
             if let .some(l) = seen {
-                self.line(g, "${c} *${t} = sq_seen_mut(${v}, &${l.data}, &${l.mine}, ${l.len}, ${index.code}, ${d}, ${st});")
+                self.line(g, "${c} *${t} = sq_seen_mut(${v}, &${l.data}, &${l.mine}, ${l.len}, ${index.code}, ${d}, ${st}, sizeof(${c}));")
             } else {
                 self.line(g, "${c} *${t} = sq_vec_mut(${v}, ${index.code}, ${d}, ${st});")
             }

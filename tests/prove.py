@@ -49,6 +49,8 @@ OVER = "overflow"
 CUT = "character"
 BAD = [
     ("slice", "[1, 2, 3, 4], 0", "eight bytes with four asked for", "fn eight(a: Vec(u8), i: i64) -> u64 requires i >= 0 && i + 4 <= a.len() { bytes.u64_le(a, i) }"),
+    ("slice", "3", "writes four bytes with three asked for", "fn four(i: i64) !alloc requires i >= 0 && i <= 3 { let a: Vec(u8) = [1, 2, 3, 4, 5, 6]; bytes.set_u32_le(mut a, i, 7) }"),
+    (POST, "", "bytes written over are not as before", "fn written_over() !alloc -> i64 ensures result == 1 { let a: Vec(u8) = [1, 2, 3, 4]; bytes.set_u32_le(mut a, 0, 7); a[0].to_i64() }"),
     ("slice", "[1], 0", "compares from past the end", "fn past(a: Vec(u8), i: i64) -> i64 requires i >= 0 && i < a.len() { bytes.same(a, i, a, i + 2, 9) }"),
     (POST, "[1, 1]", "may compare fewer than asked", "fn fewer(a: Vec(u8)) -> i64 ensures result == 9 { bytes.same(a, 0, a, 0, 9) }"),
     (POST, "", "trusted callback", "fn different() -> bool ensures result { wrapper() == wrapper() }"),
@@ -168,6 +170,8 @@ BAD = [
 GOOD = [
     "fn common(a: Vec(u8), b: Vec(u8)) -> i64 ensures result >= 0 && result <= a.len() && result <= b.len() { bytes.same(a, 0, b, 0, 100) }",
     "fn word(a: Vec(u8), i: i64) -> u32 requires i >= 0 && i + 4 <= a.len() { bytes.u32_le(a, i) }",
+    "fn halfword(a: Vec(u8), i: i64) -> u16 requires i >= 0 && i + 2 <= a.len() { bytes.u16_le(a, i) }",
+    "fn write(mut a: Vec(u8), i: i64) !alloc requires i >= 0 && i + 8 <= a.len() ensures a.len() == old(a).len() { bytes.set_u64_le(mut a, i, 7); bytes.set_u32_le(mut a, i + 4, 7); bytes.set_u16_le(mut a, i + 6, 7) }",
     'fn at() -> u32 { "é".code_at(1) }',
     "fn inside(a: [i64;4], i: i64) -> i64 requires 0 <= i && i < 4 { a[i] }",
     "fn counted(a: [u8;300]) -> i64 ensures result >= 0 { let n = 0; for i in 0..a.len() { n += a[i].to_i64() & 1 }; n }",

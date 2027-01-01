@@ -136,11 +136,34 @@ void *sq_alloc_n(int64_t n, size_t size) {
     if (SQ_UNLIKELY(n < 0 || (uint64_t)n > PTRDIFF_MAX / (size ? size : 1))) sq_trap(0, "out of memory");
     return sq_alloc((size_t)n * size);
 }
+#if defined(__wasm__) || defined(__APPLE__)
+#ifdef __wasm__
+// `realloc` of the C library there copies one byte at a time.
+#define SQ_MOVED (SQ_SMALL + 1)
+#else
+// What `realloc` of macOS leaves behind when it moves a large block, it never gives back: as much as the block was.
+#define SQ_MOVED (1 << 20)
+size_t malloc_size(const void *);
+#endif
+/// A larger block with what was `used` of the old one. Nothing where there is no room for both: the old one may still grow where it is.
+static SQ_UNUSED void *sq_moved(void *p, size_t used, size_t n) {
+    void *q = malloc(n);
+    if (!q) return 0;
+    memcpy(q, p, used);
+    free(p);
+    return q;
+}
+#endif
 void *sq_realloc(void *p, size_t n) {
     sq_profile_note(SQ_ALLOC, (int64_t)n, 1 << 18);
-    p = realloc(p, n);
-    if (SQ_UNLIKELY(!p)) sq_trap(0, "out of memory");
-    return p;
+    void *q = 0;
+#ifdef __APPLE__
+    size_t had = p ? malloc_size(p) : 0;
+    if (had >= SQ_MOVED && n > had) q = sq_moved(p, had, n);
+#endif
+    if (!q) q = realloc(p, n);
+    if (SQ_UNLIKELY(!q)) sq_trap(0, "out of memory");
+    return q;
 }
 void *sq_realloc_n(void *p, int64_t n, size_t size) {
     if (SQ_UNLIKELY(n < 0 || (uint64_t)n > PTRDIFF_MAX / (size ? size : 1))) sq_trap(0, "out of memory");
@@ -193,7 +216,14 @@ void *sq_block_new(SqPool *p, size_t k) {
 }
 /// A small one goes back to where it came from, and the larger one comes from where it will go. With `realloc`, texts that grow
 /// would take from one size and give to another, until as many wait there as there is room for, in every thread.
-void *sq_block_grow(void *p, size_t had, size_t n) {
+void *sq_block_grow(void *p, size_t had, size_t used SQ_UNUSED, size_t n) {
+#ifdef SQ_MOVED
+    void *moved = had >= SQ_MOVED && n > had ? sq_moved(p, used, n) : 0;
+    if (moved) {
+        sq_profile_note(SQ_ALLOC, (int64_t)n, 1 << 18);
+        return moved;
+    }
+#endif
     if (had > SQ_SMALL) return sq_realloc(p, n <= SQ_SMALL ? (n + 15) / 16 * 16 : n);
     if (n <= (had + 15) / 16 * 16) return p;
     void *q = sq_block(n);
@@ -211,7 +241,7 @@ void sq_block_free(void *p, size_t n SQ_UNUSED) {
 #endif
     free(p);
 }
-void *sq_block_grow(void *p, size_t had SQ_UNUSED, size_t n) {
+void *sq_block_grow(void *p, size_t had SQ_UNUSED, size_t used SQ_UNUSED, size_t n) {
 #if defined(SQ_LEAKS) && !defined(__wasm__) && !defined(SQ_RUNNER)
     if (__sanitizer_get_allocated_size(p) != had) sq_trap(0, "a block grows from another size than it was made with; this is a fault in Squid");
 #endif
@@ -371,7 +401,7 @@ char *sq_str_grow(SqStr *s, int64_t n) {
     if (cap < s->len * 2) cap = s->len * 2;
     if ((uint64_t)cap > max) cap = (int64_t)max;
     if (b && sq_unique(&b->h) && s->ptr == sq_str_data(b)) {
-        b = sq_block_grow(b, sizeof(SqStrBuf) + (size_t)b->cap, sizeof(SqStrBuf) + (size_t)cap);
+        b = sq_block_grow(b, sizeof(SqStrBuf) + (size_t)b->cap, sizeof(SqStrBuf) + (size_t)s->len, sizeof(SqStrBuf) + (size_t)cap);
         b->cap = cap;
         s->buf = &b->h;
         s->ptr = sq_str_data(b);
@@ -1095,7 +1125,7 @@ __attribute__((noinline)) void sq_vec_make(SqVec **v, int64_t extra, const SqTyp
     }
     int64_t cap = x->cap * 2 < need ? need : x->cap * 2;
     if ((uint64_t)cap > max) cap = (int64_t)max;
-    x = sq_block_grow(x, sizeof(SqVec) + (size_t)x->cap * t->size, sizeof(SqVec) + (size_t)cap * t->size);
+    x = sq_block_grow(x, sizeof(SqVec) + (size_t)x->cap * t->size, sizeof(SqVec) + (size_t)x->len * t->size, sizeof(SqVec) + (size_t)cap * t->size);
     sq_vec_capacity(x, cap);
     *v = x;
 }
@@ -1241,6 +1271,7 @@ static void sqx_Vec_remove(void *out, SqVec **v, int64_t i, const SqType *t, con
     memmove(at, at + t->size, (size_t)(n - i - 1) * t->size);
     (*v)->len--;
 }
+void sq_bytes_own(SqVec **v) { sq_vec_own(v, 0, &sq_t_u8); }
 static void sqx_Vec_swap(SqVec **v, int64_t i, int64_t j, const SqType *t, const SqSite *site) {
     char *a = sq_vec_mut(v, i, t, site), *b = sq_vec_mut(v, j, t, site);
     for (uint32_t k = 0; k < t->size; k++) {
@@ -1264,6 +1295,8 @@ void sq_trap_slice(const SqSite *site, int64_t from, int64_t to, int64_t len) {
     snprintf(m, sizeof m, "the slice %" PRId64 "..%" PRId64 " is out of range; the length is %" PRId64, from, to, len);
     sq_trap(site, m);
 }
+/// `n` bytes from `at` on are not all there. The end is not told beyond the largest number.
+void sq_trap_word(const SqSite *site, int64_t at, int64_t n, int64_t len) { sq_trap_slice(site, at, at > INT64_MAX - n ? INT64_MAX : at + n, len); }
 static SqVec *sqx_Vec_slice(SqVec *v, int64_t from, int64_t to, const SqType *t, const SqSite *site) {
     if (from < 0 || to > sq_vec_len(v) || from > to) sq_trap_slice(site, from, to, sq_vec_len(v));
     SqVec *r = sq_vec_with(to - from, t);
@@ -1273,6 +1306,32 @@ static SqVec *sqx_Vec_slice(SqVec *v, int64_t from, int64_t to, const SqType *t,
     if (t->retain)
         for (int64_t i = 0; i < r->len; i++) t->retain(r->data + i * t->size);
     return r;
+}
+/// Writes `n` elements over those from `at` on, which are there and belong to nobody else. What is new has one owner more before what was there has one less.
+static void sq_vec_write(SqVec *v, int64_t at, const char *from, int64_t n, const SqType *t) {
+    char *to = v->data + at * t->size;
+    if (t->retain)
+        for (int64_t i = 0; i < n; i++) t->retain(from + i * t->size);
+    if (t->drop)
+        for (int64_t i = 0; i < n; i++) t->drop(to + i * t->size);
+    memmove(to, from, (size_t)n * t->size);
+}
+static void sqx_Vec_copy_within(SqVec **v, int64_t from, int64_t to, int64_t at, const SqType *t, const SqSite *site) {
+    int64_t len = sq_vec_len(*v);
+    if (from < 0 || to > len || from > to) sq_trap_slice(site, from, to, len);
+    if (at < 0 || at > len - (to - from)) sq_trap_word(site, at, to - from, len);
+    if (from == to || from == at) return;
+    sq_vec_own(v, 0, t);
+    sq_vec_write(*v, at, (*v)->data + from * t->size, to - from, t);
+}
+static void sqx_Vec_copy_from(SqVec **v, int64_t at, SqVec *other, int64_t from, int64_t to, const SqType *t, const SqSite *site) {
+    int64_t len = sq_vec_len(*v);
+    if (from < 0 || to > sq_vec_len(other) || from > to) sq_trap_slice(site, from, to, sq_vec_len(other));
+    if (at < 0 || at > len - (to - from)) sq_trap_word(site, at, to - from, len);
+    if (from == to) return;
+    // `other` can be the same list. It has an owner of its own then, so that this makes a copy.
+    sq_vec_own(v, 0, t);
+    sq_vec_write(*v, at, other->data + from * t->size, to - from, t);
 }
 static void sqx_Vec_reverse(SqVec **v, const SqType *t) {
     for (int64_t i = 0, j = sq_vec_len(*v) - 1; i < j; i++, j--) sqx_Vec_swap(v, i, j, t, 0);

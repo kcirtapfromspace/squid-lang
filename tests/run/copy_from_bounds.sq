@@ -1,0 +1,7 @@
+fn main() !io !alloc {
+    let xs = [1, 2, 3]
+    let more = [4, 5]
+    xs.copy_from(0, more, 0, 2)
+    print("${xs}")
+    xs.copy_from(9223372036854775807, more, 0, 2)
+}
