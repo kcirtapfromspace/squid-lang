@@ -17,6 +17,7 @@ sort_by_key i16 582ce9c4016289d4
 sort_by_key i32 4eb2467950fa4dc6
 sort_by_key u32 33fc345655a040cd
 sort_by_key asked 300 times
+sort texts alike 4dc135c90931bbd7
 sort_by i64 1542932a8d5ab56
 sort_by Plain fd491a893f88449e
 sort_by Row fd491a893f88449e
@@ -24,3 +25,15 @@ sort_by Wide 235f5b7d88496131
 heap turns 171d2756cdb6559a
 heap smallest_by c9503f6c8bdb958a
 heap no order f466d6759b1d72d4
+heap of i64 6c8212eb976de1
+heap of u64 dcc6f18be38d7342
+heap of u8 d63cb79275c46794
+heap of i8 b461ff21fe928700
+heap of i16 e1e19fc50d276b64
+heap of u16 cbb872b039411413
+heap of i32 308577d52b8c7cc1
+heap of u32 9c5977670d14ff6c
+heap of str 80a0b866f7c4ceb
+heap of f64 d7734a98ed3990a8
+heap long 404ded77cfb2b474
+heap long, by 793f648fe79474b5

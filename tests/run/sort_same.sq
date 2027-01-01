@@ -287,6 +287,44 @@ fn by_question() !alloc !panic !io !thread {
     for i in 1..100 { must(sorted[i - 1].k <= sorted[i].k, "sort_by with a copy", 100, 2) }
 }
 
+/// Texts that the eight bytes after their shared beginning do not tell apart, all or many of them: only the whole text
+/// does, and a shorter one comes first.
+fn alike() !alloc !panic !io {
+    let h: u64 = 0
+    let g = Gen { s: 99 }
+    for n in [2, 3, 127, 128, 129, 300, 1000] {
+        for way in 0..6 {
+            let all: Vec(Row) = []
+            for i in 0..n {
+                let r = g.below(7)
+                let s = if way == 0 { "shared beginning" + "\0".repeat(r % 3) }
+                    else if way == 1 { "shared beginning, and the same eight" + name(r) }
+                    else if way == 2 { "\0".repeat(r) }
+                    else if way == 3 { "same".repeat(3) + "x".repeat(r) + "y" }
+                    else if way == 4 { "shared" + "\0".repeat(8) + name(r % 4) }
+                    else { ["", "\0", "a", "a\0", "a\0\0\0\0\0\0\0", "a\0\0\0\0\0\0\0\0", "a\0\0\0\0\0\0\0b"][r] }
+                all.push(Row { id: i, k: r, name: s })
+            }
+            let plain = all.map(|r| r.name)
+            plain.sort()
+            for i, s in plain {
+                if i > 0 { must(!(s < plain[i - 1]), "sort, texts alike", n, way) }
+                h = mix(h, text(s))
+            }
+            let sorted = all
+            sorted.sort_by_key(|r| r.name)
+            for i, r in sorted {
+                if i > 0 {
+                    let last = sorted[i - 1]
+                    must(last.name < r.name || (last.name == r.name && last.id < r.id), "sort_by_key, texts alike", n, way)
+                }
+                h = mix(h, word(r.id))
+            }
+        }
+    }
+    print("sort texts alike ${h.to_hex()}")
+}
+
 struct Job { id: i64, due: i64, name: str }
 
 /// Pushes and pops in turns. What comes out is the least of what is in, and which of several equal ones is as before.
@@ -331,12 +369,64 @@ fn queue(n: i64, kind: i64) !alloc !panic -> u64 {
     h
 }
 
+/// A heap in the order of its elements: pushes and pops in turns, a copy that goes its own way, and a heap from a list.
+/// Every element that comes out is written down as it is, so that equal ones that are not the same (the two zeros, NaN
+/// with other bits) must come out in the turn they do today.
+fn own<T: Ord>(xs: Vec(T), value: fn(T) -> u64, n: i64, kind: i64) !alloc !panic -> u64 {
+    let h: u64 = 0
+    let was: u64 = 0
+    let is: u64 = 0
+    let q = heap.new<T>()
+    let copy = q
+    for i, x in xs {
+        was = bag(was, value(x))
+        q.push(x)
+        if i == n / 2 { copy = q }
+        if i % 3 == 2 || i % 11 == 0 {
+            let .some(y) = q.pop() else { panic("an empty heap") }
+            if let .some(z) = q.peek() { h = mix(h, value(z)) }
+            is = bag(is, value(y))
+            h = mix(h, value(y))
+        }
+    }
+    must(q.len() <= n && copy.len() <= n / 2 + 1, "heap of its own order, length", n, kind)
+    while let .some(y) = q.pop() {
+        is = bag(is, value(y))
+        h = mix(h, value(y))
+    }
+    must(was == is && q.is_empty() && q.pop() == .none, "heap of its own order lost something", n, kind)
+    while let .some(y) = copy.pop() { h = mix(h, value(y)) }
+    let all = heap.Heap.from(xs)
+    let shared = all
+    is = 0
+    if let .some(y) = all.peek() { h = mix(h, value(y)) }
+    while let .some(y) = all.pop() {
+        is = bag(is, value(y))
+        h = mix(h, value(y))
+    }
+    must(was == is && shared.len() == n, "Heap.from lost something", n, kind)
+    h
+}
+
 fn heaps() !alloc !panic !io {
     let h: [u64; 4] = [0; 4]
+    let o: [u64; 10] = [0; 10]
     for n in [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 33, 63, 64, 65, 127, 129, 500, 3000] {
         for kind in 0..KINDS {
             h[0] = mix(h[0], queue(n, kind))
             let xs = keys(n, kind)
+            let fs: Vec(f64) = []
+            for i, k in xs { fs.push(special(i, k)) }
+            o[0] = mix(o[0], own(xs, |x| word(x), n, kind))
+            o[1] = mix(o[1], own(xs.map(|x| x.wrap_u64()), |x| x, n, kind))
+            o[2] = mix(o[2], own(xs.map(|x| x.wrap_u8()), |x| x.to_u64(), n, kind))
+            o[3] = mix(o[3], own(xs.map(|x| x.wrap_i8()), |x| word(x.to_i64()), n, kind))
+            o[4] = mix(o[4], own(xs.map(|x| x.wrap_i16()), |x| word(x.to_i64()), n, kind))
+            o[5] = mix(o[5], own(xs.map(|x| x.wrap_u16()), |x| x.to_u64(), n, kind))
+            o[6] = mix(o[6], own(xs.map(|x| x.wrap_i32()), |x| word(x.to_i64()), n, kind))
+            o[7] = mix(o[7], own(xs.map(|x| x.wrap_u32()), |x| x.to_u64(), n, kind))
+            o[8] = mix(o[8], own(xs.map(|x| name(x)), |t| text(t), n, kind))
+            o[9] = mix(o[9], own(fs, |x| x.to_bits(), n, kind))
             let all = heap.Heap.from(xs)
             let sorted = xs
             sorted.sort()
@@ -364,11 +454,21 @@ fn heaps() !alloc !panic !io {
         }
     }
     for i, what in ["turns", "smallest_by", "no order"] { print("heap ${what} ${h[i].to_hex()}") }
+    for i, what in ["i64", "u64", "u8", "i8", "i16", "u16", "i32", "u32", "str", "f64"] { print("heap of ${what} ${o[i].to_hex()}") }
+    // A heap long enough to be given hints on its way down, with an order of its own and with one that the program gives.
+    let long = keys(40009, 0)
+    print("heap long ${own(long, |x| word(x), 40009, 0).to_hex()}")
+    let jobs = heap.by<Plain>(|a, b| a.k < b.k)
+    for i, k in long { jobs.push(Plain { id: i, k: k.mod(5000) }) }
+    let far: u64 = 0
+    while let .some(j) = jobs.pop() { far = mix(mix(far, word(j.id)), word(j.k)) }
+    print("heap long, by ${far.to_hex()}")
 }
 
 fn main() !alloc !panic !io !thread {
     numbers()
     by_key()
+    alike()
     by_question()
     heaps()
 }

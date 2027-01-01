@@ -1471,6 +1471,90 @@ static void sqx_Vec_sort(SqVec **v, const SqType *t) {
     sq_vec_drop(order, &sq_t_i64);
 }
 
+// ---- the heap of `std/heap` for elements with an order of their own
+
+/// `Heap.push` and `Heap.down` of `std/heap`, for numbers and texts in their own order. They ask what the Squid there asks
+/// of an order that the program gave, in the same turn, and move what it moves: the same elements come out in the same
+/// turn.
+#define SQ_HEAP(name, E, LESS) \
+    static void sq_heap_up_##name(E *a, int64_t i, E x) { \
+        while (i > 0) { \
+            int64_t p = (i - 1) / 2; \
+            if (!LESS(x, a[p])) break; \
+            a[i] = a[p]; \
+            i = p; \
+        } \
+        a[i] = x; \
+    } \
+    static void sq_heap_down_##name(E *a, int64_t n, int64_t start, E x) { \
+        int64_t i = start, far = n >= SQ_HEAP_FAR / (int64_t)sizeof(E) ? (int64_t)(uintptr_t)a : 0; \
+        while (i < n / 2) { \
+            int64_t j = 2 * i + 1; \
+            sq_heap_soon(far, i, n, sizeof(E)); \
+            if (j + 1 < n && LESS(a[j + 1], a[j])) j++; \
+            a[i] = a[j]; \
+            i = j; \
+        } \
+        while (i > start) { \
+            int64_t p = (i - 1) / 2; \
+            if (LESS(a[p], x)) break; \
+            a[i] = a[p]; \
+            i = p; \
+        } \
+        a[i] = x; \
+    }
+#define SQ_HEAP_MAKE(KIND, name, E, LESS) \
+    SQ_HEAP(name, E, LESS) \
+    bool sq_heap_less_##name(SqEnv *env SQ_UNUSED, E a, E b) { return LESS(a, b); }
+SQ_HEAP_KINDS(SQ_HEAP_MAKE)
+#define SQ_HEAP_OWN(KIND, name, E, LESS) \
+    case KIND: sq_fn_drop(*order), *order = (SqFn){(void (*)(void))sq_heap_less_##name, 0}; return;
+/// The runtime's own `<` in the place of `order`, for a type that has one: see `sqx_heap__plain`.
+static void sqx_heap__less(SqFn *order, const SqType *t) {
+    switch (t->kind) { SQ_HEAP_KINDS(SQ_HEAP_OWN) }
+}
+#define SQ_HEAP_UP(KIND, name, E, LESS) \
+    case KIND: sq_heap_up_##name((E *)a, n, *(const E *)x); return;
+#define SQ_HEAP_DOWN(KIND, name, E, LESS) \
+    case KIND: sq_heap_down_##name((E *)a, n, i, *(const E *)x); return;
+_Noreturn SQ_COLD static void sq_heap_kind(void) { sq_trap(0, "a heap of elements without an order of their own; this is a fault in Squid"); }
+
+/// One more element, which the list takes over.
+static void sqx_heap__push_plain(SqVec **xs, void *x, const SqType *t) {
+    int64_t n = sq_vec_len(*xs);
+    sq_vec_own(xs, 1, t);
+    char *a = (*xs)->data;
+    (*xs)->len = n + 1;
+    switch (t->kind) { SQ_HEAP_KINDS(SQ_HEAP_UP) }
+    sq_heap_kind();
+}
+/// `x` goes to place `i` or below it; what was at `i` is written over.
+static void sq_heap_down(SqVec *xs, int64_t i, const void *x, const SqType *t) {
+    char *a = xs->data;
+    int64_t n = xs->len;
+    switch (t->kind) { SQ_HEAP_KINDS(SQ_HEAP_DOWN) }
+    sq_heap_kind();
+}
+/// The first element comes out, and the last one goes down from its place.
+static void sqx_heap__pop_plain(void *out, SqVec **xs, const SqType *t, const SqSite *site) {
+    int64_t n = sq_vec_len(*xs);
+    if (n < 1) sq_trap_index(site, 0, n);
+    sq_vec_own(xs, 0, t);
+    char *a = (*xs)->data;
+    memcpy(out, a, t->size);
+    (*xs)->len = n - 1;
+    // The place after the end still holds the last element, and nothing writes there.
+    if (n > 1) sq_heap_down(*xs, 0, a + (n - 1) * t->size, t);
+}
+/// The element at `i` goes down to where it belongs among those below it.
+static void sqx_heap__settle_plain(SqVec **xs, int64_t i, const SqType *t, const SqSite *site) {
+    int64_t n = sq_vec_len(*xs);
+    if (i < 0 || i >= n) sq_trap_index(site, i, n);
+    sq_vec_own(xs, 0, t);
+    // `sq_heap_down` takes its copy of the element before it writes anything.
+    sq_heap_down(*xs, i, (*xs)->data + i * t->size, t);
+}
+
 // ---- HashMap
 
 static SqMap *sq_map_with(int64_t cap, const SqType *k, const SqType *v, const SqMap *old) {

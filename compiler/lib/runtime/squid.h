@@ -474,6 +474,23 @@ static inline void sq_vec_extend_part(SqVec **v, const SqVec *more, int64_t from
         for (int64_t i = 0; i < n; i++) t->retain(dst + i * t->size);
     x->len += n;
 }
+/// A heap of fewer bytes than this is in the fastest memory anyway.
+enum { SQ_HEAP_FAR = 1 << 15 };
+/// Where a long list lies, as a number for `sqx_heap__soon`; 0 for a short one.
+static inline int64_t sqx_heap__far(const SqVec *v, const SqType *t) {
+    return v && v->len >= SQ_HEAP_FAR / (int64_t)t->size ? (int64_t)(uintptr_t)v->data : 0;
+}
+/// A heap of `n` elements of `size` bytes goes down from place `i` to one of the two below it, and then to one of the four
+/// below those. This tells the processor that those four will be read, so that it fetches them while the two are compared:
+/// a long heap does not lie in the fastest memory, and each step would wait for the one before. It is a hint: nothing is
+/// read, so that an address that is out of date does no harm, and nothing changes but the time.
+static inline void sq_heap_soon(int64_t far, int64_t i, int64_t n, size_t size) {
+    if (!far || i < 0 || n < 7 || i >= (n - 6) / 4) return;
+    uintptr_t at = (uintptr_t)far + ((uintptr_t)i * 4 + 3) * size;
+    __builtin_prefetch((const void *)at);
+    __builtin_prefetch((const void *)(at + 4 * size - 1));
+}
+static inline void sqx_heap__soon(int64_t far, int64_t i, int64_t n, const SqType *t) { sq_heap_soon(far, i, n, t->size); }
 // Four or eight bytes at once, the lowest first, as every system that we compile for has them in memory.
 static inline uint32_t sqx_bytes_u32_le(const SqVec *v, int64_t at, const SqSite *site) {
     int64_t len = sq_vec_len(v);
@@ -636,6 +653,25 @@ typedef struct {
 SQ_APART void sq_fn_gone(SqEnv *e);
 static inline void sq_fn_drop(SqFn f) {
     if (f.env && sq_release(&f.env->h)) sq_fn_gone(f.env);
+}
+
+#define SQ_HEAP_LESS(a, b) ((a) < (b))
+#define SQ_HEAP_LESS_STR(a, b) (sq_str_cmp(a, b) < 0)
+/// Every type that has an order: its kind, its name here, and what it is in C.
+#define SQ_HEAP_KINDS(DO) \
+    DO(SQ_I8, i8, int8_t, SQ_HEAP_LESS) DO(SQ_I16, i16, int16_t, SQ_HEAP_LESS) DO(SQ_I32, i32, int32_t, SQ_HEAP_LESS) DO(SQ_I64, i64, int64_t, SQ_HEAP_LESS) \
+    DO(SQ_U8, u8, uint8_t, SQ_HEAP_LESS) DO(SQ_U16, u16, uint16_t, SQ_HEAP_LESS) DO(SQ_U32, u32, uint32_t, SQ_HEAP_LESS) DO(SQ_U64, u64, uint64_t, SQ_HEAP_LESS) \
+    DO(SQ_F64, f64, double, SQ_HEAP_LESS) DO(SQ_STR, str, SqStr, SQ_HEAP_LESS_STR)
+
+#define SQ_HEAP_ASKS(KIND, name, E, LESS) bool sq_heap_less_##name(SqEnv *env, E a, E b);
+SQ_HEAP_KINDS(SQ_HEAP_ASKS)
+#define SQ_HEAP_IS(KIND, name, E, LESS) \
+    case KIND: return order.fn == (void (*)(void))sq_heap_less_##name;
+/// Whether `order` is the runtime's own `<` for the type, which `heap.new` puts into a heap. Such a heap needs no
+/// questions asked through a function: `squid.c` works it, as the Squid in `std/heap` would.
+static inline bool sqx_heap__plain(SqFn order, const SqType *t) {
+    switch (t->kind) { SQ_HEAP_KINDS(SQ_HEAP_IS) }
+    return false;
 }
 
 // ---- for `squidc debug` (debug.c)

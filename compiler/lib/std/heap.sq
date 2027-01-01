@@ -10,7 +10,11 @@ pub struct Heap(T) { _xs: Vec(T) = [], _before: fn(T, T) -> bool }
 pub fn by<T>(before: fn(T, T) -> bool) -> Heap(T) { Heap { _before: before } }
 
 /// Smallest first. Use heap.new<i64>() for integers.
-pub fn new<T: Ord>() -> Heap(T) { by(|a: T, b: T| a < b) }
+pub fn new<T: Ord>() -> Heap(T) {
+    let less = |a: T, b: T| a < b
+    _less<T>(mut less)
+    by(less)
+}
 
 /// Number waiting.
 pub fn Heap.len<T>(self: Heap(T)) -> i64 { self._xs.len() }
@@ -20,6 +24,7 @@ pub fn Heap.peek<T>(self: Heap(T)) -> Option(T) { self._xs.first() }
 
 /// Insert in logarithmic time.
 pub fn Heap.push<T>(mut self: Heap(T), x: T) !alloc {
+    if _plain<T>(self._before) { return _push_plain(mut self._xs, x) }
     let end = self._xs.len()
     let i = end
     self._xs.push(x)
@@ -39,6 +44,7 @@ pub fn Heap.push<T>(mut self: Heap(T), x: T) !alloc {
 pub fn Heap.pop<T>(mut self: Heap(T)) !alloc -> Option(T) {
     let n = self.len()
     if n <= 1 { return self._xs.pop() }
+    if _plain<T>(self._before) { return .some(_pop_plain(mut self._xs)) }
     let result = self._xs[0]
     let x = self._xs.remove(n - 1)
     self.down(0, x)
@@ -51,10 +57,12 @@ pub fn Heap.pop<T>(mut self: Heap(T)) !alloc -> Option(T) {
 fn Heap.down<T>(mut self: Heap(T), start: i64, x: T) !alloc {
     let n = self.len()
     let i = start
+    let far = _far(self._xs)
     while i < n / 2
         invariant 0 <= i && i < n
     {
         let j = i * 2 + 1
+        _soon<T>(far, i, n)
         if j + 1 < n && (self._before)(self._xs[j + 1], self._xs[j]) { j += 1 }
         self._xs[i] = self._xs[j]
         i = j
@@ -69,6 +77,23 @@ fn Heap.down<T>(mut self: Heap(T), start: i64, x: T) !alloc {
     }
     self._xs[i] = x
 }
+
+/// Where a long list lies, for `_soon`; 0 for a short one, which needs no hints.
+extern fn _far<T>(xs: Vec(T)) -> i64 from "squid"
+
+/// A hint for a long heap of `n` elements that goes down from place `i`: the four places two steps below will be read in a
+/// moment. It reads nothing and changes nothing but the time.
+extern fn _soon<T>(far: i64, i: i64, n: i64) from "squid"
+
+/// Puts the runtime's own `<` for `T` in the place of `order`, which asks the same. `_plain` knows it again: such a heap
+/// is worked by the runtime, with the same questions in the same turn.
+extern fn _less<T>(mut order: fn(T, T) -> bool) from "squid"
+extern fn _plain<T>(order: fn(T, T) -> bool) -> bool from "squid"
+
+/// `push`, `pop` and `down` for numbers and texts in their own order.
+extern fn _push_plain<T>(mut xs: Vec(T), x: T) !alloc from "squid:move"
+extern fn _pop_plain<T>(mut xs: Vec(T)) !alloc -> T from "squid:site"
+extern fn _settle_plain<T>(mut xs: Vec(T), i: i64) !alloc from "squid:site"
 
 /// First n in the given order, using O(n) space. Nonpositive n gives an empty list.
 pub fn smallest_by<T>(xs: Vec(T), n: i64, before: fn(T, T) -> bool) !alloc -> Vec(T) {
@@ -103,7 +128,7 @@ pub fn Heap.from<T: Ord>(items: Vec(T)) !alloc -> Heap(T) {
     let i = h.len() / 2
     while i > 0 {
         i -= 1
-        h.down(i, h._xs[i])
+        _settle_plain(mut h._xs, i)
     }
     h
 }
