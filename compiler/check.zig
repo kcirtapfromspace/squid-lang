@@ -1666,16 +1666,18 @@ const Ctx = struct {
                     if (want != .unit and want != .hole and want != .err) return c.fail("TYP_NO_VALUE", e.span, "this `if` has no `else`, so it has no value; expected {s}", .{s.show(want)});
                     return c.node(.unit, e.span, .{ .if_ = .{ .conds = conds, .then = then, .else_ = null } });
                 }
-                const partial = want == .hole or s.types.mentions(want, .hole);
+                const any_fn = s.types.isAnyFn(want);
+                const flex = want == .hole or any_fn;
+                const partial = want == .hole or s.types.mentions(want, .hole) or any_fn;
                 // `if x { 0 } else { n }`: the 0 is what n is.
                 const first: ?*const Node = if (partial and needsContext(&.{ .kind = .{ .block = f.then }, .span = f.then.span }) and !needsContext(f.else_.?)) c.expr(f.else_.?, want) else null;
-                const then_hint = if (first) |x| (if (x.ty != .never and x.ty != .err) (if (want == .hole and s.types.kind(x.ty) == .fn_) s.types.fnHint(x.ty) else x.ty) else want) else want;
+                const then_hint = if (first) |x| (if (x.ty != .never and x.ty != .err) (if (flex and s.types.kind(x.ty) == .fn_) s.types.fnHint(x.ty) else x.ty) else want) else want;
                 var then = c.block(f.then, then_hint);
                 c.pop();
-                var ty = if (first) |x| (if (x.ty == .never) then.ty else if (want == .hole and then.ty != .never and then.ty != .err) (s.types.joinFn(x.ty, then.ty) orelse then.ty) else then.ty) else then.ty;
+                var ty = if (first) |x| (if (x.ty == .never) then.ty else if (flex and then.ty != .never and then.ty != .err) (s.types.joinFn(x.ty, then.ty) orelse then.ty) else then.ty) else then.ty;
                 const other = if (first) |x| x else blk: {
                     const else_want = if (partial and then.ty != .never and then.ty != .err) then.ty else want;
-                    if (want == .hole and s.types.kind(else_want) == .fn_) {
+                    if (flex and s.types.kind(else_want) == .fn_) {
                         const raw = c.expr(f.else_.?, s.types.fnHint(else_want));
                         if (s.types.joinFn(else_want, raw.ty)) |joined| {
                             ty = joined;
@@ -1808,10 +1810,11 @@ const Ctx = struct {
                 if (x == null or (x.?.id != s.option and x.?.id != s.result)) return c.fail("TYP_OPERATOR", op_span, "`??` gives a default for an `Option` or a `Result`, not for {s}", .{s.show(a.ty)});
                 const inner = x.?.args[0];
                 // `a ?? b` where b may be missing too.
-                const hint = if (want == .hole and s.types.kind(inner) == .fn_) s.types.fnHint(inner) else inner;
+                const flex = want == .hole or s.types.isAnyFn(want);
+                const hint = if (flex and s.types.kind(inner) == .fn_) s.types.fnHint(inner) else inner;
                 const other = c.expr(r, hint);
                 if (other.ty == a.ty and other.ty != inner) return c.node(a.ty, span, .{ .coalesce = .{ .value = a, .other = other } });
-                if (want == .hole) if (s.types.joinFn(inner, other.ty)) |joined| return c.node(joined, span, .{ .coalesce = .{ .value = a, .other = other } });
+                if (flex) if (s.types.joinFn(inner, other.ty)) |joined| return c.node(joined, span, .{ .coalesce = .{ .value = a, .other = other } });
                 return c.node(if (inner == .hole) other.ty else inner, span, .{ .coalesce = .{ .value = a, .other = c.fit(other, inner) } });
             },
             else => {},
@@ -1916,7 +1919,9 @@ const Ctx = struct {
         const n = c.settled(c.expr(subject, .hole));
         const out = c.list(tir.Arm, arms.len);
         var rows: std.ArrayList(*const tir.Pattern) = .empty;
-        const partial = want == .hole or s.types.mentions(want, .hole);
+        const any_fn = s.types.isAnyFn(want);
+        const flex = want == .hole or any_fn;
+        const partial = want == .hole or s.types.mentions(want, .hole) or any_fn;
         var ty: Type = if (partial) .never else want;
         var ends = true;
         var failed = false;
@@ -1930,8 +1935,9 @@ const Ctx = struct {
             if (s.diags.errors > before) wrong = true;
             const guard = if (a.guard) |g| c.expect(g, .bool_) else null;
             const arm_want = if (partial and ty != .never) ty else want;
-            const body = if (want == .hole and s.types.kind(arm_want) == .fn_) blk: {
+            const body = if (flex and s.types.kind(arm_want) == .fn_) blk: {
                 const raw = c.expr(a.body, s.types.fnHint(arm_want));
+                if (ty == .never) break :blk if (any_fn) c.fit(raw, want) else raw;
                 if (s.types.joinFn(arm_want, raw.ty)) |joined| {
                     ty = joined;
                     break :blk raw;

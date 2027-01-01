@@ -1736,22 +1736,24 @@ fn Ctx.choose(mut self, conds: Vec(tree.Cond), then_: tree.Block, else_: Option(
         if want != UNIT && want != HOLE && want != ERR { return self.fail("TYP_NO_VALUE", span, "this `if` has no `else`, so it has no value; expected ${self.s.show_type(want)}") }
         return node(UNIT, span, .choose(tests, then, .none))
     }
-    let partial = self.s.types.mentions(want, .hole)
+    let any_fn = self.s.types.is_any_fn(want)
+    let flex = want == HOLE || any_fn
+    let partial = self.s.types.mentions(want, .hole) || any_fn
     // `if x { 0 } else { n }`: the 0 is what n is.
     let first: Option(tir.Node) = if partial && block_needs_context(then_) && !needs_context(other_) { .some(self.expr(other_, want)) } else { .none }
     let then_hint = if let .some(x) = first && x.ty != NEVER && x.ty != ERR {
-        if want == HOLE && let .func(_) = self.s.types.kind(x.ty) { self.s.types.fn_hint(x.ty) } else { x.ty }
+        if flex && let .func(_) = self.s.types.kind(x.ty) { self.s.types.fn_hint(x.ty) } else { x.ty }
     } else { want }
     let then = self.block(then_, then_hint)
     self.pop()
     let ty = if let .some(x) = first {
         if x.ty == NEVER { then.ty }
-        else if want == HOLE && then.ty != NEVER && then.ty != ERR { self.s.types.join_fn(x.ty, then.ty) ?? then.ty }
+        else if flex && then.ty != NEVER && then.ty != ERR { self.s.types.join_fn(x.ty, then.ty) ?? then.ty }
         else { then.ty }
     } else { then.ty }
     let other = if let .some(x) = first { x } else {
         let else_want = if partial && then.ty != NEVER && then.ty != ERR { then.ty } else { want }
-        if want == HOLE && let .func(_) = self.s.types.kind(else_want) {
+        if flex && let .func(_) = self.s.types.kind(else_want) {
             let raw = self.expr(other_, self.s.types.fn_hint(else_want))
             if let .some(joined) = self.s.types.join_fn(else_want, raw.ty) {
                 ty = joined
@@ -1923,10 +1925,11 @@ fn Ctx.coalesce(mut self, at: tree.Span, l: tree.Expr, r: tree.Expr, want: i64, 
         return self.fail("TYP_OPERATOR", at, "`??` gives a default for an `Option` or a `Result`, not for ${self.s.show_type(a.ty)}")
     }
     // `a ?? b` where b may be missing too.
-    let hint = if want == HOLE && let .func(_) = self.s.types.kind(inner) { self.s.types.fn_hint(inner) } else { inner }
+    let flex = want == HOLE || self.s.types.is_any_fn(want)
+    let hint = if flex && let .func(_) = self.s.types.kind(inner) { self.s.types.fn_hint(inner) } else { inner }
     let other = self.expr(r, hint)
     if other.ty == a.ty && other.ty != inner { return node(a.ty, span, .coalesce(a, other)) }
-    if want == HOLE && let .some(joined) = self.s.types.join_fn(inner, other.ty) { return node(joined, span, .coalesce(a, other)) }
+    if flex && let .some(joined) = self.s.types.join_fn(inner, other.ty) { return node(joined, span, .coalesce(a, other)) }
     node(if inner == HOLE { other.ty } else { inner }, span, .coalesce(a, self.fit(other, inner)))
 }
 
@@ -1981,7 +1984,9 @@ fn Ctx.attempt(mut self, x: tree.Expr, want: i64, span: tree.Span) !alloc !panic
 fn Ctx.matches(mut self, subject: tree.Expr, arms: Vec(tree.Arm), want: i64, span: tree.Span) !alloc !panic -> tir.Node {
     let n = self.settled_expr(subject)
     let out = Vec.filled(arms.len(), tir.Arm { pattern: ANYTHING, guard: .none, body: bad(span) })
-    let partial = self.s.types.mentions(want, .hole)
+    let any_fn = self.s.types.is_any_fn(want)
+    let flex = want == HOLE || any_fn
+    let partial = self.s.types.mentions(want, .hole) || any_fn
     let ty = if partial { NEVER } else { want }
     let ends = true
     let failed = false
@@ -1996,9 +2001,10 @@ fn Ctx.matches(mut self, subject: tree.Expr, arms: Vec(tree.Arm), want: i64, spa
             if self.s.diags.errors > had { wrong = true }
             let guard: Option(tir.Node) = if let .some(g) = a.guard { .some(self.expect(g, BOOL)) } else { .none }
             let arm_want = if partial && ty != NEVER { ty } else { want }
-            let body = if want == HOLE && let .func(_) = self.s.types.kind(arm_want) {
+            let body = if flex && let .func(_) = self.s.types.kind(arm_want) {
                 let raw = self.expr(a.body, self.s.types.fn_hint(arm_want))
-                if let .some(joined) = self.s.types.join_fn(arm_want, raw.ty) {
+                if ty == NEVER { if any_fn { self.fit(raw, want) } else { raw } }
+                else if let .some(joined) = self.s.types.join_fn(arm_want, raw.ty) {
                     ty = joined
                     raw
                 } else { self.fit(raw, arm_want) }

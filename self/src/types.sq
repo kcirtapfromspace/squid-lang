@@ -230,6 +230,10 @@ pub fn Types.fn_hint(mut self, ty: i64) !alloc -> i64 {
     self.get(.func(FnKind { params: f.params, effects: ANY, ret: f.ret }))
 }
 
+pub fn Types.is_any_fn(self, ty: i64) -> bool {
+    if let .func(f) = self.kinds[ty] { (f.effects & ANY) != 0 } else { false }
+}
+
 test "equal types have equal numbers" {
     let t = Types {}
     let a = t.get(.adt(3, [I64, STR]))

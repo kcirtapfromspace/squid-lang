@@ -4,6 +4,8 @@ fn pick<U>(a: U, b: U, use_b: bool) -> U {
 
 fn same<U>(x: U) -> U { x }
 
+fn apply(x: i64, f: fn(i64) !any -> i64) -> i64 { f(x) }
+
 fn main() !alloc !io {
     let g: fn(i64) !alloc -> i64 = |y| {
         let xs = [y, y + 1]
@@ -16,6 +18,23 @@ fn main() !alloc !io {
     }, true)
     let f2 = pick(|y: i64| y + 1, g, false)
     print("${f1(5)} ${f2(5)}")
+
+    // Generic call where the second argument is a nested match/if/coalesce of function values.
+    let empty: Option(fn(i64) !alloc -> i64) = .none
+    let nested = pick(g, {
+        match Option.some(1) {
+            .some(_) => empty ?? |y| {
+                let xs = [y, 20]
+                xs[0] + xs[1]
+            }
+            .none => |y| y + 3
+        }
+    }, true)
+    print(nested(2))
+
+    // `!any` parameter with `if`/`match` preserves concrete joined effects.
+    let r = apply(7, if true { |y| y + 1 } else { g })
+    print(r)
 
     // Vec literal joins pure and !alloc function values.
     let fns = [|y: i64| y + 1, g]

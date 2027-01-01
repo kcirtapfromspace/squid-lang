@@ -320,4 +320,8 @@ pub const Types = struct {
         if (k != .fn_ or k.fn_.effects & any_effect != 0) return ty;
         return t.get(.{ .fn_ = .{ .params = k.fn_.params, .effects = any_effect, .ret = k.fn_.ret } });
     }
+
+    pub fn isAnyFn(t: *const Types, ty: Type) bool {
+        return t.kind(ty) == .fn_ and t.kind(ty).fn_.effects & any_effect != 0;
+    }
 };
