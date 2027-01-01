@@ -113,15 +113,19 @@ fn constant(s: *Sema, id: u32, from: ?Span) void {
     if (s.diags.errors > errors) s.bad_constants = true;
 }
 
+/// Each default by itself, once. A struct that is made inside one of its own defaults comes here again before the
+/// first round is through: the defaults behind the one at work are then checked at once, as what a method means in
+/// them has to be settled before anything uses them.
 fn defaults(s: *Sema, id: u32) void {
     const a = s.adts.items[id];
     if (a.looked_at) return;
-    s.adts.items[id].looked_at = true;
-    const open = s.open_defaults;
-    s.open_defaults = .empty;
-    defer s.open_defaults = open;
+    defer s.adts.items[id].looked_at = true;
     const args = s.ownArgs(a.type_params);
     for (a.fields) |f| if (f.default) |e| {
+        if ((s.alone.getOrPut(s.arena, e) catch @panic("out of memory")).found_existing) continue;
+        const open = s.open_defaults;
+        s.open_defaults = .empty;
+        defer s.open_defaults = open;
         var c: Ctx = .{ .s = s, .module = a.module, .ret = .hole, .tparams = a.type_params, .targs = args, .is_const = true };
         c.push();
         _ = c.expect(e, f.ty);
@@ -1148,6 +1152,8 @@ const Ctx = struct {
                 return s.types.subst(d.fields[i].ty, a.args);
             },
             .index => |x| {
+                // `xs[a..b]` is a new list and no element.
+                if (x.index.kind == .range) return null;
                 const o = c.placeType(x.obj) orelse return null;
                 return switch (s.types.kind(o)) {
                     .vec => |t| t,
@@ -1171,7 +1177,7 @@ const Ctx = struct {
         const f = e.kind.call.callee.kind.field;
         if (!std.mem.eql(u8, f.name.text, "entry") or c.path(f.obj) != null) return null;
         const ty = c.placeType(f.obj) orelse return null;
-        if (c.s.types.kind(ty) != .map) return null;
+        if (c.s.types.kind(ty) != .map or c.askedTrait(ty, f.name)) return null;
         // A method of that name which a trait gave the map is a call like any other.
         const m = c.traitMethod(ty, f.name) orelse c.ownEntry(ty, f.name) orelse c.method(ty, f.name.text) orelse return null;
         return if (m == .fn_ and m.fn_ == c.s.core_methods.get("HashMap.entry").?) ty else null;
@@ -1222,14 +1228,17 @@ const Ctx = struct {
                 return c.indexOf(obj, x.index, e.span);
             },
             .call => |k| {
-                if (c.entryMap(e) == null) return c.fail("MUT_NOT_A_PLACE", e.span, "only a variable, a field or an element can be changed", .{});
-                if (checked) |n| if (n.kind == .call and n.kind.call.args.len == 3) {
-                    const made = n.kind.call.args;
-                    return c.node(n.ty, e.span, .{ .entry = .{ .obj = made[0].node, .key = made[1].node, .start = made[2].node } });
+                const map = c.entryMap(e) orelse return c.fail("MUT_NOT_A_PLACE", e.span, "only a variable, a field or an element can be changed", .{});
+                const id = s.core_methods.get("HashMap.entry").?;
+                // The call as it was checked: of this map, and of `entry` where the node says of what (generic code
+                // by itself does not).
+                if (checked) |n| if (n.kind == .call and n.kind.call.args.len == 3 and n.kind.call.args[0].node.ty == map and n.ty == s.types.kind(map).map.value) {
+                    const made = n.kind.call;
+                    if (made.inst == 0 or s.insts.items[made.inst].fn_ == id)
+                        return c.node(n.ty, e.span, .{ .entry = .{ .obj = made.args[0].node, .key = made.args[1].node, .start = made.args[2].node } });
                 };
                 const name = k.callee.kind.field.name;
                 const obj = c.place(k.callee.kind.field.obj);
-                const id = s.core_methods.get("HashMap.entry").?;
                 s.use(.{ .span = name.span, .def = s.fns.items[id].decl.name.span, .what = .{ .fn_ = id } });
                 if (obj.ty == .err) {
                     for (k.args) |a| _ = c.expr(a.expr, .hole);
@@ -2225,14 +2234,24 @@ const Ctx = struct {
     fn ownEntry(c: *Ctx, ty: Type, name: ast.Name) ?Method {
         const s = c.s;
         if (s.types.kind(ty) != .map or !std.mem.eql(u8, name.text, "entry")) return null;
-        const at = s.own_entry.getOrPut(s.arena, Sema.spot(name.span)) catch @panic("out of memory");
-        if (!at.found_existing) at.value_ptr.* = found: {
+        // Where the code by itself asked a trait, every use has a type of its own, and nothing is settled for all.
+        const asked = c.askedTrait(ty, name);
+        if (!asked) if (s.own_entry.get(Sema.spot(name.span))) |id| return if (id == 0) null else .{ .fn_ = id };
+        const found: u32 = found: {
             for (s.impls.items) |im| if (im.target == ty) for (s.traits.items[im.trait].methods, im.methods) |m, id| {
                 if (id != 0 and std.mem.eql(u8, m.name, "entry")) break :found id;
             };
             break :found 0;
         };
-        return if (at.value_ptr.* == 0) null else .{ .fn_ = at.value_ptr.* };
+        if (!asked) s.own_entry.put(s.arena, Sema.spot(name.span), found) catch @panic("out of memory");
+        return if (found == 0) null else .{ .fn_ = found };
+    }
+
+    /// The code by itself asked a trait for `entry` here, through a bound, and this use has a map. If the map lacks
+    /// the trait, the map's own `entry` is not what was asked for: there is no method, as before maps had one. (It
+    /// is the one place that notices such a bound of a struct, which is not looked at where the struct is used.)
+    fn askedTrait(c: *Ctx, ty: Type, name: ast.Name) bool {
+        return c.s.types.kind(ty) == .map and std.mem.eql(u8, name.text, "entry") and c.s.by_trait.contains(Sema.spot(name.span));
     }
 
     /// What generic code asks of a trait is what the trait has, also where the type has a method of that name by itself.
@@ -2254,7 +2273,7 @@ const Ctx = struct {
         }
         const by_trait = c.traitMethod(obj.ty, name) orelse c.ownEntry(obj.ty, name);
         if (by_trait == null and s.types.kind(obj.ty) == .array) if (c.arrayMethod(obj, name, args, span)) |n| return n;
-        const m = by_trait orelse c.method(obj.ty, name.text) orelse {
+        const m = by_trait orelse (if (c.askedTrait(obj.ty, name)) null else c.method(obj.ty, name.text)) orelse {
             s.use(.{ .span = name.span, .def = null, .what = .{ .value = .{ .name = name.text, .ty = obj.ty } } });
             if (s.adtOf(obj.ty)) |a| if (s.adts.items[a.id].field(name.text) != null) return c.callValue(c.fieldOf(obj, name, name.span), args, span);
             for (args) |a| if (a.expr.kind != .lambda and a.expr.kind != .dot) {
@@ -2339,6 +2358,7 @@ const Ctx = struct {
     fn noMethod(c: *Ctx, ty: Type, name: ast.Name) *const Node {
         const s = c.s;
         const hint: []const u8 = blk: {
+            if (c.askedTrait(ty, name)) break :blk "; a trait is asked for it here, and this map has no `impl` of that trait";
             if (s.types.kind(ty) == .array) {
                 if (std.mem.eql(u8, name.text, "append")) break :blk "; an array keeps its length; `.to_vec()` makes a `Vec`, which has `push` and `extend`";
                 if (s.core_methods.get(s.diags.print("Vec.{s}", .{name.text}))) |f| if (s.fns.items[f].has_self) break :blk "; `.to_vec()` makes a `Vec`, which has one";

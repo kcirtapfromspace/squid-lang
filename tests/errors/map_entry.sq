@@ -82,3 +82,38 @@ fn uses(mut m: HashMap(str, i64)) !alloc -> i64 { //~ EFF_MISSING
     let n = count(mut m, "a")
     n + m.entry("a", 0)
 }
+
+// A bound of a struct is not looked at where the struct is used. A map without the trait that the default asks has
+// no `entry` there: the map's own is not what was asked for, and its `!alloc` would be in no signature.
+struct Crate<T: Ledger> {
+    items: Vec(T)
+    total: i64 = {
+        let xs: Vec(T) = []
+        let n = 0
+        for x in xs { n += x.entry(1, 2) } //~ NAM_UNKNOWN_METHOD
+        n
+    }
+}
+
+fn unmet<T>(x: T) !alloc -> i64 {
+    let c: Crate(T) = Crate { items: [x] }
+    c.total
+}
+
+fn calls() !alloc -> i64 {
+    let other: HashMap(bool, bool) = HashMap.new()
+    unmet(other)
+}
+
+trait Pick {
+    fn entry(self, a: i64, b: i64) !alloc -> Vec(i64)
+}
+
+impl Pick for Vec(HashMap(i64, i64)) {
+    fn entry(self, a: i64, b: i64) !alloc -> Vec(i64) { [a, b, self.len()] }
+}
+
+// A part of a list is a list of its own and not one of its maps, and what its trait's `entry` gives is a value.
+fn part(xs: Vec(HashMap(i64, i64))) !alloc {
+    xs[0..2].entry(1, 2).push(3) //~ MUT_NOT_A_PLACE
+}

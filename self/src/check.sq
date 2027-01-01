@@ -158,22 +158,27 @@ fn constant_body(mut s: sema.Sema, id: i64, want: i64, first: Option(tree.Span))
     s = c.s
 }
 
+/// Each default by itself, once. A struct that is made inside one of its own defaults comes here again before the
+/// first round is through: the defaults behind the one at work are then checked at once, as what a method means in
+/// them has to be settled before anything uses them.
 fn defaults(mut s: sema.Sema, id: i64) !alloc !panic {
     let a = s.adts[id]
     if a.looked_at { return }
-    s.adts[id].looked_at = true
-    let open = s.open_defaults
-    s.open_defaults = []
     let args = s.own_args(a.type_params)
     for f in a.fields {
         let .some(e) = f.default else { continue }
+        if s.alone.contains(sema.spot(e.span)) { continue }
+        s.alone.insert(sema.spot(e.span))
+        let open = s.open_defaults
+        s.open_defaults = []
         let c = Ctx { s: sema.take(mut s), module: a.module, tparams: a.type_params, targs: args, f: Frame { ret: HOLE, is_const: true } }
         c.push()
         let _ = c.expect(e, f.ty)
         c.only_alloc("a default")
         s = c.s
+        s.open_defaults = open
     }
-    s.open_defaults = open
+    s.adts[id].looked_at = true
 }
 
 /// A field's default for one use of its struct, for decoders.
@@ -1202,11 +1207,15 @@ fn Ctx.place_type(mut self, e: tree.Expr) !alloc -> Option(i64) {
             let i = self.s.adts[a.id].field(name.text)?
             .some(self.s.types.subst(self.s.adts[a.id].fields[i].ty, a.args))
         }
-        .index(o, _) => match self.s.types.kind(self.place_type(o)?) {
-            .vec(t) => .some(t)
-            .array(t, _) => .some(t)
-            .map(_, v) => .some(v)
-            _ => .none
+        .index(o, i) => {
+            // `xs[a..b]` is a new list and no element.
+            if let .range(_, _, _) = i.kind { return .none }
+            match self.s.types.kind(self.place_type(o)?) {
+                .vec(t) => .some(t)
+                .array(t, _) => .some(t)
+                .map(_, v) => .some(v)
+                _ => .none
+            }
         }
         .call(_, _, _) => match self.s.types.kind(self.entry_map(e)?) {
             .map(_, v) => .some(v)
@@ -1224,7 +1233,7 @@ fn Ctx.entry_map(mut self, e: tree.Expr) !alloc -> Option(i64) {
     if name.text != "entry" || self.path(o).is_some() { return .none }
     let ty = self.place_type(o)?
     let is_map = match self.s.types.kind(ty) { .map(_, _) => true, _ => false }
-    if !is_map { return .none }
+    if !is_map || self.asked_trait(ty, name) { return .none }
     // A method of that name which a trait gave the map is a call like any other.
     let m = self.trait_method(ty, name) ?? self.own_entry(ty, name) ?? self.method(ty, name.text)
     if let .some(.func(id)) = m && id == self.s.core_methods["HashMap.entry"] { .some(ty) } else { .none }
@@ -1276,11 +1285,15 @@ fn Ctx.place_as(mut self, e: tree.Expr, checked: Option(tir.Node)) !alloc !panic
             self.index_of(obj, i, e.span)
         }
         .call(callee, args, tys) => {
-            if self.entry_map(e).is_none() { return self.fail("MUT_NOT_A_PLACE", e.span, "only a variable, a field or an element can be changed") }
-            if let .some(n) = checked && let .call(_, made) = n.kind && made.len() == 3 { return node(n.ty, e.span, .entry(made[0].node, made[1].node, made[2].node)) }
+            let .some(of) = self.entry_map(e) else { return self.fail("MUT_NOT_A_PLACE", e.span, "only a variable, a field or an element can be changed") }
+            let id = self.s.core_methods["HashMap.entry"]
+            // The call as it was checked: of this map, and of `entry` where the node says of what (generic code
+            // by itself does not).
+            if let .some(n) = checked && let .call(inst, made) = n.kind && made.len() == 3 && made[0].node.ty == of && let .map(_, v) = self.s.types.kind(of) && n.ty == v && (inst == 0 || self.s.insts[inst].func == id) {
+                return node(n.ty, e.span, .entry(made[0].node, made[1].node, made[2].node))
+            }
             let .field(map, name) = callee.kind else { return bad(e.span) }
             let obj = self.place(map)
-            let id = self.s.core_methods["HashMap.entry"]
             self.s.use_sym(name.span, .func(id))
             if obj.ty == ERR {
                 self.look_at(args, HOLE)
@@ -2262,10 +2275,26 @@ fn Ctx.method(self, ty: i64, name: str) !alloc -> Option(Method) {
 fn Ctx.own_entry(mut self, ty: i64, name: tree.Name) !alloc -> Option(Method) {
     let is_map = match self.s.types.kind(ty) { .map(_, _) => true, _ => false }
     if !is_map || name.text != "entry" { return .none }
+    // Where the code by itself asked a trait, every use has a type of its own, and nothing is settled for all.
+    let asked = self.asked_trait(ty, name)
     let at = sema.spot(name.span)
-    if !self.s.own_entry.contains(at) { self.s.own_entry[at] = self.entry_by_trait(ty) }
-    let id = self.s.own_entry[at]
-    if id == 0 { .none } else { .some(.func(id)) }
+    if !asked && let .some(id) = self.s.own_entry.get(at) { return if id == 0 { .none } else { .some(.func(id)) } }
+    let found = self.entry_by_trait(ty)
+    if !asked { self.s.own_entry[at] = found }
+    if found == 0 { .none } else { .some(.func(found)) }
+}
+
+/// The code by itself asked a trait for `entry` here, through a bound, and this use has a map. If the map lacks
+/// the trait, the map's own `entry` is not what was asked for: there is no method, as before maps had one. (It
+/// is the one place that notices such a bound of a struct, which is not looked at where the struct is used.)
+fn Ctx.asked_trait(self, ty: i64, name: tree.Name) -> bool {
+    let is_map = match self.s.types.kind(ty) { .map(_, _) => true, _ => false }
+    is_map && name.text == "entry" && self.s.by_trait.contains(sema.spot(name.span))
+}
+
+fn Ctx.own_method(self, ty: i64, name: tree.Name) !alloc -> Option(Method) {
+    if self.asked_trait(ty, name) { return .none }
+    self.method(ty, name.text)
 }
 
 fn Ctx.entry_by_trait(self, ty: i64) -> i64 {
@@ -2296,7 +2325,7 @@ fn Ctx.method_call(mut self, obj: tir.Node, from: Option(tree.Expr), name: tree.
     }
     let by_trait = self.trait_method(obj.ty, name) ?? self.own_entry(obj.ty, name)
     if by_trait.is_none() && let .array(elem, len) = self.s.types.kind(obj.ty) && (name.text == "len" || name.text == "to_vec") { return self.array_method(obj, elem, len, name, args, span) }
-    let .some(m) = by_trait ?? self.method(obj.ty, name.text) else {
+    let .some(m) = by_trait ?? self.own_method(obj.ty, name) else {
         self.s.use(name.span, .none, .value(name.text, obj.ty))
         if let .some(a) = self.s.adt_of(obj.ty) && self.s.adts[a.id].field(name.text).is_some() {
             let f = self.field_of(obj, name, name.span)
@@ -2389,7 +2418,10 @@ fn Ctx.look_at_plain(mut self, args: Vec(tree.Arg)) !alloc !panic {
     }
 }
 
-fn Ctx.no_method(mut self, ty: i64, name: tree.Name) !alloc -> tir.Node { self.fail("NAM_UNKNOWN_METHOD", name.span, "${self.s.show_type(ty)} has no method `${name.text}`${self.method_hint(ty, name.text)}") }
+fn Ctx.no_method(mut self, ty: i64, name: tree.Name) !alloc -> tir.Node {
+    let hint = if self.asked_trait(ty, name) { "; a trait is asked for it here, and this map has no `impl` of that trait" } else { self.method_hint(ty, name.text) }
+    self.fail("NAM_UNKNOWN_METHOD", name.span, "${self.s.show_type(ty)} has no method `${name.text}`${hint}")
+}
 
 fn Ctx.method_hint(self, ty: i64, name: str) !alloc -> str {
     if let .array(_, _) = self.s.types.kind(ty) {

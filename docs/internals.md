@@ -128,6 +128,11 @@ moving means copying the bits and zeroing the source.
 - A place such as `xs[i].name` is worked out in two steps: the indexes in reading order, then, after the right
   side, the address. Taking the address gives every buffer on the way a single holder (`sq_vec_own`), so no
   address is ever kept while other code runs.
+- `m.entry(k, start)` is such a place where it is changed (`entry` in the tree, `made` in the backend): key and
+  `start` are worked out with the indexes, and the entry is made with the address (`sq_map_mut_or`). Read as a value
+  it is an ordinary call. The checker knows it by the method of `core.sq` that the call resolves to, not by its
+  name: a trait of the program that gave a map type an `entry` of its own keeps it (`ownEntry`), and what a call
+  meant when its code was first checked, by itself, is what it means in every use of that code.
 - An array is a struct in C with the elements in it (`struct { int64_t a[4]; }`), so a copy is an assignment. A value
   with one in it is not copied only to be looked at: it is borrowed by its address (`Fun.pointer`). While an array with
   counted parts is filled, what is not there yet is zero.

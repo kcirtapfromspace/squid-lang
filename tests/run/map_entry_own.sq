@@ -44,6 +44,47 @@ struct Shelf<T> {
     }
 }
 
+// A struct that is made inside one of its own defaults uses the default behind that one before the checker has
+// come to it. It is read by itself first all the same: `made` means the map's own `entry` for every `T`, also for
+// the numbers in `held`, whose map has the trait's.
+struct Case<T> {
+    first: T
+    held: i64 = {
+        let c = Case { first: 7, held: 0 }
+        c.made
+    }
+    made: i64 = {
+        let m: HashMap(i64, Vec(T)) = HashMap.new()
+        let _ = m.entry(1, [])
+        m.len()
+    }
+}
+
+impl Ledger for HashMap(bool, i64) {
+    fn entry(self, key: i64, fallback: i64) -> i64 { self.len() + key + fallback + 200 }
+}
+
+// And what `T: Ledger` asks is the trait's for each map that a use has, not that of the first use.
+struct Pair<T: Ledger> {
+    items: Vec(T)
+    a: i64 = {
+        let one: HashMap(i64, i64) = HashMap.new()
+        let p = Pair { items: [one], a: 0, b: 0 }
+        p.total + p.items[0].entry(1, 2)
+    }
+    b: i64 = {
+        let one: HashMap(bool, i64) = HashMap.new()
+        let p = Pair { items: [one], a: 0, b: 0 }
+        p.total + p.items[0].entry(1, 2)
+    }
+    total: i64 = {
+        let xs: Vec(T) = []
+        let n = 0
+        for x in xs { n += x.entry(1, 2) }
+        n
+    }
+}
+
 // By itself this means the map's own `entry`, and so it does for a map that has the trait's.
 fn tally<K: Hash>(mut m: HashMap(K, i64), k: K) !alloc -> i64 {
     m.entry(k, 0) += 1
@@ -66,6 +107,9 @@ fn main() !io !alloc {
     let numbers = Shelf { first: 7 }
     let words = Shelf { first: "seven" }
     print("${lists.entry(1, [5])} ${numbers.held} ${numbers.made} ${words.held} ${words.made}")
+    let case = Case { first: "seven" }
+    let pair = Pair { items: [ledger] }
+    print("${case.held} ${case.made} ${Case { first: 7 }.made} ${pair.a} ${pair.b} ${pair.total} ${pair.items.len()}")
     // A map of another type has no such trait, and there it is the map's own.
     let other: HashMap(str, i64) = HashMap.new()
     other.entry("a", 0) += 1

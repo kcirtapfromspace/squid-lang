@@ -155,6 +155,8 @@ pub struct Sema {
     core_methods: HashMap(str, i64) = HashMap.new()
     /// Defaults being checked right now, to catch one that needs itself.
     open_defaults: Vec(tree.Span) = []
+    /// Defaults that were checked by themselves, or where that is going on.
+    alone: HashSet(i64) = HashSet.new()
     /// Key types written down, looked at once every type is known.
     keys: Vec(Key) = []
     /// Where types stand that may have an array in them, for `check_sizes`.
