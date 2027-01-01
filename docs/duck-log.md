@@ -21135,3 +21135,568 @@ the compiler in Zig says "`[..false]` is not covered" and the one in Squid "`[..
 The case is `k` in `tests/errors/array_patterns.sq`. The suite of errors looks at codes and lines only. What holds the two texts together is the comparison of the compilers, which reads these files: with the old wording 25 of 26 were equal, with the repair 26 of 26. Codex read both functions and compared them for 196,610 arrangements of up to twelve elements, and found no difference. It ran none of our suites.
 
 The compiler that is released is the one in Squid, so nobody who installed Squid saw the wrong text.
+
+## Round 55: four things a newcomer runs into, 2027-01-01
+
+Four repairs, each a commit of its own on `tidy`, so that one can be taken without the others. Each applies alone
+to `34eb1df` (`git merge-tree`, four times exit 0).
+
+**Three of the four are in `main`.** The third, more than one syntax mistake in a function (4c07dfa on the branch `tidy`), is not. A second reader found after the gate that it can name one mistake twice, which is the one thing it was built never to do; the four findings stand under "Left open" below, and the repairs that were begun for them were neither built nor tried. Its part of this round stays as the record of what was built and measured. With it stay out its tests (`tests/errors/several.sq`, `tests/errors/deep_defer.sq`), the limit on `defer` after `defer`, and what it made the two compilers say alike in passing.
+
+### 1. A printed line arrives
+
+`print("http://127.0.0.1:8080/")` and then `server.run(...)`, with the output in a pipe: the line came when the
+server was stopped. Standard output into a pipe or a file had a buffer of 64 KB that was sent when it was full or
+the program ended.
+
+**What the others do, and what it costs.** Two million short lines (`line 0` to `line 1999999`), eleven rounds in
+turns, medians with the range, on this machine with a load of about 100 from the other branches:
+
+| | pipe (`\| cat > /dev/null`), ms | CPU | file, ms | CPU |
+|---|---|---|---|---|
+| Squid before | 78.8 (70.7–86.9) | 75.3 | 85.4 (78.6–93.7) | 75.3 |
+| Squid now | 81.5 (73.3–91.0) | 77.1 | 87.5 (80.6–94.0) | 77.4 |
+| Squid, sent at every line (tried) | 2,236 (1,843–3,531) | 1,717 | 13,507 (10,716–25,250) | 6,554 |
+| Rust (`println!`, sends at every line) | 2,225 (1,909–2,901) | 1,674 | 12,619 | 6,611 |
+| Go (`fmt.Println`, no buffer) | 1,693 (1,506–2,518) | 1,912 | 11,773 | 6,904 |
+| Python (`print`, holds as Squid did) | 1,340 (1,189–1,793) | 768 | 1,864 | 780 |
+
+Sending every line makes such a program 28 times as slow into a pipe and 150 times into a file. Holding every line
+costs the first server that a newcomer writes. So neither.
+
+**The rule.** A line that `print` or `write` has written is sent at once: a hundred in a row, and one more for each
+hundredth of a second that has passed. Lines that come faster gather in the buffer as before. They are sent with
+the next line that is within the limit, before the thread waits for anything, and when the program ends. A program
+that prints a line now and then never has one held; a program that prints millions pays for a hundred sends and
+then about a hundred a second.
+
+There is no thread that sends by the clock. A program without threads stays without one, and a line is never sent
+by anybody but a thread of the program, so two lines cannot change places.
+
+**Before a wait** (`sq_settle`, one load and a branch when nothing is held): `time.sleep`, standard input, a
+connection, a name that is looked up, a lock, a channel, an event, `join`, another program, a pipe with a name or a
+device (asked with `stat`, and only while lines are held), the terminal, a WebSocket, PostgreSQL's listener, the
+gate of the limits, `fsync`. A lock of the runtime whose holder waits for the outside is taken with
+`sq_lock_settled`: it tries, and sends before it waits. A thread sends when its function has returned. A server
+sends from its accepting thread, which wakes every 10 ms anyway.
+
+**At the end**: the end of `main`, `proc.exit`, a trap, `panic`, a signal that the program catches. 200,000 lines
+and each of these ends: every line is there.
+
+**Not seen, and said in the chapter on programs**: a wait inside C code that the program calls; SQLite's wait of at
+most five seconds for a database that another program holds; a long calculation right after more than a hundred
+lines; a file that the system calls an ordinary one and that waits all the same (`/proc/kmsg`). `io.flush()` is
+for these. `io.write_bytes` gathers until the program waits, ends or calls `io.flush()`: it is for bytes, and a
+line of them is not a line. Lost, as before: what was held when a signal kills the program without being caught,
+and when the stack is full.
+
+**Old against new**, from the build of `34eb1df` and the build of the commit, in turns, 21 rounds (the last row
+11), medians with the range, at a load of 27 to 45 from the other branches. Two million lines where nothing else
+is said:
+
+| | before, ms | now, ms | CPU before | CPU now |
+|---|---|---|---|---|
+| `print("line ${i}")` into a pipe | 72.7 (64.5–97.5) | 71.3 (65.3–148.5) | 65.4 | 66.8 |
+| the same into a file | 71.8 (67.3–82.6) | 73.8 (69.4–78.7) | 64.3 | 66.8 |
+| `print("a short line")` into a pipe | 94.6 (85.1–112.8) | 92.4 (82.7–149.0) | 85.8 | 86.0 |
+| the same into a file | 97.0 (88.3–116.1) | 98.1 (89.7–134.5) | 88.1 | 86.6 |
+| two million `write("ab ")`, pipe | 61.6 (54.5–81.0) | 61.9 (55.8–123.1) | 55.6 | 56.8 |
+| standard input, line for line, to `print`, pipe | 155.2 (147.5–171.7) | 156.1 (145.9–220.6) | 151.5 | 147.5 |
+| a file, line for line, to `print`, pipe | 174.5 (162.2–310.4) | 172.6 (164.5–264.9) | 170.8 | 169.3 |
+| eight threads, 250,000 lines each, pipe | 158.9 (151.5–168.5) | 169.8 (159.9–223.3) | 726.5 | 742.7 |
+| the same into a file | 165.6 (138.8–194.2) | 167.5 (122.0–292.4) | 434.0 | 446.2 |
+| a million numbers through a channel to a thread that prints, pipe | 201.9 (184.4–361.3) | 212.3 (195.9–350.7) | 189.8 | 199.6 |
+| four threads, a lock and a line, 200,000 times each, pipe | 104.7 (78.1–114.6) | 95.2 (70.4–172.7) | 242.3 | 219.7 |
+| a line and then `fs.read_text`, 100,000 times, pipe | 1,417 (1,405–4,032) | 1,556 (1,520–2,757) | 1,386 | 1,525 |
+
+One thread: the same. In each of four runs the CPU time of the new one was 2 to 4 % above the old, always less
+than the spread of one run and always on the same side, so about a nanosecond a line is real. Eight threads that
+print as fast as they can into a pipe: 7 % slower here and 6 % in an earlier run (131.4 against 139.6 ms), nothing
+in a run at a load of 120; the channel 5 %, inside its spread. The last row is the one known cost: a program that
+opens a file right after a line that is held pays a `stat` for it, 10 %.
+
+**Threads.** A line is whole as before: it is written in one call, or under stdout's lock where it is put together
+from pieces. Eight threads with 25,000 lines each and a
+channel, under the thread sanitizer, into a pipe and into a file: 200,001 lines, each whole, no report.
+`tests/wasm.py` passes: WASI has the same rule, the browser has no pipe.
+
+**Tried and put aside.**
+
+- *Send at every line.* The table above.
+- *Send only before the waits of the thread that printed.* Five checks failed with exactly 100 of 500 lines: the
+  thread waited for a lock of the runtime (standard input, a connection, a file) that another thread held while
+  that one waited for the outside. Hence `sq_lock_settled`.
+- *Send from the handler of a full stack.* It worked here, and Codex was right that it must not be done: stdio may
+  not be called from a signal handler, and the thread whose stack is full is most likely in the middle of a
+  `print`. Taken out in the ninth review. The test for that end now asks that what arrives is whole lines in
+  order, and the trap on standard error.
+- *Try again after a signal interrupted the send.* Right on Apple's C library, which still has the bytes (a C
+  program showed it). glibc and musl have dropped them by then, so there nothing is tried again and the program
+  ends with 1, as it did before when a `print` was interrupted.
+- *Ask what a file is at every open.* Opening 100,000 files with a line printed between each took 10 to 13 % more
+  CPU. Now it is asked only while lines are held, and what `stat` said is kept in the handle: 6 % in that program,
+  nothing where no line is held.
+
+`tests/output.py` (new, in `tests/all.py` as `output`): 36 checks, one for each kind of wait and of end, many of
+them with 500 lines before the wait. With the compiler of `34eb1df`: 13 of 36.
+
+### 2. `if x = 3`
+
+Both compilers said "expected `{`, found `=`". In the condition of `if` and `while` they now say
+"`=` gives a variable a value; to compare, write `==`" (`PRS_CONDITION_ASSIGN`). `tests/errors/compare.sq` has
+`if`, `while` and `if a && let .some(n) = x = 3`. No fix is offered with it: `squidc fix` would turn a typing
+mistake into a comparison that the writer never read.
+
+### 3. More than one syntax mistake in a function
+
+The parser went on at the next declaration in column 0, so a function had one message, and the second mistake in
+it came with the next run. Now it also goes on at the next statement of a block and at the next method of an
+`impl` or `trait`.
+
+**The layout is asked, not the brackets**, because brackets are what is wrong after most mistakes: the next line
+that begins in the column of the broken statement, with every bracket closed that the statement had opened, or the
+`}` under the line that opened the block.
+
+**A second message for the first mistake is worse than none for the second.** So, in the order in which they were
+found to be needed:
+
+- The statement after a mistake must be right. If it is not, its messages are taken back and the block is given up
+  to the one around it.
+- No going on in a block on one line, at a statement that is not indented, at `else`, at `{`, `}`, `)` or `]`, or
+  after a hundred times in one file.
+- Nothing below the place may close a bracket that it did not open: that one was opened where the mistake is.
+- A `}` must stand under the line of its `{`, or on it. Where one does not, in the part that is passed over or at
+  the end of any block of the declaration afterwards, the block is given up.
+- The `}` that ends a block may not have a line below it that begins right of it, or another `}` under it, or an
+  `else`, `)` or `]` behind it that the line which opened the block has no use for.
+- A block that went on and ended may have been none (`match {` without its value reads the arms as a block). If
+  the statement around it fails, what was said after the first mistake is taken back.
+- A block that stands as a value is trusted least: it is more often a struct without its name than a block. As the
+  body of an arm, a closure or `defer`, a statement that expected what the block's first mistake did is taken
+  back. Anywhere else (`let p = {`) reading does not go on in it at all.
+
+Each of these is "give up", which is what the parser did before. `tests/errors/several.sq` has 54
+expected messages; most of its cases are inputs that gave two messages for one mistake while this was built.
+
+**Types are still not checked while a file has a syntax error.** The parts that were left out would be reported
+as missing: a name that is not known, an import that is not used, a function without its `return`. That would be
+false messages by the dozen, so this stays as it was.
+
+**Numbers.** The old parser is the compiler of `34eb1df`. The programs are `tests/run`, `examples`, and for the
+check of the layout also the library and the compiler in Squid.
+
+| Check | Programs | Result |
+|---|---|---|
+| one mistake put into a right program (a token deleted, doubled, swapped with the next or replaced, or a stray one put in) | 6,000 | as many messages as before in 5,256; the other 737 have no syntax error, or messages that are not about syntax; **more messages in 0** |
+| the layout disturbed first (lines moved in and out, a `}` shifted), then one mistake; three lots | 18,000 | the same in 10,631, fewer than before in 133, **more in 0** |
+| two mistakes | 2,010 | both named: 791 before, **1,454 now**; more than the two are worth: 0 |
+
+Two mistakes were both named in 1,677 of the 2,010 before the first caution, then in 1,618, 1,496, 1,465 and
+1,454: each caution costs some second messages, and each was asked for by an input that had one too many.
+"Fewer than before" are inputs where the old parser gave a second message at the next declaration.
+
+Both compilers say the same, as text and as `--json`: 6,000 programs with a mistake, 0 where the two differ or
+fall over, 1,802 with more than one message. The language server and `squidc fix` see the
+added messages like any other; `tests/lsp.py` and `tests/cli.py` pass.
+
+**In passing**, found because the two compilers now say more: the one in Zig cut a long word in the middle of a
+character in "found ...", and named half a character in "unknown escape". Both say now what the one in Squid says.
+
+### 4. Stale and broken
+
+- `evals/heldout2/run.py` called `sys.exit` without `import sys`: a NameError exactly when the speed that it
+  measures passed its limit. `tests/scripts.py` (new, in `tests/all.py` as `scripts`) looks through the 134 Python
+  scripts of the project for a name that nothing binds. This was the only one.
+- `RESUME.md`: "Still missing: HTTP/2, structured concurrency with cancellation, vector instructions" is now
+  vector instructions alone. Also: what only the compiler in Squid has (`prove`, `debug`, its own machine code),
+  how long the tests take, the tools for the native symbols, where the version stands.
+- `docs/neighbours.md`: "Cancelling" is gone, as `task.group` stops what is left; in its place what is really
+  missing, stopping a thread by force. Arrays of fixed size are there.
+- `README.md`: who wrote parts of the library, machine code for `run` and `test`, which programs need OpenSSL 3,
+  how Rust is built for the table of speeds.
+
+### Codex
+
+Ten reviews (`codex exec ... review`), each with what was done about the one before, and an eleventh that its
+safety filter stopped.
+
+| Review | Findings | What they were |
+|---|---|---|
+| 1 | 12 | eight waits or sends that the runtime missed; the semicolon flag after messages were taken back; a second message after a missing `{`; a word cut inside a character; a rescan that was quadratic |
+| 2 | 12 | more waits (a program attached to the terminal, `io.is_ready`, seek and sync, the listener, a name looked up by libpq, a WebSocket that lingers, the gate); `{` under `if`; a `}` inside a line; the tests did not yet make the runtime send before a wait |
+| 3 | 6 | the filter's callback, a listener with no time left, `fsync`; two inputs with a second message; the server checks printed too few lines to prove anything |
+| 4 | 5 | a thread that ends; the lock of the limits; two inputs; one difference between the compilers that is older than this |
+| 5 | 3 | files that wait and are called ordinary (not done, said); the terminal's settings; one input |
+| 6 | 0 | |
+| 7 | 1 | one input, after a change of mine that it had not seen |
+| 8 | 4 | `match {` without its value (an ordinary layout); two ragged inputs; one older difference |
+| 9 | 4 | **a crash in both parsers**, from the change for review 8; a struct without its name; one ragged input; stdio in the fault handler |
+| 10 | 2 | 150,000 times `defer` on a line ended both compilers by a full stack once reading went on before it (the old one falls over on that line too, when nothing is wrong before it); the struct without its name, with commas |
+| 11 | none | **stopped by Codex's filter** ("flagged for possible cybersecurity risk") while it tried inputs that make a compiler fall over. Not asked again in other words. So what was done about review 10 has not been read by Codex; a second reader read it instead (below) |
+
+All were taken but three: the file that waits and is called ordinary, and the two differences between the
+compilers that are older than these commits (below). The deep `defer` is older too, and was repaired all the same,
+as going on after a mistake had made it easier to reach.
+
+**A second reader, not Codex**, read what was done about review 10, both parsers side by side, and ran some
+190,000 broken programs through the old compiler and the two new ones. The two new ones agreed on every one, and
+it found no index out of range, no endless loop and no way for a broken file to pass with no message. It found
+four things, and **none of them is repaired**: the round was closed before a repair could be built and put
+through the gate. They are the first four of "Left open".
+
+### Left open
+
+- **One mistake can still get two messages**: a struct written over several lines without commas that loses its
+  `{`, with a field given by its name alone between two that have a value.
+
+  ```
+  let n = Name
+      name: text
+      path
+      line: line + 1
+  }
+  ```
+
+  The old compiler says "expected the end of the statement, found `:`" once, at `name:`; the new ones say it
+  again at `line:`. `let n = Name` is a whole statement, the fields read as statements one step deeper, and `path`
+  alone is a right one, so the compiler trusts the layout again. 20 of the 45 such structs in `self/src`, the
+  library, `tests/run`, `examples` and `docs` are written without commas; taking away every `{` that ends a line
+  in the library and `self/src` found one place, `self/src/codegen.sq:932`. A repair that was written and **not
+  built**: a `}` that ends the rest of a block and does not stand under the line that opened the block counts as
+  one that was never opened.
+- **The same in a header**: `while p != Point {` with the fields below and a second `{ ... }` missing. Two
+  messages for one. Nobody writes it; only the rule of the very same words, which closures have, would catch it,
+  and that rule costs `let a = = 1` twice in one function.
+- **A long line of blocks after a mistake is slow**: once reading has gone on after a mistake, each block asks
+  for the beginning of its line twice. 20,000 times `{1}` on one line after `let a = = 1`: 0.07 s before, 13.2 s
+  now in Zig and 2.8 s in Squid; 80,000: 0.5 s, 191 s and 45 s. Only with a mistake before it in the same
+  function, and only in code that a program wrote. The repair is to walk back no further than the `{`.
+- **After 254 `defer` in a row**, which is refused, the next block is read as the body of a closure, and a second
+  mistake of the same words in it is not named. Fewer messages, never more.
+- **That reader's work is not in the numbers above**: the tables are from before it.
+- **The rule is a guess at a rate.** A hundred lines, and a hundred a second. A program that logs 150 lines a
+  second to a pipe sees some of them up to a hundredth of a second late; nobody has asked for another number yet.
+- **A long calculation after a burst** keeps the tail until the next line or wait. A thread that sends by the
+  clock would close this, and the wait inside C code with it. It was not built: it is a thread in every program.
+- **A full stack loses what was held**, at most 64 KB, as before. To send it safely the runtime would have to know
+  that the thread is not inside stdio, which costs something at every `print`.
+- **Linux was not run here.** The rule about an interrupted send rests on reading glibc and musl, not on a run.
+- **No test** for the sends before a WebSocket's wait, a name lookup, PostgreSQL's listener and the gate.
+- **In the body of a closure or an arm**, two mistakes that expected the same are named one at a time, on purpose
+  (the last caution above).
+- **Syntax mistakes and types in one run**: not tried. It needs a tree that knows which parts are missing.
+- **Older than this round, found in passing**: the two compilers disagree on `"\u{-0}"` (Zig takes it, Squid says
+  `LEX_BAD_ESCAPE`) and on `18446744073709551616_` (`LEX_BAD_NUMBER` against `PRS_NUMBER_TOO_BIG`). A chain of
+  150,000 `??` ends the compiler in Squid by a full stack, and the one in Zig reads it. `assert 1 + = 2` says
+  "expected the end of the statement, found `1`".
+- **Numbers in the documents that I could not check**: listed in the report of the branch.
+
+## Round 56: the C that reads bytes from outside, tried with inputs chosen by the code they reach, 2027-01-01
+
+**The need.** Squid says that a program which calls no C of its own cannot touch memory that is not its own. That rests on
+`compiler/lib/runtime/`, and the parts of it that read what a stranger sends (`http.c`, `_h2.c`, `ws.c`, `postgres.c`, `json.c`,
+`net.c`, `gzip.c`) had no test that picks its inputs by coverage. The one earlier try was blind (10,835 inputs, 75 s, nothing).
+
+**What was decided.**
+
+- A harness is a real Squid program (`tests/cfuzz/*.sq`): `squidc build --emit-c` writes its C, and `tests/cfuzz/driver.c` is compiled
+  behind it in the same translation unit, with the flags of `squidc build --sanitize` (address and undefined-behaviour sanitizers,
+  `SQ_LEAKS`). So what is tried is the runtime as it is inside a program, not a copy of a parser.
+- Ten harnesses: `http`, `h2`, `ws` (a stranger speaks to the program's own server over loopback, in pieces), `http_client`,
+  `ws_client`, `postgres`, `net` (the program is the client, a thread of the driver answers it with the input), `json`, `gzip` (the
+  function is called), and `sql` (the input is the text of a statement; the C that looks through it for `$1` is what it aims at).
+- An input begins with two bytes for the driver: the length of the pieces it arrives in, and how much comes whole first. A piece is
+  sent when the reader has taken the one before, so the same input gives the same pieces.
+- A failure is: a sanitizer report, a trap, a server that still holds a connection four seconds after the client is done, blocks
+  left behind twice in a row, more than 20 s or 2 GB for one input, and (since the reviews) an input that never got to the code
+  it is for after three tries, so that a run cannot say it tried what it did not.
+- Apple's Clang 21 has no libFuzzer (the link asks for `libclang_rt.fuzzer_osx.a`, which is not there), and none was installed. On a
+  Mac `tests/cfuzz.py` replays the saved inputs and says `LEFT OUT …, the search` with the reason. The search ran in a container
+  (`ubuntu:24.04`, Clang 18.1.3) in the podman machine `squid-cage`, on a clone of the worktree.
+- `python3 tests/cfuzz.py` is a suite of `tests/all.py` (replay only). CI has a job `cfuzz` on Linux: a minute of search for each
+  harness from the saved inputs, with `--must` and `--lines`.
+- The saved inputs are text, one Python bytes literal a line (`tests/cfuzz/corpus/NAME.txt`), minimised by edges only and cut at
+  1024 bytes: 1307 inputs, 359 KB of text in ten files (half of it `postgres.txt`, 182 KB, whose bytes are mostly not letters). What was found goes to `tests/cfuzz/found/NAME.txt` with a line that says what it showed.
+
+**What went wrong on the way, all of it in the harness.**
+
+- libFuzzer's time limit is a signal without `SA_RESTART`. It ended `connect` and `recv` in the driver early, and the first five-minute
+  run reported two crashes that were ours. Every wait in the driver now goes on after a signal.
+- The driver finds the server's end of a connection among the sockets of its own process. It matched sockets that libcurl kept
+  from the input before, and `http_client` took six seconds an input. It now compares both addresses.
+- Seeds of 64 KiB in the corpus made libFuzzer ten times slower (http 69 inputs a second). Inputs are now at most 8192 bytes in a
+  search (h2 20000); the long seeds are replayed whole.
+- The machine is shared. A server and its client on different processors took turns at a third of the speed; each search is now
+  bound to one processor.
+- The driver's own `calloc` was counted as the program's, which gave false reports of blocks left behind.
+- The runtime is inside `squidc` (`@embedFile`). A fault planted in `compiler/lib/runtime` had no effect until `zig build`; the
+  runner now stops with a message when the compiler is older than the runtime.
+- After an hour of search the list of unreached lines showed that no answer had ever left the server in parts: on one machine a
+  megabyte goes through a socket as if it were a line. The code that goes on from where it was (`http_send`, `mux_send`,
+  `ws_write_bytes`) had not been run once. The driver now gives the server's end a send buffer of 4096 bytes and its own end a
+  small receive buffer (Linux honours both, macOS only the first).
+- Nothing reached the server's own patience either, since the driver always closed its side. A replay now ends with a client that
+  says no more and does not close (`--quiet`) and one that asks for a megabyte and reads none of it (`--deaf`): 22 inputs, a second
+  each, which is why a search has none.
+- The Mac's lid was closed at 01:33 local time. From then on it slept and woke for less than a minute at a time. The driver's
+  ten seconds of patience ran on a clock that goes on during sleep, and a replay failed with "the server still holds the
+  connection" across a sleep of seven minutes. The driver now counts only the seconds in which the machine was awake. The clock of
+  the podman machine stood still during sleep, so seconds of search are seconds in which it ran.
+
+**Does it find anything? Faults were planted to see** (in the emitted C, nothing of it is in the tree):
+
+| planted | found by |
+|---|---|
+| `json_plain` reads one byte too far (`n - i >= 7`) | replaying the seeds |
+| the buffer for a PostgreSQL list element eight bytes short | replaying the seeds |
+| the repair of commit 27bc0ee in `ws.c` taken out again | replaying the seeds |
+| a reply released twice when a request has `Expect: 100-continue` and a chunked body | libFuzzer's own changes: not in 900 s (322,223 inputs). Joining inputs at whole lines: not in 901 s (347,633 inputs). Joining at whole lines, with whole lines from the dictionary: after 411 s (97,930 inputs). One run each. |
+
+The last row is why `driver.c` has `LLVMFuzzerCustomCrossOver`: it puts a whole header line, HTTP/2 frame, WebSocket frame or
+PostgreSQL message of one input (or of the dictionary) into another where such a unit ends.
+
+**The runs.** In the container, each search alone on one processor of six, the machine busy with other work (load 4 to 70).
+`python3 tests/cfuzz.py 1800 --go-on --keep --lines --at-once 5 [NAMES]`. Nothing failed in any of them.
+
+| run | what | inputs, edges at the end |
+|---|---|---|
+| 1 | libFuzzer's own changes, first driver, 30 min each | http 661,697 / 2942; h2 803,980 / 2198; ws 387,981 / 1451; ws_client 204,918 / 1192 |
+| 2 | with whole lines and frames joined, nine harnesses, 30 min each ("9 of 9 harnesses fuzzed for 1800 s each in 4084 s") | http 483,986 / 3001; h2 510,698 / 2248; ws 239,084 / 1427; ws_client 143,741 / 1204; postgres 211,862 / 1142; http_client 689,575 / 410; gzip 1,216,033 / 146; json 3,615,405 / 957; net 546,201 / 298 |
+| 3 | small socket buffers, the new `sql`; the laptop asleep in cycles; the clock of the podman machine jumped by 18,487 s when it woke and ended the searches after about 26 minutes of running (its output says "19832 s") | http 1,292,914 / 3266; h2 1,139,847 / 2275; ws 494,588 / 1437; postgres 356,975 / 1180; sql 777,830 / 557 |
+| 4 | the same five, machine awake, 30 min each ("5 of 5 harnesses fuzzed for 1800 s each in 1927 s") | http 1,631,993 / 3327; h2 1,545,586 / 2322; ws 620,663 / 1436; postgres 460,019 / 1183; sql 1,086,175 / 557 |
+| 5 | all ten on the tree after the tenth review; the first five ran their 30 min, the other five were stopped after about 19 minutes when the work was called in | http 1,026,028 / 3373; h2 828,483 / 2321; ws 362,619 / 1442; ws_client 312,008 / 1199; http_client 940,544 / 395; stopped at: postgres 396,103 / 1178; sql 1,006,090 / 559; json 8,496,553 / 961; net 1,269,664 / 294; gzip 2,417,216 / 148 |
+
+Minutes of search for each harness, all runs: http, h2 and ws about 146; postgres 105; ws_client 90; sql 75; http_client 60; json, net
+and gzip 49. About 36 million inputs in all, in about fifteen hours of processors.
+
+Lines of the file a harness aims at that its saved inputs reach (Linux, `--lines`, last run of each): `http.c` 1167 of 1565 (74%) by
+`http`, 696 by `h2`, 181 of 1604 by `http_client`; `_h2.c` 462 of 491 (94%); `ws.c` 445 of 612 (72%) by `ws`, 364 of 613 by
+`ws_client`; `postgres.c` 1101 of 1487 (74%) by `postgres`, 485 by `sql`; `json.c` 616 of 637 (96%); `net.c` 128 of 228 (56%);
+`gzip.c` 76 of 77 (98%). The lines not reached are listed in `tmp/cfuzz/NAME/unreached-FILE.txt` after a run with `--lines`.
+`net.c` and the client half of `ws.c` stay where the seeds put them: what is left there is the writing side, errors of the system
+and TLS.
+
+**Found in the runtime: nothing.** No sanitizer report, no trap, no block left behind, no connection held, no input over the limits of time and memory, in any run. There is therefore no repair and no `tests/cfuzz/found/`. The planted faults above say what that is worth: what a single changed request or frame shows is found within seconds; what needs two rare things together took the joining of whole lines and seven minutes, and a fault that needs three may still be there.
+
+**Not reached, said plainly.** HTTP/3 (OpenSSL's QUIC does the transport and the container's OpenSSL 3.0 has none; the frames are
+read in Squid, in modules a program cannot import). TLS itself (`tls.c`, `ssl.c` are glue around OpenSSL and libcurl). Whatever a
+real database does: libpq reads the wire, and only what our code makes of results and of the text of a statement is tried; the
+false server was checked against a recording of PostgreSQL 16.16. The kqueue side of the server is only replayed, never searched
+(no libFuzzer on a Mac). `gate.c`, `debug.c`, `term.c`, `sqlite.c`, `fs.c`, `proc.c`. A slow reader who goes on reading (the
+"slow, but it goes on" branch of `http_io`). A trap in a thread of the server after the connection closed can be blamed on the
+next input; whatever is found is replayed alone.
+
+**Review.** Codex looked eighteen times and had something each time: 80 findings, every one in the harness, none in the runtime
+(6, 13, 10, 1, 2, 2, 7, 4, 5, 3, 4, 4, 4, 4, 3, 3, 3, 2). All were dealt with; one is only written down (a trap in a thread of the
+server after its connection closed can be blamed on the next input). They were of three kinds: the run passing without having
+run (a harness without its function, a client that never reached the false server, a search that only loaded the saved inputs),
+the run failing without a fault (a busy machine, a proxy in the environment, GCC in place of Clang), and numbers that were not
+what was measured. Three seeds were wrong and had tested less than they said (a missing column that was not missing, answers
+with bodies read by HEAD, an empty line too many before WebSocket frames). The nineteenth call was refused by Codex's safety
+filter ("flagged for possible cybersecurity risk"); it was not asked again in other words. So the two changes after the
+eighteenth review (a connection that came and went counts as not delivered; the numbers of the last run only) were not reviewed.
+
+**The gate.** Nothing in `compiler/` or `self/` was changed. `zig build` and `zig build test` end with 0. `tests/all.py`: "32 of
+33 in 638 s", the one being `http_stress` (`assert rate >= 40000`, it measured 27,702 requests a second beside a search and
+another agent's tests); alone it passed twice (55,008 and 43,952 requests a second). `tests/self.py all`: every comparison equal,
+stage 2 and 3 identical, 23 suites passed and `http_stress` failed the same way (20,229), and once more when run alone beside
+the search. Two earlier runs of the gate were ended from outside: another agent on the machine stops its own runs with
+`pkill -f "tests/all.py"` (and `tests/std.py`, `tests/self.py`), which matches everybody's.
+
+## Round 57: what the random programs never made, a third maker, and a check with a verdict, 2027-01-01
+
+Written by the agent on the branch `memory`, 31 December 2026 and 1 January 2027. For `docs/duck-log.md` and `CHANGELOG.md`, which it did not edit.
+
+### 1. What the two makers made, measured
+
+Three instruments, each over 1,000 programs of `tests/fuzz.py` and 1,000 of `tests/flow.py` (seeds 700001 to 701000), and over the 76 programs of `tests/run` for comparison.
+
+**Lines of the code generator that run.** `self/src/codegen.sq` is the twin of `compiler/codegen.zig`, line for line in what it decides. The self-hosted compiler was built with `--coverage` and made C of each program (10 ms each); `llvm-cov gcov` counted. 2,816 lines can run.
+
+| programs | lines of `codegen.sq` that run |
+|---|---|
+| an empty `main` | 13.4 % |
+| flow.py, 1,000 | 68.0 % |
+| fuzz.py, 1,000 | 75.9 % |
+| both, 2,000 | 80.3 % |
+| tests/run, 76 programs by hand | 90.9 % |
+| shapes.py alone, 1,000 (first version) | 83.5 % |
+| fuzz, flow and shapes (first version), 3,000 | 86.4 % |
+| shapes.py alone, 1,000 (after the faults of section 4 had shown what it missed) | 85.5 % |
+
+The 307 lines that `tests/run` reached and the two old makers never did were, by what they decide: a map entry as a place (`m[k].f = x`, `m[k] += 1`, through `sq_map_mut`) and `m[k]` read in place; the value in a `Mutex`; `for x in s.split(",")` and the other loops over pieces of a text, in both forms; patterns of text, of structs, with `|`, and of lists with elements after `..`; constants of a type that is counted; names of functions as values; `?` that converts the error; default fields; `xs.extend(ys[a..b])`; slices with an open end; floats, bits and conversions; calls of C.
+
+**Functions of the runtime that run.** Clang's source coverage on 300 programs of each maker, by the name of the function, of the 304 that `squid.c` and `squid.h` define.
+
+| programs | functions that run |
+|---|---|
+| flow.py | 69 |
+| fuzz.py | 114 |
+| shapes.py (first version) | 151 |
+
+Never run by fuzz.py or flow.py, and where memory is at stake: `sq_map_at`, `sq_map_mut`, `sq_vec_extend_part`, `Vec.insert`, `reverse`, `sort`, `swap`, `truncate`, `clear`, `HashMap.clear`, `contains`, `len`, the four functions that hand out the pieces of a text (`sq_next_char`, `_line`, `_part`, `_word`), `sq_map_eq`, `sq_str_cmp`, and what retains and drops a closure that is kept (`sq_t_fn_retain`, `sq_t_fn_drop`, flow.py only).
+
+**What stands in the programs.** A count by pattern over the text of the 2,000 programs. Never made by either maker: `while let`; `for` over pieces of text; `let` with a pattern of a list or a struct; `const`; patterns with `|`, of structs, of text; default fields; generic structs; a `HashMap` that holds structs; `HashSet`; traits and `impl`; a closure called through a field or an element; `?` next to a `mut` argument of the same call; `ok_or`, `map_err`; `task.spawn`, groups, `Mutex`, `Channel`; `split`, `words`, `chars`, `find`, `contains`, `starts_with`, `to_i64`; `insert`, `remove`, `extend` with a slice, `sort`, `reverse`, `filter`, `any`, `all`, `find`, `count`, `contains`, `index_of`, `join`, `truncate`, `clear`, `swap` of lists; a map entry read or changed in place; `keys`, `values`. Only in flow.py: `return`, types of functions, contracts, patterns of numbers, a closure that a function returns. Only in fuzz.py: enums (also those that contain themselves), one type of map (`HashMap(str, Vec(i64))`), methods, `mut self`, patterns of lists, lists of lists, `map`, `fold`, `get`, `pop`, JSON of arrays.
+
+Of 200 programs with seeds from 1, 31 % of those of fuzz.py and 48 % of those of flow.py stop early in a trap that the model foresees, and show nothing after it.
+
+### 2. A third maker: `tests/shapes.py`
+
+Decided: not a longer list in fuzz.py, but a maker in which a shape is cheap to add. fuzz.py and flow.py stay as they are, except for two lines: fuzz.py can be imported by another program, and flow.py's trap now carries the word that the program's own trap says (`index` or `division`), so that a check can tell the foreseen trap from another one.
+
+- **Types differ from program to program.** Two or three structs (fields with defaults, the second one mostly with a closure in it), one or two enums whose variants may hold themselves, as they are, in an `Option`, a list or a `Result`; around them lists, arrays, maps, sets, `Option`, `Result`, a generic `Pair`, types of functions, and four or fewer constants of types that are counted. Always there: `Vec(Vec(i64))`, a map of structs, a list of structs, `Option` of the first enum, and two `Result` types whose failure holds memory.
+- **The order of Squid is written down once.** `Gen.call` takes the parts of a statement as they stand: values from left to right, the indexes of places among them, then the places, then what happens. A shape says its text and what it does to values in Python, and nothing about order or copies.
+- **The library is a table.** `LIB` has one line for each of 68 methods: what it is called on, whether it changes that, what it takes and gives, and the same in Python. A new method is a line. (The agent `maps` adds an operation that updates or inserts; it is one line here, for example `(("map", K, V), True, "NAME", ["key", V, ("fn", (V,), V)], None, lambda g, b, m, k, v, f: ..., None)`.)
+- **Five things happen wherever they can**, so that no shape has to think of them:
+  - a later part of a statement changes what an earlier part has read (`Gen.late`): the change is mostly made along the path that was read (`along`), so `xs[{ xs[0].push(9)` … `0 }].len()` and not only `xs[{ ys.push(9)` … `0 }].len()`;
+  - an argument next to a place that the statement changes is read from the very variable, through fields, elements, entries and `?` (`Gen.near`);
+  - a pattern or a loop looks into what lies in a variable, its body changes that variable along the same path, and the names are read again afterwards (`Gen.subject`);
+  - a value gets a second name, one of the two is changed, and both are looked at (`s_copy`);
+  - a call empties what one of its own arguments is read from (`Gen.took`): `took(mut x, y, x.v?)`, through fields, elements, entries, `?` and, where `?` cannot stand, `??`. This is the fault of 0.2.0. A function that may leave with `?` mostly gets a first parameter that such a `?` can be read from, and begins with this.
+- **A change is found from the top** (`Gen.inside`, `Gen.change`): take a variable, walk down to a field, an element or an entry that is there now, and do what its type allows (assign, add, a method of `LIB` that changes, a method of its own). The first version took a random statement and hoped that it fitted the variable; 94 % of the time it did not, and the three mechanisms above mostly did nothing (see section 4).
+- **Every program runs to its end.** Each statement of `main` runs in the model when it is written. One that would stop the program, or grow without end, is thrown away with all it did. So nothing is lost behind an early trap, as in a third of the programs of fuzz.py and half of those of flow.py. The price: what would trap is never in a program of shapes.py, and the two old makers keep that.
+- **Text and failures hold memory.** A text that is written out is static in Squid and is never counted, so a fault in counting cannot show on it. Half of the texts are therefore built while the program runs (`("a" + "bc")`), and failures carry text and lists.
+- `--census` counts what ran in the model of the finished programs, not what was written.
+
+What it makes that the old ones did not, from the list of the task: closures kept in fields, lists and maps and called there; generic functions and two traits with `mut self`; `xs[i].grow()` on elements of lists, maps and fields; `?` and `??` among arguments next to the `mut` argument that they are read from (in 112 of 120 programs, 399 times, of which 22 with `?` and 38 with `??`; until the last hours of the work this stood here and was not true: `?` was only ever put on what a call gives back), also on an `Option` inside its own type; `if let`, `let else`, `match` and `while let` on what lies in a variable that the body then changes; slices of lists and text; `defer`, also one that reads what `return` gives back; patterns of lists with `..` on both sides, of structs, of text, with `|`; maps that hold structs that hold lists; loops over a list, a map, the pieces of a text, while the body changes them; `task.spawn`, `Channel`, `Mutex`, `task.group`; text that grows in a loop; JSON there and back of every type that comes back as it went.
+
+Left out on purpose: sorting only where the order cannot show what is stable (`sort()` and `sort_by(|a, b| a < b)` on numbers and text), because sorting is another agent's; floats, bits and conversions, which hold no memory; `Error` and `.context`; C.
+
+The census of 40 programs (seeds from 3100000, final maker): a later part changes what an earlier one has read 1,971 times (49 a program, each of them a real change: before the sixth review a third were `x = x`); a pattern's subject is changed while its parts have names in 85 % of the programs; a call empties what it reads in 78 %; `?` leaves with a failure in 52 %, with one that holds memory in 28 %.
+
+### 3. The check: `claims/checks/memory.py`
+
+- Programs of all three makers with **new seeds on every run**. The first seed stands in each line that the check prints, in the result of `claims.py try memory` and in its record, and next to each fault of a proof. `python3 claims/checks/memory.py --seed N` makes the same programs again, and `python3 claims/checks/memory.py shapes 123456` one of them, which stays in `tmp/memory/` next to what it should print.
+- **Ways of running**, each compared byte for byte with the model, and the way it ends: `squidc run --sanitize` (addresses, undefined behaviour, leaks) for all; `squidc run --sanitize=thread` for those with threads in them; `squidc build` and the program it makes, for all; `squidc run` for every second and `squidc test` for every fourth, which is the compiler's own machine code where it makes any. What a sanitizer reports counts however the program ends and whatever it prints, in every way of running.
+- **Only programs that run to their end count.** One that stops in a trap which the model foresees has agreed (and the trap has to say the word that the model expects), and is not a case. The least number is 50 for 36 programs of shapes.py, 16 of fuzz.py and 24 of flow.py, of which about 59 run to their end. Fewer is unclear.
+- **Unclear, and not broken**: a program that the compiler refuses; a C compiler or a sanitizer that is missing or cannot start; a compiler that is not there; a command that builds and does not end in five minutes; a program on which the check itself fails. They show nothing about memory, and one of them makes the whole verdict unclear. **Broken**: anything else that differs, a sanitizer's report, a program that was built and does not end in five minutes or is not there.
+- **A first program** (JSON, a task, a test) runs in every way before anything else. If the compiler refuses it, the case is called `the library compiles`, which is how `claims.py proof` tells a fault that was not planted from one that was found.
+- After three findings it stops: the verdict is there. It also stops starting programs after 780 seconds, since `claims.py` waits 900; what it had until then counts, and too few cases are unclear. `claims.py` no longer falls over when a check takes too long.
+- Nothing from outside switches a sanitizer off: `ASAN_OPTIONS` and its like, and `SQUID_CFLAGS`, are not passed on, also not to the two suites.
+- `tests/alias.py` and `tests/lengths.py` (with the seed of the run) are run as they are, and count as cases that hold or do not, with no number.
+- `--release`, or `SQUID_CLAIMS_SIZE=release`, runs ten times as many programs, and `claims.py` then waits two hours for a check.
+- In `claims/claims.toml`, `[memory]` has its conditions, what refutes it, the check and the least number, and still `waits`: no `since`, not on the label in `claims/README.md`. `claims.py` knows two sets now: claims with a check, which `try NAME` and `proof NAME` take, and claims on the label, which is those of them that do not wait; a run without a name, the label and the guarantee use the second. So CI, which names no claim, does not run `memory` yet.
+
+### 4. Faults planted by the author of the check, and what they showed
+
+Eighteen faults stand in `claims/planted.py` under `memory`, in the compiler (both of them), the runtime and the library, of the four kinds the task names:
+
+| | fault | kind |
+|---|---|---|
+| 0 | a value that was read is not copied although the same statement changes its variable afterwards | a copy left out |
+| 1 | a list that two variables hold is changed in place | a copy left out |
+| 2 | an entry of a map that two variables hold is changed in place | a copy left out |
+| 3 | a loop that writes a list by its index keeps the old address after the list was copied | kept past its owner |
+| 4 | a variable is emptied for `return` although a `defer` still reads it | dropped too early |
+| 5 | the error that `?` passes on is not counted | dropped too early |
+| 6 | `extend` does not count the elements that it copies | dropped too early |
+| 7 | `truncate` lets go of the last element that it keeps | dropped too early |
+| 8 | a closure does not count what it takes along | dropped too early |
+| 9 | the names of a pattern stay borrowed although the body changes what they were taken from | kept past its owner |
+| 10 | the key of `m[k] = ...` stays borrowed from the map that is written | kept past its owner |
+| 11 | the length of a row is taken before the loop although its index changes the list (67eee35, the fault of 30 December) | kept past its owner |
+| 12 | the text whose pieces a loop goes through stays borrowed although the body changes it | kept past its owner |
+| 13 | `map.get` reads the entry before the first for a key that is not there | reads what is not its own |
+| 14 | `f(mut a, a?)`: nobody knows that what `a?` gives lies in `a` (the fault of 0.2.0) | a `mut` argument that aliases a read |
+| 15 | `f(mut a, a.x)`: what is read from the variable that the call changes is not copied | a `mut` argument that aliases a read |
+| 16 | `xs.insert(0, xs[1])`: what a function of the library reads from the list that it changes is not copied | a `mut` argument that aliases a read |
+| 17 | `xs.extend(xs[a..b])` reads the old elements after the list has moved | kept past its owner |
+
+**These are not blind.** The same agent wrote the check and the faults, and the faults were written before the maker was widened a second time: what follows is how the maker learned from them. The number that counts is the one from the agent who has not seen the check.
+
+**First proof** (`python3 claims/claims.py proof memory`, 1 January 00:00 to 00:30, with the maker as it was after the second review): `memory: finds 12 of 18 planted faults`. Missed: 2, 5, 9, 11, 12. Unclear: 10, because the fault as first written made C that does not compile (it is now written so that it does). Fault 14, the one of 0.2.0, was found by `tests/alias.py` only, not by a random program.
+
+What each miss showed, and what was done about it. None of it is a shape for one fault; each was a hole in a mechanism:
+
+- **9, 12 (and the rest of `Gen.subject` and `Gen.late`).** The maker took a random statement and checked afterwards whether it happened to change the variable in question. It gave up 94 % of the time, so "the body changes what the pattern looks into" almost never happened. Now a change is found from the variable down (`Gen.inside`, `Gen.change`), mostly along the very path that was read.
+- **5.** The failure of every `Result` was a text that is written out, which Squid keeps static and never counts. A count that is forgotten cannot show there. Now half of all texts are built while the program runs, failures hold text and lists, and any function of the program is called with its result kept (`s_call`).
+- **2.** Nothing made a second name for a value and then changed one of the two. Now `s_copy` does, with a variable or a part of one, and looks at both.
+- **11.** The shape was there, but the rows were nearly always empty by the time a loop read them, so the loop did not run; and the number of a row changed the list somewhere, rarely the row itself. Now a call can say what it reads (`along`), the rows get numbers first, and the loop runs a few times whatever they hold.
+- **10.** Still missed. To show it, the key has to lie in a variable as text that was built while the program runs, and the right side has to let go of it. Keys are read from variables now, but they are mostly written out, and so static.
+- **14, the fault of 0.2.0.** `tests/alias.py` found it, and no random program did: 0 of 96 programs of shapes.py. The round file had said for hours that the maker wrote `?` next to `mut` arguments. It did not. `?` was only ever put on what a call gives back, 12 times in 96 programs it read from a variable, and never from the one that the same statement changes. Now `Gen.took` writes exactly that, `took(mut x, y, x.v?)`, with three things that each turned out to be needed before a single program showed the fault: what is read stands last among the arguments (before another argument the compiler keeps it for another reason); the function gives back text that it makes of what it was given after it has emptied the place (a function that gives back the argument itself gets it kept); and at the head of a function the call is about a value that was made for it just before, so that nobody else holds it and `?` finds something in it. 17 of 192 programs show the fault now.
+- **17.** `xs.extend(xs[a..b])` was only made when two random choices met. An argument that is read from the variable that is changed is now sometimes a part of it (`PARTS` in `Gen.near`). 2 of 96.
+
+How often one program of shapes.py shows a fault, under `squidc run --sanitize` alone, from seed 5000000 (`lab/rate.py` in the agent's scratch folder; the compiler with the fault was built once):
+
+| fault | maker after the second review | later | measured on |
+|---|---|---|---|
+| 2 | 0 of 48 | 7 of 48 | the state after `s_copy` |
+| 4 | not measured | 5 of 192 | the final maker |
+| 5 | 0 of 48 | 4 of 48 | the state after texts were built at run time |
+| 9 | 0 of 48 | 2 of 48 | the state after `along` |
+| 10 | 0 of 48 | 0 of 96 | the maker before `took` |
+| 11 | 0 of 48 | 4 of 96, 3 of 96 | the maker before `took`, and with it |
+| 12 | 0 of 48 | 2 of 48, and one more that never ends | the state after `along` |
+| 14 | 0 of 96 (before `took`) | 17 of 192 | the final maker |
+| 17 | 0 of 96 (before `PARTS`) | 2 of 96 | the maker with `took` |
+
+A fault that one program in fifty shows is found by 36 programs about every second time. So the number of a proof moves from run to run, since the seeds are new each time:
+
+| proof | maker | result | missed |
+|---|---|---|---|
+| 1 January 00:00 | after the second review | 12 of 18 | 2, 5, 9, 11, 12; 10 unclear |
+| 07:14 | before `took` | 15 of 18 | 10, 11, 17 |
+| 08:05 | with `took`, also on parameters | 15 of 18 | 4, 9, 10 |
+| 08:37 | final, as committed (95d8c77) | **16 of 18** | 10, 11 |
+
+Between them they found every fault but 10. Fault 14 was found each time, by `tests/alias.py`, which is a fixed program and not a random one; in the last proof a random program found it too (shapes 599154836). Fault 11, the other one from history, was found in one proof of three since its shape is made: 3 or 4 programs in 96 show it. The third proof missed fault 4, which both proofs before it had found: `took` at the head of a function read its `?` from a parameter, and the function mostly ended there, before the `defer` that fault 4 needs. Since then it only reads from a value made for it.
+
+### 5. What it costs
+
+The every-change size is 36 programs of shapes.py, 16 of fuzz.py and 24 of flow.py, a first program, `tests/alias.py` and `tests/lengths.py 20`. The release size is ten times the programs.
+
+What was measured, on this Mac (18 cores), always next to the runs of other agents:
+
+- **Per program, one at a time, on the clock** (31 December, before the Mac slept, at a lower priority than the other agents' runs, so too long in absolute terms): fuzz.py 14.6 s in the check's ways and 9.8 s in its own three; flow.py 4.9 to 6.5 s and 1.8 to 2.4 s; shapes.py 26.3 s for a program of 1,170 lines (the final maker writes about 1,350). By these, the check costs about 1,500 seconds of one worker and `fuzz.py 200` with `flow.py 200` about 1,500 to 2,400.
+- **Side by side** (same evening, four workers, empty caches, same priority): an earlier version of the check 3:20, `fuzz.py 200 1` 5:18 and `flow.py 200 1` 0:48. Since then the check got one cache for a run, which makes it cheaper, and programs a quarter longer, which makes it dearer.
+- **A proof**, 18 faults, four at a time, each a build of the compiler and a run of the check, Mac awake: 12:27 and 21:19 on the clock (1,421 and 1,785 seconds of processor in user mode).
+- **shapes.py by itself**, ten workers, Mac awake: 100 programs in 82 to 109 seconds; `python3 tests/shapes.py 40 1`, as `tests/all.py` now runs it, about a minute next to two other runs.
+- A shapes program of 80 statements costs three times one of 40 to compile under the sanitizers (7 to 10 s against 2.6 to 4 s), for not quite twice the lines.
+
+- **The committed check next to the two suites, once each**, four workers, empty caches, Mac awake, 1 January 08:52 to 08:58, both next to the end of a proof: `python3 claims/claims.py try memory` 1:46 (`memory: held, 61 cases of at least 50, from seed 664357302`); `python3 tests/fuzz.py 200 1` and `python3 tests/flow.py 200 1` together 2:06.
+
+**Not measured:** that comparison in turns and more than once (A B B A), and the release size, which was never run; ten times 1:46 would be about 18 minutes at four workers, which is a guess and not a figure. One pair says the every-change size is within what the two suites cost today; it is one pair. The Mac slept with its lid closed from 01:33, and every time on the clock between then and 07:16, when the runs were wrapped in `caffeinate`, is worthless: a try of the check that "took 10:14" in that time is not a figure.
+
+Space: about two megabytes for each program stay in the folder of the run until it ends, so about 150 megabytes at the every-change size and 1.5 gigabytes at the release size.
+
+### 6. What is missing for the label
+
+`memory` is prepared and not on the label. Missing:
+
+1. **A record and a day.** `since` is not set, and there is no record under `claims/records/`. The first `python3 claims/claims.py try memory --record` on the day it goes on the label starts the age.
+2. **Linux.** `on` says Linux and macOS, and the check has run on this Mac only. Under Clang on Linux the sanitizers behave differently in two ways that the check has words for and has never seen: leaks are found there and not on a Mac, and the thread sanitizer may refuse to start (`FATAL: ThreadSanitizer: unexpected memory mapping`), which the check calls unclear.
+3. **The blind lot.** Rule 6: faults by somebody who has not seen the check, and `blind` on the label from the first meeting.
+4. **CI.** `.github/workflows/ci.yml` runs `claims.py try --record` and `proof --record` without names, which is the claims on the label. Once `waits` is gone, `memory` runs there with them. The proof then builds the compiler 18 more times and runs the check 18 more times.
+5. Then: remove `waits`, set `since`, add the line to `claims/README.md`, and sign `GUARANTEE.json` again.
+
+### 6b. Not done
+
+- **The gate was not run on the final state.** `zig build` and `zig build test` passed at midnight, and neither compiler, the runtime nor the library was touched. `python3 tests/all.py`, `python3 tests/self.py all` and `python3 tests/self.py compare` were not run with `shapes` in the list. What was run on what is committed: `python3 tests/shapes.py 40 1` (40 of 40), `python3 tests/docs.py` (176 programs, 0 bad), `python3 claims/claims.py plan` (all 81 faults can be planted), `python3 claims/guarantee_test.py`, one try and the proofs.
+- **The shape for the operation on maps that updates or inserts** (`m.entry`, from the agent `maps`) is not in shapes.py. It is one line of `LIB`.
+- Fault 10 is found by nothing.
+- The cost next to the two suites, and the release size: see section 5.
+
+### 7. Reviews by Codex
+
+Six reviews were completed. A seventh and an eighth, each asked in the usual form for the state of its hour, were stopped by Codex's filter ("This content was flagged for possible cybersecurity risk"), the seventh after half an hour of reading and the eighth after a minute. Nothing was reworded to get past it. Findings: 14, 9, 5, 9, 8 and 7, 52 in all. All were acted on except three that were answered in the next prompt: `m[k] = v` for a key that is missing is written by the line `insert` of `LIB`; shapes.py run alone uses the cache that `tests/suites.py` gives it, as fuzz.py and flow.py do; and `claims.py` goes on reading only the lines of a check that begin with `{`, as before.
+
+What the reviews found that mattered most: the model read a map after its key and not before (order); a `break` inside the number of a row left the wrong loop in the model; `x = x` counted as a change (a third of all late changes were that); a sanitizer's report was only looked for when the program ended badly; sanitizer options and C flags from outside could switch the sanitizers off; a command that timed out lost what it had said; a check that died took the findings of the others with it; half a line of JSON from a check that was ended.
+
+**Not reviewed by anybody:** the repairs after the sixth review; two more taken from what the seventh had tried before it was stopped (a compiler that is not there is unclear and not a finding; a sanitizer that cannot allocate is not a report); and everything the maker learned after that: `along` for calls, rows with numbers in them, `Gen.took`, parts of a list in `Gen.near`. Each of these ran against the compiler in 100 programs that agreed.
+
+### 8. What went wrong on the way
+
+- All in the model or the check, none in a compiler: `json` of a `HashSet` and of `.some(.none)` does not come back as it went (left out of the round trips); `join` was cut in the model and not in the program; keys with `"` in them; a search through types that contain themselves remembered an answer from the middle of the search; names of a pattern leaked out of an `if`; `split("")` and `replace("", x)` were modelled as Python does them; a copy that could not be changed stayed in the list of variables.
+- The first version of the check gave each program a cache of its own and built the runtime again for each. One cache for a run.
+- The first proof was started three times and stopped twice, because repairs from a review arrived while it ran. A proof copies the tree when each fault starts, so nothing may change under it.
+- For some hours I read a `change()` that gave up 94 % of the time as a maker that worked. The census counted what was written in the programs, and "late" looked healthy because self-assignments counted.
+- **No fault was found in a compiler or the runtime.** Every disagreement between a program and its model was traced to the model. That is 0 findings in about 600 programs of shapes.py that were run and compared with their model in the course of the work (validation runs of 8, 60, 80, 80, 80, 80 and 80 programs, 40 with the self-hosted compiler, and the runs of the check), and 1,500 more that were only compiled.
+- The Mac went to sleep with its lid closed at 01:33 and from then on ran in short wakes. Every time on the clock after that is worthless, and is not given here.
+
+### 9. Outside the task
+
+- `json.parse(json.stringify(x))` does not give `x` back for a `HashSet` and for `.some(.none)`.
+- A closure written where a generic `U` stands for a type of function gets a type without `!alloc`.
+- `tests/fuzz.py` line 1326 cleans `cache/build/fuzzN-*`, which matches nothing: programs are built under `cache/build/objects/HASH/`. About two megabytes stay for each program.
+- `claims/claims.py` ends only the check itself when its time is up, not what the check started. `memory.py` ends its own children; other checks may leave some.
+- Background jobs started with `&` from zsh run at a lower priority (`BG_NICE`). Times taken that way next to jobs of other agents are too long.
