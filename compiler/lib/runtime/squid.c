@@ -1715,7 +1715,7 @@ void sq_map_insert(SqMap **mp, void *key, void *value, const SqType *k, const Sq
 }
 /// Where the value of `key` lies. A missing key is added with `start`; a key that is there drops it. The key is lent.
 /// To `write`, the map gets one holder; a copy of the same size keeps the numbers of its entries.
-static inline void *sq_map_find_or(SqMap **mp, const void *key, void *start, const SqType *k, const SqType *v, bool write) {
+static inline __attribute__((always_inline)) void *sq_map_find_or(SqMap **mp, const void *key, void *start, const SqType *k, const SqType *v, bool write) {
     if (!*mp) *mp = sq_map_with(8, k, v, NULL);
     SqMap *m = *mp;
     uint32_t h = sq_map_hash(key, k);
@@ -1739,10 +1739,11 @@ static inline void *sq_map_find_or(SqMap **mp, const void *key, void *start, con
     m->index[s] = (uint64_t)h << 32 | (uint64_t)m->len;
     return sq_map_value(m, i);
 }
-/// `m.entry(key, start)` as a place: the address is good until the map changes again.
-void *sq_map_mut_or(SqMap **m, const void *key, void *start, const SqType *k, const SqType *v) {
-    return sq_map_find_or(m, key, start, k, v, true);
-}
+/// `m.entry(key, start)` as a place: the address is good until the map changes again. One for each kind of key, as
+/// with the slots above, so that a text or a number is hashed and compared without asking what it is.
+void *sq_map_mut_or_str(SqMap **m, const SqStr *key, void *start, const SqType *v) { return sq_map_find_or(m, key, start, &sq_t_str, v, true); }
+void *sq_map_mut_or_64(SqMap **m, const uint64_t *key, void *start, const SqType *v) { return sq_map_find_or(m, key, start, &sq_t_u64, v, true); }
+void *sq_map_mut_or_any(SqMap **m, const void *key, void *start, const SqType *k, const SqType *v) { return sq_map_find_or(m, key, start, k, v, true); }
 /// The same read as a value: a copy. Takes over the key too.
 static void sqx_HashMap_entry(void *out, SqMap **m, void *key, void *start, const SqType *k, const SqType *v) {
     sq_move(out, sq_map_find_or(m, key, start, k, v, false), v->size);

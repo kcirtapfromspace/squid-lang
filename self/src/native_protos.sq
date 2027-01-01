@@ -85,8 +85,11 @@ pub const PROTOS = """
     uint64_t sq_decimal_product(uint64_t m, int scale);
     void sq_map_insert(SqMap **m, void *key, void *value, const SqType *k, const SqType *v);
     void sq_map_replace(void *at, void *value, const SqType *v);
-    void *sq_map_mut_or(SqMap **m, const void *key, void *start, const SqType *k, const SqType *v);
+    void *sq_map_mut_or_str(SqMap **m, const SqStr *key, void *start, const SqType *v);
+    void *sq_map_mut_or_64(SqMap **m, const uint64_t *key, void *start, const SqType *v);
+    void *sq_map_mut_or_any(SqMap **m, const void *key, void *start, const SqType *k, const SqType *v);
     void sq_map_own(SqMap **m, const SqType *k, const SqType *v);
+    void *sq_map_mut_or(SqMap **m, const void *key, void *start, const SqType *k, const SqType *v);
     int64_t sq_map_len(const SqMap *m);
     void *sq_map_key(const SqMap *m, int64_t i);
     void *sq_map_value(const SqMap *m, int64_t i);
