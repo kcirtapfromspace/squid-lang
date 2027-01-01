@@ -208,6 +208,21 @@ fn main() !io !alloc !thread {
     if code != 134 or out != "140005\n" or "out of memory" not in err:
         bad.append(f"wasm sizes: exit {code}, out={out!r}, err={err!r}")
 
+    # Node 22 died of SIGSEGV as soon as its garbage collector started inside a call of WASI, and Node 20 when
+    # the program had ended. A collection becomes due as the memory grows (42 MB were enough, 25 MB were not),
+    # and can start in any call that follows. Here 20,000 writes follow and nothing else: what goes to
+    # standard error is written at once.
+    f = tmp / "grown.sq"
+    f.write_text('''fn main() !io !alloc {
+    let big = "x".repeat(80000000)
+    for i in 0..20000 { eprint("${i} ${big.len()}") }
+    print("done")
+}
+''')
+    code, out, err = run([SQUIDC, "run", "--target", "wasm", str(f)])
+    if (code, out, err.count("\n")) != (0, "done\n", 20000):
+        bad.append(f"wasm writes after the memory grew: exit {code}, out={out!r}, {err.count(chr(10))} lines of 20000 on standard error, the last: {err[-200:]!r}")
+
     # A trap in a channel names the line of the program
     f = tmp / "channel.sq"
     f.write_text('''import "std/env"

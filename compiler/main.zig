@@ -507,8 +507,12 @@ const App = struct {
                 if (!std.mem.eql(u8, old, node_wasi_loader)) {
                     Io.Dir.cwd().writeFile(app.io, .{ .sub_path = loader, .data = node_wasi_loader }) catch |e| fatal("cannot write {s}: {t}", .{ loader, e });
                 }
-                // Node 20 and 22 often crash at the end when their garbage collector uses threads and the memory grew.
-                argv.appendSlice(app.a, &.{ "node", "--no-warnings", "--single-threaded-gc", "--stack-size=7000", loader, bin }) catch unreachable;
+                // Node 20 and 22 call the functions of WASI straight from WebAssembly, and their garbage collector
+                // must not start inside such a call: Node 22 then takes the caller for JavaScript and crashes at
+                // once, Node 20 crashes when the program has ended. A collection becomes due as the memory of the
+                // program grows, and can start in any call that follows. Without the shortcut the call is an ordinary
+                // one. The collector on one thread was the first answer: it helped some programs and not others.
+                argv.appendSlice(app.a, &.{ "node", "--no-warnings", "--single-threaded-gc", "--no-turbo-fast-api-calls", "--stack-size=7000", loader, bin }) catch unreachable;
                 argv.appendSlice(app.a, app.rest) catch unreachable;
                 fatal("cannot start node: {t}", .{std.process.replace(app.io, .{ .argv = argv.items })});
             }

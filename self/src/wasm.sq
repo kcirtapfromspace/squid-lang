@@ -179,8 +179,12 @@ pub fn exec(bin: str, rest: Vec(str), cache: str) !alloc !env !fs !io !proc !thr
                 fatal("cannot write ${loader}: ${reason(e)}")
             }
         }
-        // Node 20 and 22 often crash at the end when their garbage collector uses threads and the memory grew.
-        argv.extend(["node", "--no-warnings", "--single-threaded-gc", "--stack-size=7000", loader, bin])
+        // Node 20 and 22 call the functions of WASI straight from WebAssembly, and their garbage collector
+        // must not start inside such a call: Node 22 then takes the caller for JavaScript and crashes at
+        // once, Node 20 crashes when the program has ended. A collection becomes due as the memory of the
+        // program grows, and can start in any call that follows. Without the shortcut the call is an ordinary
+        // one. The collector on one thread was the first answer: it helped some programs and not others.
+        argv.extend(["node", "--no-warnings", "--single-threaded-gc", "--no-turbo-fast-api-calls", "--stack-size=7000", loader, bin])
         argv.extend(rest)
         fatal("cannot start node: ${process_error(proc.replace(argv))}")
     }
