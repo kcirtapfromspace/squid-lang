@@ -1331,29 +1331,41 @@ static void sqx__exchange(SqVec **a, SqVec **b, const SqType *t SQ_UNUSED) {
         if (from != a) memcpy(a, from, (size_t)n * sizeof(E));                                                                \
     }
 /// Sorts `a`, which has an element at least, by KEY, a number without a sign, and says where the result is: in `a` or in
-/// `b`, its room. There is a pass for each byte of the key, from the lowest. It counts how many keys have each value of that
+/// `b`, its room. There is a pass for each byte of the key, from the lowest. It knows how many keys have each value of that
 /// byte, which says where those with that value begin, and puts every element there in the order it finds them. So elements
 /// that are alike in this byte stay as the passes before left them, and after the highest byte all is in order, with equal
-/// keys as they came. A byte that is the same in all keys needs no pass.
-#define SQ_RADIX(name, E, KEY)                                                                                                \
-    static E *sq_radix_##name(E *a, E *b, int64_t n) {                                                                        \
-        uint64_t differ = 0;                                                                                                  \
-        for (int64_t i = 1; i < n; i++) differ |= KEY(a[i]) ^ KEY(a[0]);                                                      \
-        for (int shift = 0; shift < 64; shift += 8) {                                                                         \
-            if (!(differ >> shift & 255)) continue;                                                                           \
-            int64_t count[256] = {0}, at = 0;                                                                                 \
-            for (int64_t i = 0; i < n; i++) count[KEY(a[i]) >> shift & 255]++;                                                \
-            for (int v = 0; v < 256; v++) {                                                                                   \
-                int64_t here = count[v];                                                                                      \
-                count[v] = at;                                                                                                \
-                at += here;                                                                                                   \
-            }                                                                                                                 \
-            for (int64_t i = 0; i < n; i++) b[count[KEY(a[i]) >> shift & 255]++] = a[i];                                      \
-            E *x = a;                                                                                                         \
-            a = b;                                                                                                            \
-            b = x;                                                                                                            \
-        }                                                                                                                     \
-        return a;                                                                                                             \
+/// keys as they came. A byte that is the same in all keys needs no pass. A pass reads each element once: while it puts it
+/// in its place, it counts it for the pass that follows.
+#define SQ_RADIX(name, E, KEY) \
+    static E *sq_radix_##name(E *a, E *b, int64_t n) { \
+        uint64_t differ = 0; \
+        for (int64_t i = 1; i < n; i++) differ |= KEY(a[i]) ^ KEY(a[0]); \
+        int shift = 0, next; \
+        while (shift < 64 && !(differ >> shift & 255)) shift += 8; \
+        if (shift == 64) return a; \
+        int64_t count[256] = {0}, after[256]; \
+        for (int64_t i = 0; i < n; i++) count[KEY(a[i]) >> shift & 255]++; \
+        for (; shift < 64; shift = next) { \
+            for (next = shift + 8; next < 64 && !(differ >> next & 255);) next += 8; \
+            int64_t at = 0; \
+            for (int v = 0; v < 256; v++) { \
+                int64_t here = count[v]; \
+                count[v] = at; \
+                at += here; \
+            } \
+            memset(after, 0, sizeof after); \
+            /* After the last pass there is none to count for: what is counted then is not used. */ \
+            for (int64_t i = 0; i < n; i++) { \
+                uint64_t k = KEY(a[i]); \
+                b[count[k >> shift & 255]++] = a[i]; \
+                after[k >> (next & 63) & 255]++; \
+            } \
+            memcpy(count, after, sizeof count); \
+            E *x = a; \
+            a = b; \
+            b = x; \
+        } \
+        return a; \
     }
 /// What an element is sorted by, as a number without a sign, and the number of the element, or the element itself.
 typedef struct { uint64_t k; int64_t i; } SqKey;
