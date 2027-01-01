@@ -10,6 +10,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 
 
 def fail(args, message):
@@ -61,12 +62,200 @@ def explain_copy(row):
             break
 
 
+class FullSuite(Exception):
+    """The project isn't in the subset where module selection is unambiguous."""
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def module(file):
+    return file[:-3].removeprefix("src/")
+
+
+def project_inputs(root, compiler):
+    """Accept only a closed package. Account for every occurrence of 'import'
+    and 'test', even in comments or strings. Overcounting costs a full run.
+    """
+    files = {}
+    imports = {}
+    tests = {}
+    manifest = root / "squid.toml"
+    if str(root).endswith("/lib/std"):
+        raise FullSuite(f"{manifest}: on-disk standard library")
+    for name in ("squid.toml", "squid.lock"):
+        path = root / name
+        if path.is_symlink():
+            raise FullSuite(f"{path}: symbolic link")
+        if path.exists():
+            files[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    for number, line in enumerate(manifest.read_text().split("\n"), 1):
+        line = line.strip()
+        if not line or line.startswith("#") or line == "[package]":
+            continue
+        if not re.fullmatch(r'(?:name|version)\s*=\s*"[-.\w]+"|(?:entry|lib)\s*=\s*"src/[a-zA-Z0-9_/]+\.sq"', line):
+            raise FullSuite(f"{manifest}:{number}: only simple local packages are supported")
+
+    def unreadable(error):
+        raise error
+
+    for sub in ("src", "tests"):
+        folder = root / sub
+        if folder.is_symlink():
+            raise FullSuite(f"{folder}: symbolic link")
+        if not folder.exists():
+            continue
+        for directory, dirs, names in os.walk(folder, onerror=unreadable):
+            for name in sorted(dirs + names):
+                path = Path(directory) / name
+                file = path.relative_to(root).as_posix()
+                if path.is_symlink():
+                    raise FullSuite(f"{file}: symbolic link")
+                if not name.endswith(".sq") or name in dirs:
+                    continue
+                if not re.fullmatch(r'[a-zA-Z0-9_/]+\.sq', file):
+                    raise FullSuite(f"{file}: unsupported module path")
+                data = path.read_bytes()
+                files[file] = hashlib.sha256(data).hexdigest()
+                imports[file] = set()
+                for number, line in enumerate(data.decode().split("\n"), 1):
+                    at = f"{file}:{number}"
+                    if "import" in line:
+                        match = re.fullmatch(r'\s*import[ \t]+"((?:\.\.?/)[a-zA-Z0-9_./]+)"(?:[ \t]+as[ \t]+\w+)?\s*', line)
+                        if not match:
+                            raise FullSuite(f"{at}: unsupported import, expected a local path on one line")
+                        target = match[1]
+                        if not target.endswith(".sq"):
+                            target += ".sq"
+                        imports[file].add((os.path.normpath(Path(file).parent / target), at))
+                    if "test" in line:
+                        match = re.match(r'\s*test[ \t]+"([^"\\]+)"', line)
+                        if not match or "test" in line[match.end():]:
+                            raise FullSuite(f"{at}: cannot identify a unique test declaration")
+                        tests[at] = match[1]
+                    if re.search(r'\b(?:extern|impl|fs|net|env|proc|ffi)\b', line):
+                        raise FullSuite(f"{at}: possible external inputs or trait implementation")
+    for edges in imports.values():
+        for target, at in edges:
+            if target not in imports:
+                raise FullSuite(f"{at}: missing or unsupported module {target}")
+    env = {k: v for k, v in os.environ.items() if k.startswith("SQUID_") or k == "CC"}
+    return dict(compiler=compiler, files=files, env=digest(env)), imports, tests
+
+
+def selection(previous, state, imports, tests):
+    if not previous:
+        raise FullSuite("no successful baseline")
+    if previous.get("compiler") != state["compiler"] or previous.get("env") != state["env"]:
+        raise FullSuite("compiler or environment changed")
+    old, new = previous["files"], state["files"]
+    if old.keys() != new.keys():
+        raise FullSuite(f"{min(old.keys() ^ new.keys())}: added or deleted input")
+    changed = sorted(f for f in new if old[f] != new[f])
+    if not changed:
+        raise FullSuite("no source changes")
+    if set(changed) - imports.keys():
+        raise FullSuite(f"{min(set(changed) - imports.keys())}: package configuration changed")
+    affected = set(changed)
+    while True:
+        users = {f for f, edges in imports.items() if any(t in affected for t, _ in edges)}
+        if users <= affected:
+            break
+        affected.update(users)
+    owners = {at: at.rsplit(":", 1)[0] for at in tests}
+    selected = sorted(affected.intersection(owners.values()))
+    if not selected or set(selected) == set(owners.values()):
+        raise FullSuite(f"{changed[0]}: no narrower test selection")
+
+    # Both backends match a substring of either the title or the module.
+    for file in selected:
+        key = module(file)
+        for at, other in owners.items():
+            if other != file and (key in module(other) or key in tests[at]):
+                raise FullSuite(f"{at}: filter {key!r} for {file} also matches here")
+    expected = {at: tests[at] for at, owner in owners.items() if owner in selected}
+    return changed, [module(file) for file in selected], expected
+
+
+def affected_tests(report, root):
+    cache = Path(os.getenv("SQUID_CACHE") or Path.home() / ".cache/squid")
+    key = hashlib.sha256(str(root).encode()).hexdigest()
+    snapshot = cache / "local-v1" / (key + ".json")
+    cmd = [report["path"], "test", "--json", "."]
+    report.update(cwd=str(root), full_argv=cmd, runs=[], mode="full")
+    state = None
+    try:
+        state, imports, tests = project_inputs(root, report["compiler"])
+        previous = None
+        if snapshot.exists():
+            try:
+                contents = json.loads(snapshot.read_text())
+            except ValueError as exc:
+                raise FullSuite(f"{snapshot}: unreadable snapshot ({exc})") from exc
+            previous = contents["state"]
+            if digest(previous) != contents["digest"]:
+                raise FullSuite(f"{snapshot}: invalid snapshot")
+        changed, filters, expected = selection(previous, state, imports, tests)
+        report.update(changed=changed, filters=filters, selected=expected, mode="filtered")
+    except (FullSuite, OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        report.update(reason=str(exc))
+        filters = []
+
+    def run(argv):
+        r = subprocess.run(argv, cwd=root, capture_output=True, text=True, errors="replace")
+        result = dict(argv=argv, exit=r.returncode, stderr=r.stderr)
+        report["runs"].append(result)
+        try:
+            rows = [json.loads(line) for line in r.stdout.splitlines() if line]
+            if not all(isinstance(row, dict) for row in rows):
+                raise ValueError()
+            result["records"] = rows
+        except ValueError:
+            result["stdout"] = r.stdout
+        return r.returncode
+
+    def complete(expected, runs):
+        records = [row for r in runs for row in r.get("records", []) if "test" in row]
+        return (all("records" in r for r in runs) and len(records) == len(expected)
+                and all(row.get("ok") is True for row in records)
+                and {row.get("at"): row.get("test") for row in records} == expected)
+
+    report["exit"] = 0
+    for key in filters:
+        code = run(cmd + ["--filter", key])
+        report["exit"] = report["exit"] or code
+    if report["exit"]:
+        return
+    if filters and not complete(expected, report["runs"]):
+        report.update(mode="full", reason="filter output differs from expected tests")
+        filters = []
+    if not filters:
+        report["exit"] = run(cmd)
+        if report["exit"] or state is None or not complete(tests, report["runs"][-1:]):
+            return
+    try:
+        if (project_inputs(root, report["compiler"])[0] != state or
+                hashlib.sha256(Path(report["path"]).read_bytes()).hexdigest() != report["compiler"]["sha256"]):
+            raise FullSuite("inputs changed during test run")
+        snapshot.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile("w", dir=snapshot.parent, delete=False) as out:
+            json.dump(dict(state=state, digest=digest(state)), out)
+        os.replace(out.name, snapshot)
+    except (FullSuite, OSError, ValueError) as exc:
+        report.update(mode="full", reason=f"{exc}, baseline not saved")
+        if filters:
+            report["exit"] = run(cmd)
+
+
 def main():
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser(description=__doc__, epilog=(
+        "affected [PROJECT] runs from the package root. First run the full suite, then select tests "
+        "by changed local imports since the last pass. Use test for an unconditional full run."))
     p.add_argument("--compiler", default=os.getenv("SQUIDC", "squidc"))
-    p.add_argument("--lock", type=Path, default=Path(".squid-toolchain.json"))
+    p.add_argument("--lock", type=Path, help="pin file (default .squid-toolchain.json)")
     p.add_argument("--json", action="store_true")
-    p.add_argument("action", choices=["pin", "check", "test", "build", "profile"])
+    p.add_argument("action", choices=["pin", "affected", "check", "test", "build", "profile"])
     p.add_argument("args", nargs=argparse.REMAINDER, help="squidc arguments including --filter or --samples")
     args = p.parse_args()
     try:
@@ -80,7 +269,16 @@ def invoke(args):
     if not binary:
         return fail(args, f"compiler not found: {args.compiler}")
     binary = str(Path(binary).resolve())
-    pin = args.lock
+    root = Path.cwd()
+    if args.action == "affected":
+        if len(args.args) > 1 or (args.args and args.args[0].startswith("-")):
+            return fail(args, f"expected affected [PROJECT], got {shlex.join(args.args)}")
+        root = Path(args.args[0] if args.args else ".").resolve()
+        if not (root / "squid.toml").is_file():
+            return fail(args, f"{root}/squid.toml: name a project directory containing squid.toml")
+    pin = args.lock or Path(".squid-toolchain.json")
+    if args.action == "affected" and not args.lock:
+        pin = root / pin
     if args.action == "pin" and args.args:
         return fail(args, "pin takes no compiler arguments")
     if args.action == "pin" and pin.exists():
@@ -101,6 +299,9 @@ def invoke(args):
     elif wanted is not None and wanted != actual:
         report.update(error="Compiler differs from the project pin. Select the matching binary with --compiler.",
                       expected=wanted, exit=2)
+    elif args.action == "affected":
+        report.update(pinned=wanted is not None)
+        affected_tests(report, root)
     else:
         cmd = [binary, args.action]
         if args.action != "build":
@@ -134,12 +335,25 @@ def invoke(args):
         print(actual.get("version", "compiler"), actual["sha256"][:12], "pinned" if report.get("pinned") else "unverified")
         if "error" in report:
             print(report["error"], report["expected"], file=sys.stderr)
-        if "argv" in report:
-            print(shlex.join(report["argv"]))
-            for item in report.get("records", []):
+        if "runs" in report:
+            if "reason" in report:
+                print("Full suite:", report["reason"])
+            else:
+                print("Changed:", *report["changed"])
+            print("cd", shlex.quote(report["cwd"]))
+            print("Full rerun:", shlex.join(report["full_argv"]))
+        for run in report.get("runs", [report] if "argv" in report else []):
+            print(shlex.join(run["argv"]))
+            for item in run.get("records", []):
                 if "span" in item and "message" in item:
                     s = item["span"]
                     print(f'{s["file"]}:{s["line"]}:{s["col"]} {item["code"]} {item["message"]}')
+                elif "runs" in report and "test" in item and "at" in item:
+                    print(item["at"], "PASS" if item["ok"] else "FAIL", item["test"])
+                    if item.get("message"):
+                        print(item["message"])
+                    if item.get("smallest"):
+                        print("Smallest input:", item["smallest"])
                 else:
                     print(item)
             for edit in report.get("edits", []):
@@ -150,8 +364,8 @@ def invoke(args):
                     if "possible_alias" in row:
                         clue = row["possible_alias"]
                         print(f'  possible alias at line {clue["line"]}: {clue["statement"]}')
-            print(report.get("stdout", ""), end="")
-            print(report["stderr"], end="", file=sys.stderr)
+            print(run.get("stdout", ""), end="")
+            print(run["stderr"], end="", file=sys.stderr)
     return report.get("exit", 0)
 
 
