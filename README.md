@@ -101,14 +101,15 @@ squidc doc std/http       # what a module offers
 
 ## What we say about it, and since when
 
-Anybody can write "safe". So each claim has an age, which begins again when it breaks, and a proof: how many faults, put into the compiler on purpose, its check finds.
+Anybody can write "safe". So each claim has an age, which begins again when it breaks, and a proof: how many faults, put into the compiler on purpose, its check finds. The last column counts only those by somebody who had not seen the check, when it met them for the first time.
 
-| Claim | Holds since | Proof |
-|---|---|---|
-| The limits that a program asks for, such as one folder and one server, are held by the kernel, or it does not start | 31 December 2026 | 11 of 11 faults found |
-| Programs, signatures and library tests that were saved from a release work the same with the next one | 31 December 2026 | 11 of 17 |
+| Claim | Holds since | Faults found today | Unknown ones, at first sight |
+|---|---|---|---|
+| The limits that a program asks for, such as one folder and one server, are held by the kernel, or it does not start | 31 December 2026 | 11 of 11 | nobody tried yet |
+| Programs, signatures and library tests that were saved from a release work the same with the next one | 31 December 2026 | 11 of 17 | 0 of 8 |
+| A mistake is refused, stops the program and says where, or does no harm. Five that do go on are [listed](claims/claims.toml) | 1 January 2027 | 35 of 35 | 5 of 26 |
 
-That is young, and the second check misses a third. Nine more things that our documents say are [not on this list yet](claims/README.md), each with what is missing. The first idea above is one of them: it is checked, but C code can still read the clock and the environment, and a program that may start others is not held. From 0.0.3 on, every release comes with `GUARANTEE.json`, signed by GitHub: what was tried on these very files, and what failed.
+That is young, and the last column is poor: our checks know well what they have met, and see little of what is new. Eight more things that our documents say are [not on this list yet](claims/README.md), each with what is missing. The first idea above is one of them: it is checked, but C code can still read the clock and the environment, and a program that may start others is not held. From 0.0.3 on, every release comes with `GUARANTEE.json`, signed by GitHub: what was tried on these very files, and what failed.
 
 ## How it holds up
 
