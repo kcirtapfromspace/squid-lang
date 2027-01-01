@@ -1,0 +1,202 @@
+import "ui/kit"
+import "ui/mac"
+import "ui/app"
+import "ui/dialog"
+import "ui/objc"
+import "std/env"
+import "std/time"
+
+enum Message { name, search, mode, start, zoom, restore, tabs, reset, apply, password, clear }
+struct State {
+    name: str = "Personal", search: str = "", mode: f64 = 0.0, start: f64 = 0.0
+    zoom: f64 = 60.0, restore: f64 = 1.0, tabs: f64 = 1.0, status: str = "Changes stay in this preview."
+}
+
+fn draw(s: State, mut v: kit.View(Message)) !alloc {
+    v.add(kit.Item { key: "settings", role: .column, padding: 26.0, gap: 12.0 })
+    v.add(kit.Item { key: "header", role: .row, height: 36.0 })
+    v.add(kit.Item { key: "title", role: .title, label: "Browser settings" })
+    v.bind(kit.Item { key: "search", role: .search, label: "Find a setting", text: s.search, width: 180.0 }, .search)
+    v.end()
+    v.add(kit.Item { key: "intro", role: .caption, label: "Squid UI    /    Native controls on macOS" })
+    v.add(kit.Item { key: "top", role: .divider })
+    v.add(kit.Item { key: "profile-row", role: .row })
+    v.add(kit.Item { key: "profile-label", role: .label, label: "Profile name", width: 142.0 })
+    v.bind(kit.Item { key: "profile", role: .field, label: "Profile name", text: s.name }, .name)
+    v.end()
+    v.add(kit.Item { key: "style-row", role: .row })
+    v.add(kit.Item { key: "style-label", role: .label, label: "Tab style", width: 142.0 })
+    v.bind(kit.Item { key: "style", role: .segments, label: "Tab style", options: ["Compact", "Standard", "Roomy"], value: s.mode }, .mode)
+    v.end()
+    v.add(kit.Item { key: "home-row", role: .row })
+    v.add(kit.Item { key: "home-label", role: .label, label: "New windows", width: 142.0 })
+    v.bind(kit.Item { key: "home", role: .choice, label: "New windows", options: ["Start page", "Empty tab", "Last session"], value: s.start }, .start)
+    v.end()
+    v.add(kit.Item { key: "zoom-row", role: .row })
+    v.add(kit.Item { key: "zoom-label", role: .label, label: "Page zoom", width: 142.0 })
+    v.bind(kit.Item { key: "zoom", role: .slider, label: "Page zoom", value: s.zoom }, .zoom)
+    v.add(kit.Item { key: "percent", role: .label, label: "${40 + s.zoom.to_i64()}%", width: 52.0 })
+    v.bind(kit.Item { key: "adjust", role: .stepper, label: "Adjust zoom", width: 22.0, value: s.zoom }, .zoom)
+    v.end()
+    v.add(kit.Item { key: "switch-row", role: .row })
+    v.add(kit.Item { key: "restore-label", role: .label, label: "Reopen tabs after a restart" })
+    v.bind(kit.Item { key: "restore", role: .toggle, label: "Reopen tabs after a restart", width: 42.0, value: s.restore }, .restore)
+    v.end()
+    v.bind(kit.Item { key: "tabs", role: .check, label: "Show the tab bar in full screen", value: s.tabs }, .tabs)
+    v.add(kit.Item { key: "spring", role: .space, grow: 1.0 })
+    v.add(kit.Item { key: "bottom", role: .divider })
+    v.add(kit.Item { key: "footer", role: .row, height: 34.0 })
+    v.add(kit.Item { key: "status", role: .caption, label: s.status })
+    v.bind(kit.Item { key: "reset", role: .button, label: "Reset", width: 84.0 }, .reset)
+    v.bind(kit.Item { key: "apply", role: .primary, label: "Apply", width: 92.0, enabled: !s.name.trim().is_empty() }, .apply)
+    v.end()
+    v.end()
+}
+
+fn update(mut s: State, e: kit.Event(Message)) !alloc {
+    s.status = "Unsaved changes"
+    match e.message {
+        .name => s.name = e.text
+        .mode => s.mode = e.value
+        .start => s.start = e.value
+        .zoom => s.zoom = e.value.round()
+        .restore => s.restore = e.value
+        .tabs => s.tabs = e.value
+        .reset => s = State {}
+        .apply => s.status = "Applied to ${s.name}"
+        .search => {
+            s.search = e.text
+            let labels = ["Profile name", "Tab style", "New windows", "Page zoom", "Reopen tabs", "Full screen"]
+            s.status = if e.text.is_empty() { "Search cleared" } else { labels.filter(|l| l.lower().contains(e.text.lower())).join(" · ") }
+            if s.status.is_empty() { s.status = "No matching settings" }
+        }
+        _ => {}
+    }
+}
+
+fn options() -> app.Options {
+    app.Options { title: "Squid UI", width: 590.0, height: 476.0, minimum_width: 510.0, minimum_height: 464.0 }
+}
+
+fn probe(capture: bool, dark: bool) !alloc !ffi !io -> Result(unit) {
+    let pool = objc.push()
+    defer objc.pop(pool)
+    let application = objc.send(objc.class("NSApplication"), "sharedApplication")
+    let w = app.open(options())
+    defer app.close(w)
+    let appearance = objc.send_ptr(objc.class("NSAppearance"), "appearanceNamed:", objc.text(if dark { "NSAppearanceNameDarkAqua" } else { "NSAppearanceNameAqua" }))
+    let _ = objc.send_ptr(w, "setAppearance:", appearance)
+    let host = mac.host(objc.send(w, "contentView"))
+    defer host.dispose()
+    let v: kit.View(Message) = kit.View {}
+    draw(State {}, mut v)
+    app.arrange(w, mut host, mut v)?
+    if capture {
+        let _ = objc.send(w, "center")
+        let _ = objc.send_int(w, "setAnimationBehavior:", 2)
+        let _ = objc.send_ptr(w, "orderFront:", w)
+        let _ = objc.send(application, "finishLaunching")
+        let _ = objc.send(w, "display")
+        eprint("window ${objc.ask_int(w, "windowNumber")}")
+        let until = objc.send_float(objc.class("NSDate"), "dateWithTimeIntervalSinceNow:", 2.0)
+        let mode = objc.text("kCFRunLoopDefaultMode")
+        while objc.ask_float(until, "timeIntervalSinceNow") > 0.0 {
+            let event = objc.next_event(application, until, mode)
+            if objc.ask_float(until, "timeIntervalSinceNow") > 0.0 { let _ = objc.send_ptr(application, "sendEvent:", event) }
+        }
+        return .ok
+    }
+    for key, p in host.controls {
+        let r = objc.ask_rect(p, "frame")
+        let role = objc.string(objc.send(p, "accessibilityRole"))
+        if role == "AXUnknown" && objc.knows(p, "cell") { role = objc.string(objc.send(objc.send(p, "cell"), "accessibilityRole")) }
+        if role.is_empty() || role == "AXUnknown" { return .err(error("missing role for ${key}")) }
+        let .some(item) = v.find(key) else { return .err(error("unexpected control")) }
+        if item.interactive() && objc.string(objc.send(p, "accessibilityLabel")).is_empty() { return .err(error("missing accessibility label for ${key}")) }
+        if r.origin.x < 0.0 || r.origin.y < 0.0 || r.origin.x + r.size.width > options().width || r.origin.y + r.size.height > options().height { return .err(error("clipped ${key}")) }
+        let intrinsic = objc.ask_size(p, "intrinsicContentSize")
+        print("${key} ${r.origin.x} ${r.origin.y} ${r.size.width} ${r.size.height} ${role} ${intrinsic.height}")
+    }
+    let field = host.controls["profile"]
+    let _ = objc.send_ptr(host.controls["tabs"], "performClick:", w)
+    let .some(e) = host.next(v) else { return .err(error("missing native action")) }
+    if e.message != .tabs || e.value != 0.0 { return .err(error("wrong checkbox event")) }
+    let s = State {}
+    update(mut s, e)
+    v = kit.View {}
+    draw(s, mut v)
+    app.arrange(w, mut host, mut v)?
+    if !objc.same(field, host.controls["profile"]) { return .err(error("field identity changed")) }
+    print("PASS native action and keyed reuse")
+    let _ = objc.send_ptr(field, "setStringValue:", objc.text("Studio"))
+    let _ = objc.send_ptr(host.controls["apply"], "performClick:", w)
+    for edit in host.edits(v) { update(mut s, edit) }
+    let .some(apply) = host.next(v) else { return .err(error("missing Apply action")) }
+    update(mut s, apply)
+    if s.status != "Applied to Studio" || !host.edits(v).is_empty() { return .err(error("stale or repeated text edit")) }
+    print("PASS edited profile before Apply")
+
+    v = kit.View {}
+    v.add(kit.Item { key: "extra", role: .column, padding: 20.0 })
+    v.bind(kit.Item { key: "password", role: .password, label: "Password" }, .password)
+    v.icon("clear", "Clear", "xmark", true, .clear)
+    v.add(kit.Item { key: "meter", role: .progress, value: 42.0 })
+    v.add(kit.Item { key: "busy", role: .spinner, width: 32.0, height: 32.0 })
+    v.end()
+    app.arrange(w, mut host, mut v)?
+    if host.controls.len() != 4 || host.controls.contains("profile") { return .err(error("stale native controls")) }
+    let _ = objc.send_ptr(host.controls["clear"], "performClick:", w)
+    let .some(icon) = host.next(v) else { return .err(error("missing icon event")) }
+    if icon.message != .clear { return .err(error("incorrect icon event")) }
+    print("PASS removal, secure field, icon action, progress and spinner")
+    let message = dialog.Alert { title: "Reset settings?", detail: "Changes stay in the preview.", accept: "Reset", cancel: "Cancel" }
+    let alert = message.make()
+    let count = objc.ask_int(objc.send(alert, "buttons"), "count")
+    let _ = objc.send(alert, "release")
+    if count != 2 { return .err(error("missing alert buttons")) }
+    print("PASS native alert construction")
+    .ok
+}
+
+fn bench() !alloc !io !time !ffi -> Result(unit) {
+    let samples: Vec(f64) = []
+    for i in 0..1100 {
+        let start = time.monotonic()
+        let v: kit.View(Message) = kit.View {}
+        draw(State { zoom: (i % 100).to_f64() }, mut v)
+        v.layout(kit.Rect { w: 510.0 + (i % 400).to_f64(), h: 476.0 }, 2.0)?
+        let us = (time.monotonic() - start) * 1000000.0
+        if i >= 100 { samples.push(us) }
+    }
+    samples.sort()
+    print("1000 view builds + layouts (microseconds), p50 ${samples[499]}, p99 ${samples[989]}")
+    let outer = objc.push()
+    defer objc.pop(outer)
+    let _ = objc.send(objc.class("NSApplication"), "sharedApplication")
+    let w = app.open(options())
+    defer app.close(w)
+    let host = mac.host(objc.send(w, "contentView"))
+    defer host.dispose()
+    samples = []
+    for i in 0..1100 {
+        let start = time.monotonic()
+        let pool = objc.push()
+        let v: kit.View(Message) = kit.View {}
+        draw(State { zoom: (i % 100).to_f64() }, mut v)
+        let result = app.arrange(w, mut host, mut v)
+        objc.pop(pool)
+        result?
+        let us = (time.monotonic() - start) * 1000000.0
+        if i >= 100 { samples.push(us) }
+    }
+    samples.sort()
+    print("1000 offscreen control updates including layout (microseconds), p50 ${samples[499]}, p99 ${samples[989]}")
+    .ok
+}
+
+fn main() !alloc !env !io !ffi !time -> Result(unit) {
+    let args = env.args()
+    if args.contains("--bench") { return bench() }
+    if args.contains("--probe") || args.contains("--snapshot") { return probe(args.contains("--snapshot"), args.contains("--dark")) }
+    app.run(options(), State {}, draw, update)
+}

@@ -20354,3 +20354,13 @@ Plain HTTP/1 before and after, in turns on a quiet machine (`h2load --h1`, six r
 | --- | --- | --- |
 | 32 | 180, 190, 193, 193, 193, 194 | 192, 192, 192, 193, 193, 194 |
 | 200 | 162, 164, 164, 164, 165, 165 | 164, 165, 166, 167, 170, 179 |
+
+## Round 25 — Squid UI on macOS (2026-12-31)
+
+### Codex
+
+The ui package separates layout and typed messages from AppKit. It reuses the Objective-C bridge written for Calamari. The portable modules build on v1. The Mac backend uses the framework and alias support from browser-needs. Neither compiler changed.
+
+The settings gallery exposed a case where a click on Apply left the text field as first responder. Reading the action alone applied the previous profile. The host now reads edits first and leaves marked text alone. Repeating the edit, Apply and Reset in the real window showed the new profile and then restored the old one. The probe covers that sequence up to Apply.
+
+The Swift comparison measures stock intrinsic heights and accessibility roles for ten controls in both appearances. The pixel test compares two captures on one display. A first capture included part of the opening animation. With the animation off in snapshot mode, both repeat captures matched. The benchmark measures layout and offscreen updates. It does not measure time to display.

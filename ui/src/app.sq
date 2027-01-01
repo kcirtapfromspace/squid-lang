@@ -1,0 +1,110 @@
+import "./lib"
+import "./kit"
+import "./mac"
+import "./objc"
+
+pub struct Options {
+    title: str, width: f64 = 620.0, height: f64 = 480.0
+    minimum_width: f64 = 420.0, minimum_height: f64 = 300.0
+}
+
+pub fn open(options: Options) !alloc !ffi -> ptr {
+    lib.window(options.title, objc.Size { width: options.width, height: options.height },
+        objc.Size { width: options.minimum_width, height: options.minimum_height })
+}
+
+pub fn close(window: ptr) !alloc !ffi {
+    let _ = objc.send(window, "close")
+    let _ = objc.send(window, "release")
+}
+
+pub fn arrange<M>(window: ptr, mut host: mac.Host, mut view: kit.View(M)) !alloc !ffi -> Result(unit) {
+    let size = objc.ask_rect(host.parent, "bounds").size
+    view.layout(kit.Rect { w: size.width, h: size.height }, objc.ask_float(window, "backingScaleFactor"))?
+    host.render(view)
+    .ok
+}
+
+fn submenu(bar: ptr, title: str) !alloc !ffi -> ptr {
+    let item = objc.send(objc.class("NSMenuItem"), "new")
+    let menu = objc.send_ptr(objc.send(objc.class("NSMenu"), "alloc"), "initWithTitle:", objc.text(title))
+    let _ = objc.send_ptr(item, "setSubmenu:", menu)
+    let _ = objc.send_ptr(bar, "addItem:", item)
+    let _ = objc.send(item, "release")
+    let _ = objc.send(menu, "release")
+    menu
+}
+
+/// Use the responder chain, including the field editor and input methods.
+fn menus(application: ptr, title: str) !alloc !ffi {
+    let bar = objc.send(objc.class("NSMenu"), "new")
+    let app = submenu(bar, title)
+    objc.command(app, "Hide " + title, "hide:", "h")
+    objc.command(app, "Quit " + title, "terminate:", "q")
+    let file = submenu(bar, "File")
+    objc.command(file, "Close", "performClose:", "w")
+    let edit = submenu(bar, "Edit")
+    objc.command(edit, "Undo", "undo:", "z")
+    objc.command(edit, "Redo", "redo:", "Z")
+    let _ = objc.send_ptr(edit, "addItem:", objc.send(objc.class("NSMenuItem"), "separatorItem"))
+    objc.command(edit, "Cut", "cut:", "x")
+    objc.command(edit, "Copy", "copy:", "c")
+    objc.command(edit, "Paste", "paste:", "v")
+    objc.command(edit, "Select All", "selectAll:", "a")
+    let window = submenu(bar, "Window")
+    objc.command(window, "Minimize", "performMiniaturize:", "m")
+    objc.command(window, "Zoom", "performZoom:", "")
+    let _ = objc.send_ptr(application, "setMainMenu:", bar)
+    let _ = objc.send_ptr(application, "setWindowsMenu:", window)
+    let _ = objc.send(bar, "release")
+}
+
+/// Blocks on AppKit events. Only rebuild the description after an action.
+pub fn run<S, M>(options: Options, initial: S, draw: fn(S, mut kit.View(M)) !alloc,
+    update: fn(mut S, kit.Event(M)) !any) !alloc !ffi -> Result(unit) {
+    let pool = objc.push()
+    defer objc.pop(pool)
+    let application = objc.send(objc.class("NSApplication"), "sharedApplication")
+    let _ = objc.send_int(application, "setActivationPolicy:", 0)
+    menus(application, options.title)
+    let w = open(options)
+    defer close(w)
+    let host = mac.host(objc.send(w, "contentView"))
+    defer host.dispose()
+    let state = initial
+    let view: kit.View(M) = kit.View {}
+    draw(state, mut view)
+    arrange(w, mut host, mut view)?
+    let _ = objc.send(w, "center")
+    let _ = objc.send_ptr(w, "makeKeyAndOrderFront:", w)
+    let _ = objc.send(application, "finishLaunching")
+    let _ = objc.send_int(application, "activateIgnoringOtherApps:", 1)
+    let mode = objc.text("kCFRunLoopDefaultMode")
+    let forever = objc.send(objc.class("NSDate"), "distantFuture")
+    while objc.ask_bool(w, "isVisible") || objc.ask_bool(w, "isMiniaturized") {
+        let iteration = objc.push()
+        defer objc.pop(iteration)
+        let size = objc.ask_rect(host.parent, "bounds").size
+        let scale = objc.ask_float(w, "backingScaleFactor")
+        let e = objc.next_event(application, forever, mode)
+        let _ = objc.send_ptr(application, "sendEvent:", e)
+        let changed = false
+        for event in host.edits(view) {
+            update(mut state, event)
+            changed = true
+        }
+        while let .some(event) = host.next(view) {
+            update(mut state, event)
+            changed = true
+        }
+        if changed {
+            view = kit.View {}
+            draw(state, mut view)
+        }
+        if changed || size != objc.ask_rect(host.parent, "bounds").size || scale != objc.ask_float(w, "backingScaleFactor") {
+            arrange(w, mut host, mut view)?
+        }
+        let _ = objc.send(application, "updateWindows")
+    }
+    .ok
+}

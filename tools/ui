@@ -1,0 +1,84 @@
+#!/bin/sh
+# Native gallery and checks. Run from anywhere in this checkout.
+set -eu
+base=$(CDPATH='' cd "$(dirname "$0")/.." && pwd)
+out="$base/tmp/squid-ui"
+mkdir -p "$out"
+reference=""
+if [ "${1:-}" = compare ]; then
+    reference=$(CDPATH='' cd "${2:?pass a directory containing light.png and dark.png}" && pwd -P)
+    if [ "$reference" = "$(cd "$out" && pwd -P)" ]; then
+        echo "Keep reference images outside $out." >&2
+        exit 2
+    fi
+fi
+cd "$base/ui"
+compiler=${SQUIDC:-"$base/.tools/wt/browser/zig-out/bin/squidc"}
+case "${1:-help}" in
+    test)
+        if [ -z "${SQUIDC:-}" ]; then compiler="$base/zig-out/bin/squidc"; fi
+        for module in kit theme tabs; do
+            "$compiler" test "src/$module.sq" --samples "${2:-1000}"
+        done
+        exit ;;
+    gallery|snapshot|compare|inspect|audit|bench|build) ;;
+    *) echo "usage: tools/ui {gallery|build|test [samples]|audit|inspect|snapshot|compare DIR|bench}"; exit 2 ;;
+esac
+if [ "$(uname -s)" != Darwin ]; then echo "AppKit needs macOS. Use tools/ui test for portable checks." >&2; exit 1; fi
+# v1 lacks the Objective-C FFI. Build the pinned compiler without switching branches.
+if [ ! -x "$compiler" ] && [ -z "${SQUIDC:-}" ]; then
+    rev=bdf38321e8484efd61b89ee47085a981b4e7b8c1
+    tree="$out/$rev"
+    compiler="$tree/zig-out/bin/squidc"
+    if [ ! -x "$compiler" ]; then
+        if ! git cat-file -e "$rev^{commit}" 2>/dev/null; then
+            echo "Fetch origin/browser-needs or set SQUIDC to a compiler with AppKit FFI support." >&2
+            exit 1
+        fi
+        mkdir -p "$tree"
+        git archive "$rev" | tar -xf - -C "$tree"
+        (cd "$tree" && PATH="$base/.tools/zig:$PATH" zig build)
+    fi
+fi
+bin="$out/gallery"
+"$compiler" build gallery --unconfined -o "$bin"
+case "$1" in
+    build)
+        bundle="$out/Squid UI.app"
+        mkdir -p "$bundle/Contents/MacOS"
+        cp gallery/Info.plist "$bundle/Contents/"
+        cp "$bin" "$bundle/Contents/MacOS/gallery.new"
+        mv "$bundle/Contents/MacOS/gallery.new" "$bundle/Contents/MacOS/gallery"
+        codesign --force --sign - "$bundle"
+        codesign --verify --strict "$bundle"
+        echo "$bundle" ;;
+    gallery) exec "$bin" ;;
+    bench) exec "$bin" --bench ;;
+    inspect) exec "$bin" --probe ;;
+    audit)
+        SQUIDC="$compiler" "$base/tools/ui" test
+        for mode in light dark; do
+            "$bin" --probe "--$mode" > "$out/$mode.txt"
+            cat "$out/$mode.txt"
+            swift tests/reference.swift "--$mode" < "$out/$mode.txt"
+        done
+        "$bin" --bench ;;
+    snapshot|compare)
+        for mode in light dark; do
+            log=$(mktemp)
+            "$bin" --snapshot "--$mode" 2>"$log" &
+            pid=$!
+            for i in $(seq 1 40); do
+                grep -q '^window [0-9]' "$log" && break
+                sleep 0.05
+            done
+            id=$(awk '/^window [0-9]/{print $2;exit}' "$log")
+            if [ -z "$id" ]; then cat "$log" >&2; rm -f "$log"; exit 1; fi
+            sleep 0.8
+            screencapture -x -o -l "$id" "$out/$mode.png"
+            wait "$pid"
+            rm -f "$log"
+            echo "$out/$mode.png"
+        done
+        if [ -n "$reference" ]; then swift tests/pixels.swift "$reference" "$out"; fi ;;
+esac

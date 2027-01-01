@@ -1,0 +1,232 @@
+/// Pure description. All coordinates are points from the top left.
+pub enum Role {
+    row, column, grid, space, divider, title, label, caption, button, primary, icon,
+    check, toggle, field, search, password, slider, stepper, progress, spinner, choice, segments
+}
+pub struct Rect { x: f64 = 0.0, y: f64 = 0.0, w: f64 = 0.0, h: f64 = 0.0 }
+pub struct Item {
+    key: str, role: Role, label: str = "", text: str = "", symbol: str = ""
+    options: Vec(str) = []
+    value: f64 = 0.0, enabled: bool = true, tip: str = ""
+    width: f64 = 0.0, height: f64 = 0.0, grow: f64 = 0.0
+    gap: f64 = 10.0, padding: f64 = 0.0, columns: i64 = 2
+    animate: bool = false
+    children: Vec(i64) = [], frame: Rect = Rect {}
+}
+pub struct View(M) {
+    items: Vec(Item) = []
+    actions: HashMap(str, M) = HashMap.new()
+    stack: Vec(i64) = []
+    unmatched: bool = false
+}
+pub struct Event(M) { message: M, text: str = "", value: f64 = 0.0 }
+
+pub fn Item.group(self) -> bool { self.role == .row || self.role == .column || self.role == .grid }
+pub fn Item.interactive(self) -> bool {
+    match self.role {
+        .row | .column | .grid | .space | .divider | .title | .label | .caption | .progress | .spinner => false
+        _ => true
+    }
+}
+pub fn Item.editable(self) -> bool { self.role == .field || self.role == .search || self.role == .password }
+
+pub fn View.add<M>(mut self: View(M), item: Item) !alloc {
+    let i = self.items.len()
+    if let .some(parent) = self.stack.last() { self.items[parent].children.push(i) }
+    self.items.push(item)
+    if item.group() { self.stack.push(i) }
+}
+pub fn View.bind<M>(mut self: View(M), item: Item, message: M) !alloc {
+    self.actions[item.key] = message
+    self.add(item)
+}
+pub fn View.end<M>(mut self: View(M)) !alloc { if self.stack.pop().is_none() { self.unmatched = true } }
+pub fn View.button<M>(mut self: View(M), key: str, label: str, message: M) !alloc {
+    self.bind(Item { key, label, role: .button }, message)
+}
+pub fn View.icon<M>(mut self: View(M), key: str, label: str, symbol: str, enabled: bool, message: M) !alloc {
+    self.bind(Item { key, label, symbol, enabled, role: .icon, width: 32.0, height: 32.0, tip: label }, message)
+}
+pub fn View.find<M>(self: View(M), key: str) -> Option(Item) {
+    for item in self.items { if item.key == key { return .some(item) } }
+    .none
+}
+pub fn View.event<M>(self: View(M), key: str, value: f64, text: str) -> Option(Event(M)) {
+    let .some(item) = self.find(key) else { return .none }
+    if !item.enabled || !item.interactive() { return .none }
+    let .some(message) = self.actions.get(key) else { return .none }
+    .some(Event { message, value, text })
+}
+
+fn preferred(item: Item) -> f64 {
+    if item.height > 0.0 { return item.height }
+    match item.role {
+        .divider => 1.0
+        .caption => 17.0
+        .label | .progress => 20.0
+        .title => 32.0
+        .space => 0.0
+        _ => 30.0
+    }
+}
+
+// Preorder rows and columns. Round shared edges once to avoid cumulative drift.
+fn place(mut items: Vec(Item), index: i64, box: Rect, scale: f64) !alloc {
+    items[index].frame = box
+    let node = items[index]
+    let n = node.children.len()
+    if n == 0 { return }
+    let row = node.role == .row
+    let pad = min(node.padding, min(box.w, box.h) / 2.0)
+    if node.role == .grid {
+        let cols = node.columns
+        let rows = 1 + (n - 1) / cols
+        let w = box.w - 2.0 * pad
+        let h = box.h - 2.0 * pad
+        let gap = min(node.gap, min(w / cols.to_f64(), h / rows.to_f64()))
+        let dx = (w + gap) / cols.to_f64()
+        let dy = (h + gap) / rows.to_f64()
+        let snap = |value: f64| (value * scale).round() / scale
+        for k, i in node.children {
+            let x = box.x + pad + (k % cols).to_f64() * dx
+            let y = box.y + pad + (k / cols).to_f64() * dy
+            let r = Rect { x: snap(x), y: snap(y), w: snap(x + dx - gap) - snap(x), h: snap(y + dy - gap) - snap(y) }
+            place(mut items, i, r, scale)
+        }
+        return
+    }
+    let span = max(0.0, (if row { box.w } else { box.h }) - 2.0 * pad)
+    let gap = min(node.gap, span / max(1, n - 1).to_f64())
+    let room = span - gap * (n - 1).to_f64()
+    let fixed = 0.0
+    let weights = 0.0
+    for i in node.children {
+        let c = items[i]
+        let size = if row { c.width } else { preferred(c) }
+        if c.grow > 0.0 || (row && size == 0.0) { weights += if c.grow > 0.0 { c.grow } else { 1.0 } }
+        else { fixed += size }
+    }
+    let cursor = (if row { box.x } else { box.y }) + pad
+    for i in node.children {
+        let c = items[i]
+        let size = if row { c.width } else { preferred(c) }
+        if c.grow > 0.0 || (row && size == 0.0) {
+            size = max(0.0, room - fixed) * (if c.grow > 0.0 { c.grow } else { 1.0 }) / weights
+        } else if fixed > room { size *= room / fixed }
+        let a = (cursor * scale).round() / scale
+        let b = ((cursor + size) * scale).round() / scale
+        let cross = max(0.0, (if row { box.h } else { box.w }) - 2.0 * pad)
+        let h = if c.group() && c.height == 0.0 { cross } else { min(cross, preferred(c)) }
+        let w = if c.width == 0.0 { cross } else { min(cross, c.width) }
+        let r = if row { Rect { x: a, y: ((box.y + (box.h - h) / 2.0) * scale).round() / scale, w: b - a, h } }
+            else { Rect { x: box.x + pad, y: a, w, h: b - a } }
+        place(mut items, i, r, scale)
+        cursor += size + gap
+    }
+}
+
+pub fn View.layout<M>(mut self: View(M), box: Rect, scale: f64) !alloc -> Result(unit) {
+    if self.unmatched || !self.stack.is_empty() || self.items.is_empty() || !self.items[0].group() { return .err(error("expected one closed root group")) }
+    if scale <= 0.0 || box.w <= 0.0 || box.h <= 0.0 { return .err(error("invalid viewport")) }
+    let keys: HashSet(str) = HashSet.new()
+    let links = 0
+    let parents = Vec.filled(self.items.len(), -1)
+    for i, item in self.items {
+        for child in item.children {
+            if !item.group() || child <= i || child >= self.items.len() || parents[child] >= 0 { return .err(error("invalid child of ${item.key}")) }
+            parents[child] = i
+        }
+        if item.key.is_empty() || keys.contains(item.key) { return .err(error("missing or duplicate key: ${item.key}")) }
+        let _ = keys.insert(item.key)
+        links += item.children.len()
+        if item.role == .grid && item.columns < 1 { return .err(error("grid needs at least one column")) }
+        if item.role == .icon && item.symbol.is_empty() { return .err(error("missing symbol: ${item.key}")) }
+        if item.role == .check || item.role == .toggle {
+            if item.value != 0.0 && item.value != 1.0 { return .err(error("expected zero or one: ${item.key}")) }
+        }
+        if item.gap < 0.0 || item.padding < 0.0 || item.width < 0.0 || item.height < 0.0 || item.grow < 0.0 { return .err(error("negative layout: ${item.key}")) }
+        if item.interactive() && (item.label.is_empty() || !self.actions.contains(item.key)) { return .err(error("missing action or label: ${item.key}")) }
+        if item.role == .segments || item.role == .choice {
+            if item.value < 0.0 || item.value >= item.options.len().to_f64() || item.value.floor() != item.value { return .err(error("invalid selection: ${item.key}")) }
+        }
+    }
+    if links + 1 != self.items.len() { return .err(error("multiple root items")) }
+    place(mut self.items, 0, box, scale)
+    .ok
+}
+
+/// Return the enabled controls in declaration order, for headless keyboard tests.
+pub fn View.focusOrder<M>(self: View(M)) !alloc -> Vec(str) {
+    let out: Vec(str) = []
+    for item in self.items { if item.enabled && item.interactive() { out.push(item.key) } }
+    out
+}
+
+pub fn View.hit<M>(self: View(M), x: f64, y: f64) -> Option(str) {
+    for item in self.items {
+        let r = item.frame
+        if item.enabled && item.interactive() && x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h { return .some(item.key) }
+    }
+    .none
+}
+
+test "two weighted controls share pixel edges and a disabled button cannot dispatch" (w: i64) {
+    let width = 320.0 + (w % 2000).abs().to_f64()
+    for scale in [1.0, 2.0] {
+        let v: View(i64) = View {}
+        v.add(Item { key: "root", role: .row, gap: 0.0 })
+        v.bind(Item { key: "a", role: .button, label: "One", grow: 1.0 }, 1)
+        v.bind(Item { key: "b", role: .button, label: "Two", grow: 2.0 }, 2)
+        v.bind(Item { key: "c", role: .button, label: "Three", width: 80.0, enabled: false }, 3)
+        v.end()
+        v.layout(Rect { w: width, h: 30.0 }, scale)?
+        let a = v.items[1].frame
+        let b = v.items[2].frame
+        assert_eq(a.x + a.w, b.x)
+        assert_eq(b.x + b.w, width - 80.0)
+        assert((a.w * 3.0 - width + 80.0).abs() <= 1.0)
+        assert_eq(v.hit(b.x, 15.0), .some("b"))
+        assert(v.hit(width - 1.0, 15.0).is_none())
+        assert(v.event("c", 0.0, "").is_none())
+        assert_eq(v.focusOrder(), ["a", "b"])
+    }
+}
+
+test "reject duplicate keys, missing labels, invalid selections and unclosed groups" {
+    let box = Rect { w: 420.0, h: 300.0 }
+    let v: View(str) = View {}
+    v.add(Item { key: "root", role: .column })
+    assert(v.layout(box, 2.0).is_err())
+    v.button("a", "OK", "accept")
+    v.button("a", "Cancel", "cancel")
+    v.end()
+    assert(v.layout(box, 2.0).is_err())
+    v = View {}
+    v.add(Item { key: "row", role: .row })
+    v.bind(Item { key: "pick", role: .choice, options: ["A"], value: 1.0 }, "pick")
+    v.end()
+    assert(v.layout(box, 1.0).is_err())
+    v.items[1].label = "Choice"
+    assert(v.layout(box, 1.0).is_err())
+    v.items[1].value = 0.0
+    v.layout(box, 1.0)?
+}
+
+test "nested grids snap to shared edges and resize without accumulated rounding" {
+    let v: View(i64) = View {}
+    v.add(Item { key: "grid", role: .grid, columns: 3, gap: 4.0, padding: 8.0 })
+    for i in 0..5 { v.button("item-${i}", "Item", i) }
+    v.add(Item { key: "last", role: .row, gap: 0.0 })
+    v.button("left", "Left", 5)
+    v.button("right", "Right", 6)
+    v.end()
+    v.end()
+    for width in [420.0, 635.0, 1024.0] {
+        v.layout(Rect { w: width, h: 96.0 }, 2.0)?
+        assert_eq(v.items[1].frame.x, 8.0)
+        assert_eq(v.items[3].frame.x + v.items[3].frame.w, width - 8.0)
+        assert_eq(v.hit(width - 12.0, 68.0), .some("right"))
+    }
+    v.items[0].children.push(0)
+    assert(v.layout(Rect { w: 500.0, h: 120.0 }, 1.0).is_err())
+}
