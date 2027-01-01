@@ -584,28 +584,35 @@ fn Code.checked(mut self: Code, o: ir.Op, d: i64, a: i64, b: i64, t: ir.Mem, ok:
         self.fault = "invalid checked operation"
         return
     }
+    // On overflow the IR leaves d undefined. Write its home directly.
+    // For multiplication read both inputs for the high half first, since
+    // the low half can overwrite either input.
+    let h = self.frame_info.homes[d]
+    let dest = if h < 0 { -1 - h } else { 11 }
     let signed = t == .i64
     let fail = 1
     if o == .mul {
-        self.put(tri(MUL, 11, n, m))
         if regs.size(t) == 8 {
             self.put(tri(if signed { SMULH } else { UMULH }, 12, n, m))
-            if signed { self.put(rr(SIGN, 9, 11)) }
+        }
+        self.put(tri(MUL, dest, n, m))
+        if regs.size(t) == 8 {
+            if signed { self.put(rr(SIGN, 9, dest)) }
             self.put(tri(SUBS, 31, 12, if signed { 9 } else { 31 }))
         }
     } else {
-        if k >= 0 { self.put(imm(if o == .add { 0xb1000000 } else { 0xf1000000 }, 11, n, k)) }
-        else { self.put(tri(if o == .add { ADDS } else { SUBS }, 11, n, m)) }
+        if k >= 0 { self.put(imm(if o == .add { 0xb1000000 } else { 0xf1000000 }, dest, n, k)) }
+        else { self.put(tri(if o == .add { ADDS } else { SUBS }, dest, n, m)) }
         fail = if signed { 6 } else if o == .add { 2 } else { 3 }
     }
     if regs.size(t) < 8 {
         // Extended inputs give an exact 64-bit result (including u32 * u32).
-        self.put(rr(ext(t), 12, 11))
-        self.put(tri(SUBS, 31, 12, 11))
+        self.put(rr(ext(t), 12, dest))
+        self.put(tri(SUBS, 31, 12, dest))
         fail = 1
     }
     self.when(fail, bad)
-    self.set(d, 11)
+    self.set(d, dest)
     if ok != self.fall { self.branch(ok) }
 }
 
@@ -663,6 +670,59 @@ fn Code.last(mut self: Code, v: ir.Last) !alloc {
     }
 }
 
+// Register offset with 64-bit index (option 011), S selects log2(size).
+fn indexed_op(t: ir.Mem, load: bool, scaled: bool) -> i64 {
+    (memop(t, load) - 0x1000000) | 0x206800 | if scaled { 0x1000 } else { 0 }
+}
+
+// Fold adjacent (index << scale), base + offset, load/store. The
+// intermediates have no other use, so we need neither their homes nor
+// extra live ranges. No instruction between the inputs and the memory
+// access survives. In particular, the index home is still intact.
+fn Code.indexed(mut self: Code, insts: Vec(ir.Inst), j: i64, count: i64) !alloc -> i64 {
+    let index = -1
+    let shifted = -1
+    let scale = 0
+    let at = j
+    if let .op(.shl, offset, i, k) = insts[j] {
+        scale = self.frame_info.known[k]
+        if scale < 1 || scale > 3 || self.frame_info.uses[offset] != 1 { return 0 }
+        index = i
+        shifted = offset
+        at += 1
+    }
+    if at + 1 >= count { return 0 }
+    let .op(.add, addr, base, delta) = insts[at] else { return 0 }
+    if self.frame_info.uses[addr] != 1 { return 0 }
+    if shifted < 0 { index = delta }
+    else if shifted != delta { return 0 }
+    let load = false
+    let value = -1
+    let ty: ir.Mem = .u8
+    match insts[at + 1] {
+        .load(d, a, k, t) => {
+            if a != addr || k != 0 { return 0 }
+            load = true
+            value = d
+            ty = t
+        }
+        .store(a, k, b, t) => {
+            if a != addr || k != 0 { return 0 }
+            value = b
+            ty = t
+        }
+        _ => return 0
+    }
+    if scale != 0 && regs.size(ty) != 1 << scale { return 0 }
+    let n = self.get(base, 9)
+    let m = self.get(index, 10)
+    let h = self.frame_info.homes[value]
+    let r = if !load { self.get(value, 16) } else if h < 0 { -1 - h } else { 16 }
+    self.put(tri(indexed_op(ty, load, scale != 0), r, n, m))
+    if load { self.set(value, r) }
+    at + 2 - j
+}
+
 fn Code.blocks(mut self: Code, f: ir.Func) !alloc {
     self.edges = []
     let starts = Vec.filled(f.blocks.len(), 0)
@@ -674,7 +734,12 @@ fn Code.blocks(mut self: Code, f: ir.Func) !alloc {
             self.fall = falls[i]
             let test = self.frame_info.fused(b)
             let count = b.insts.len() - if test == .none { 0 } else { 1 }
-            for j in 0..count { self.inst(b.insts[j]) }
+            let j = 0
+            while j < count {
+                let used = match b.insts[j] { .op(.shl, _, _, _) | .op(.add, _, _, _) => self.indexed(b.insts, j, count), _ => 0 }
+                if used == 0 { self.inst(b.insts[j]) }
+                j += max(1, used)
+            }
             if let .some(t) = test {
                 if t.fp {
                     self.compare(t.a, t.b, true)

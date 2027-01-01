@@ -21720,3 +21720,13 @@ Group straight-line little-endian accesses on one local vector and one local ind
 The initial fast path wrote memcpy directly. Forced native execution rejected it. Both emitters now call typed runtime helpers, with each name visible to the native symbol test. A guard compares the base with length minus the largest end, so the guard itself cannot overflow. The fallback emits the original statements. Only integer bindings, scalar arithmetic, core wrapping operations and the selected byte operations can share a guard. A local assignment is considered alone, and debug stops retain the original statements.
 
 I checked the generated calls and compared results, trap sites and order with a285127. Separate cases cover aliasing, an exact fit, truncation, a negative base and two kinds of overflow. Five runs of the four updates gave medians of 97.82 and 43.79 instructions per iteration on ThinkMac. Forced native tests passed. Independent review remains for integration.
+
+## squid-opt-native — ARM64 loop addresses and checked results, 2027-01-01
+
+### Codex design
+
+The held-out filter loop shifted each index, added it to a base, then loaded a word. Fold adjacent single-use address operations into register-offset loads and stores when the scale fits the access. Keep the original memory operation in order. Separate checks and possible aliases make grouping iterations for SIMD a larger change requiring proof of independence and trap order.
+
+A checked result can go straight to its register because it is undefined on the failing edge. Multiply must compute the high half before overwriting either operand. The machine test now exercises overlapping operands, a reused address and a stride differing from the access width. Explicit SQUIDC_SELF takes precedence over the sibling worktree.
+
+On Apple M5 Max, five paired forced-native samples after subtracting zero-work runs gave 21.2% fewer instructions for filter and 19.6% fewer for heat. The four other loops also improved. See bench/native_loops/run.py. These are instruction counts on one Mac.
