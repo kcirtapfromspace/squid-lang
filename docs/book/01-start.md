@@ -16,10 +16,10 @@ folder, `SQUID_VERSION=v0.2.0` another release. Up to 0.2.1 you also need a C co
 the installer fetches one, for all but `--sanitize`, `squidc profile` and programs that link libraries of the system: `xcode-select --install` on a Mac,
 `apt install clang` on Debian.
 
-To build it yourself you need Zig 0.16 as well. Clone the branch `v1`, since `main` holds the first Squid, another language:
+To build it yourself you need Zig 0.16 as well. Clone the repository:
 
 ```sh
-git clone -b v1 https://github.com/bilateralco/squid-lang
+git clone https://github.com/bilateralco/squid-lang
 cd squid-lang
 zig build --release -p ~/.local
 ```

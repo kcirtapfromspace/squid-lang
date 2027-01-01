@@ -87,7 +87,7 @@ fn Sample.demo(self: Sample) !alloc -> str {
 pub fn page(root: str, program: str) !alloc !fs -> Result(markdown.Page) {
     let recorded = fs.read_text(root + "/record/samples.txt")?
     let page = markdown.Page { title: "Examples" }
-    page.html = "<h1>Examples</h1><p>All the programs in <a href=\"https://github.com/bilateralco/squid-lang/tree/v1/examples\"><code>examples/</code></a>, whole. The cells say what a program can do besides asking for memory, taken from the first line of its <code>main</code>. The compiler makes sure that this is all.</p>\n"
+    page.html = "<h1>Examples</h1><p>All the programs in <a href=\"https://github.com/bilateralco/squid-lang/tree/main/examples\"><code>examples/</code></a>, whole. The cells say what a program can do besides asking for memory, taken from the first line of its <code>main</code>. The compiler makes sure that this is all.</p>\n"
     page.html += "<p class=\"runs\">The first five run here in your browser, as you type.</p>\n"
     for s in all() {
         let files = if s.files.is_empty() { [s.file] } else { s.files }
@@ -106,7 +106,7 @@ pub fn page(root: str, program: str) !alloc !fs -> Result(markdown.Page) {
         if files.len() == 1 { page.html += "<p class=\"more\"><a href=\"/try/${s.file}\">Change it and see what the compiler says</a></p>" }
         page.html += "${s.after}</section>\n"
     }
-    page.html += "<p>Larger ones: <a href=\"https://github.com/bilateralco/squid-lang/tree/v1/site\">this website</a> and <a href=\"https://github.com/bilateralco/squid-lang/tree/v1/self\">the compiler</a>.</p>\n<script type=\"module\" src=\"/run/${program}/examples.js\"></script>"
+    page.html += "<p>Larger ones: <a href=\"https://github.com/bilateralco/squid-lang/tree/main/site\">this website</a> and <a href=\"https://github.com/bilateralco/squid-lang/tree/main/self\">the compiler</a>.</p>\n<script type=\"module\" src=\"/run/${program}/examples.js\"></script>"
     .ok(page)
 }
 

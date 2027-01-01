@@ -1,5 +1,14 @@
 # Changelog
 
+Squid is an early alpha. Its makers use it, and nobody else has for long. A release may still change the language, and `squidc fix`
+repairs what it can. Releases are counted, and the newest is at the top: 0.0.3 is the third, and came after 0.2.1.
+
+To install the newest, or to update:
+
+```sh
+curl -fsSL https://squid-lang.org/install.sh | sh
+```
+
 ## 0.0.3 (2027-01-01)
 
 - **Releases are counted from now on**: this one is 0.0.3, the third, and the next will be 0.0.4. 0.2.0 and 0.2.1 keep their names, and this one is newer than both. A number says which came later, and no longer looks as if it said how finished Squid is. The promise below holds as before.

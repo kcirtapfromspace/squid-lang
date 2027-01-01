@@ -3,7 +3,7 @@
 name: site
 on:
   push:
-    branches: [v1]
+    branches: [main]
     paths: [site/**, docs/**, examples/**, compiler/**, self/**, build.zig*, CHANGELOG.md, .github/workflows/site.yml]
   workflow_dispatch:
 

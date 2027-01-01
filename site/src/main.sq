@@ -123,12 +123,11 @@ fn links(root: str, out: str) !alloc !fs -> Result(unit) {
         if !file.ends_with(".html") { continue }
         for part in fs.read_text(out + "/" + file)?.split("href=\"")[1..] {
             let link = html.unescape(part.split("\"")[0].split("#")[0].split("?")[0])
-            // The default branch holds the first Squid, so a link has to name this one.
-            let target = if link == source + "/tree/v1" || link.starts_with(source + "/blob/v1/") || link.starts_with(source + "/tree/v1/") {
-                root + "/../" + link[source.len() + 8..]
+            let target = if link == source + "/tree/main" || link.starts_with(source + "/blob/main/") || link.starts_with(source + "/tree/main/") {
+                root + "/../" + link[source.len() + 10..]
             } else if link.starts_with("/") && !link.starts_with("/live/") && !link.starts_with("/try/") {
                 out + link
-            } else if link == source + "/issues" {
+            } else if link == source + "/issues" || link.starts_with(source + "/releases/tag/v") {
                 continue
             } else if link.starts_with(source) {
                 ""
@@ -172,6 +171,29 @@ fn released(changes: str) !alloc -> Option(str) {
 test "the page names the version that can be installed" {
     assert_eq(released("# Changelog\n\n## Next\n\n- **x (y)**\n\n## 0.2.1 (2026-12-31)\n\n## 0.2.0 (2026-12-30)\n"), .some("squidc 0.2.1"))
     assert_eq(released("## Next\n\n## v0 soon\n"), .none)
+}
+
+/// The changelog as a page: a release is a heading with its number, so that `/changelog/#0.0.3` leads to it, and under it the date and
+/// the way to its files. `CHANGELOG.md` stays the one place where changes are written down.
+fn changelog(changes: str) !alloc -> str {
+    let out: Vec(str) = []
+    for line in changes.lines() {
+        if let .some(rest) = line.strip_prefix("## ") && let .some(cut) = rest.split_once(" (") && let .some(date) = cut.after.strip_suffix(")") {
+            let files = "https://github.com/bilateralco/squid-lang/releases/tag/v" + cut.before
+            out.push("## ${cut.before}\n")
+            out.push(if cut.before.contains(".") { "${date} · [The files, and what was tried on them](${files})" } else { date })
+        } else {
+            out.push(line)
+        }
+    }
+    out.join("\n")
+}
+
+test "a release on the page of changes has its number, its date and its files" {
+    let page = markdown.render(changelog("# Changelog\n\nEarly.\n\n## Next\n\n- a\n\n## 0.0.3 (2027-01-01)\n\n- b\n\n## v0 (2026-05-06)\n\nFirst.\n"))
+    assert_eq(page.headings.map(|h| h.id), ["next", "0.0.3", "v0"])
+    assert(page.html.contains("<h2 id=\"0.0.3\">0.0.3</h2>\n<p>2027-01-01 · <a href=\"https://github.com/bilateralco/squid-lang/releases/tag/v0.0.3\">"))
+    assert(page.html.contains("<h2 id=\"v0\">v0</h2>\n<p>2026-05-06</p>"))
 }
 
 fn build(root: str) !alloc !io !fs !env !proc !panic -> Result(unit) {
@@ -219,7 +241,7 @@ fn build(root: str) !alloc !io !fs !env !proc !panic -> Result(unit) {
     // The server takes them from there for "Try Squid".
     for s in samples.all() { if s.files.is_empty() { fs.copy("${root}/../examples/${s.file}.sq", "${out}/examples/${s.file}.sq")? } }
     fs.copy(root + "/record/mandelbrot.png", out + "/mandelbrot.png")?
-    site.page("/changes/", markdown.render(changes), "What changed in Squid, version by version.")?
+    site.page("/changelog/", markdown.render(changelog(changes)), "Every release of Squid, and what changed in it.")?
     fs.copy(root + "/../tools/install.sh", out + "/install.sh")?
     site.write("llms.txt", INTRO + "\n" + guide)?
     site.page("/404.html", markdown.render("# Page not found\n\n[Back to Squid](/)"), "Page not found.")?

@@ -4,8 +4,8 @@ Read this first, then act.
 
 ## Where it stands
 
-Squid v1 is on branch `v1`, public since 2026-12-30 under MIT or Apache 2.0. It is a new compiler (`compiler/`, Zig 0.16, one C
-backend) for a new language under v0's rule. v0 is tag `v0` and branch `main`; its phase notes are in the
+Squid v1 is on branch `main` (since 2027-01-01; `v1` before that), public since 2026-12-30 under MIT or Apache 2.0. It is a new compiler (`compiler/`, Zig 0.16, one C
+backend) for a new language under v0's rule. v0 is tag `v0`; its phase notes are in the
 `RESUME.md` of that tag.
 
 v1 stands on its own. Its yardstick is `spotter`, a real service that also exists in Rust and in Blood: all pass the

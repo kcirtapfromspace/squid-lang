@@ -49,12 +49,12 @@ On macOS or Linux:
 curl -fsSL https://squid-lang.org/install.sh | sh
 ```
 
-It puts `squidc` in `~/.local/bin`, after a look at its checksum. These are test releases, and they are counted: 0.0.3 is the third, and newer than 0.2.1. A new one may change the language; [what we keep](docs/book/15-packages.md) is what compiled before.
+It puts `squidc` in `~/.local/bin`, after a look at its checksum. Squid is an early alpha. Its releases are for trying it, and they are counted: 0.0.3 is the third, and newer than 0.2.1. A new one may change the language; [what we keep](docs/book/15-packages.md) is what compiled before.
 
 From source you need [Zig 0.16](https://ziglang.org/download/) and a C compiler:
 
 ```sh
-git clone -b v1 https://github.com/bilateralco/squid-lang && cd squid-lang
+git clone https://github.com/bilateralco/squid-lang && cd squid-lang
 zig build --release -p ~/.local      # puts squidc in ~/.local/bin
 ```
 

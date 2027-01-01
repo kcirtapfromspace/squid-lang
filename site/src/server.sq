@@ -207,8 +207,17 @@ fn settled(root: str, asked: str) !alloc !fs -> Option(str) {
     if "/" + page != asked && fs.is_file(below(root, page + "index.html")?) { .some("/" + page) } else { .none }
 }
 
+/// The changelog was at `/changes/`, and people look for releases under other names too.
+fn renamed(asked: str) -> Option(str) {
+    match asked.strip_suffix("/") ?? asked {
+        "/changes" | "/releases" | "/release" => .some("/changelog/")
+        _ => .none
+    }
+}
+
 fn route(site: Site, req: http.Incoming) !alloc !thread !time !fs !net !proc !rand -> http.Reply {
     if site.proxy && let .some(to) = moved(req) { return http.redirect(308, to) }
+    if let .some(page) = renamed(req.path) { return http.redirect(308, page) }
     if let .some(page) = settled(site.root, req.path) { return http.redirect(308, page) }
     if req.method == "POST" {
         if !local(req) { return http.empty(403) }
@@ -286,6 +295,11 @@ test "one address for every page" {
     for r in [request("squid-lang.org", "http"), request("WWW.squid-lang.org", "https")] {
         assert_eq(moved(r), .some("https://squid-lang.org/guide/a%20b?q=a%26b"))
     }
+}
+
+test "older addresses of the changelog lead to it" {
+    for old in ["/changes/", "/changes", "/releases/", "/release"] { assert_eq(renamed(old), .some("/changelog/")) }
+    for page in ["/changelog/", "/guide/", "/changes/x", "/"] { assert(renamed(page).is_none()) }
 }
 
 test "links cannot escape the document root" {

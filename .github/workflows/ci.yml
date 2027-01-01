@@ -1,7 +1,7 @@
 name: ci
 on:
   push:
-    branches: [main, v1]
+    branches: [main]
   pull_request:
   workflow_dispatch:
   # For release.yml: a tag goes through all of it.
