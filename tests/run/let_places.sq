@@ -1,0 +1,168 @@
+// A `let` that takes a part of something looks at it where it is, as long as nobody changes either. Nothing may show that.
+struct Box { words: Vec(str), pad: [i64; 10] = [0; 10] }
+struct Hold { all: Vec(Box), name: str = "h" }
+struct Both { h: Hold, b: Box, n: str }
+struct Two { a: Box, h: Hold }
+
+fn make() !alloc -> Hold { Hold { all: [Box { words: ["a", "b"] }, Box { words: ["c"] }] } }
+
+fn first() !alloc -> Both {
+    let h = make()
+    let b = h.all[0]
+    let n = h.all[1].words[0]
+    Both { h: h, b: b, n: n }
+}
+
+fn second() !alloc -> Two {
+    let h = make()
+    let b = h.all[0]
+    return Two { a: b, h: h }
+}
+
+fn third(k: i64) !alloc -> Box {
+    let h = make()
+    let b = h.all[k]
+    b
+}
+
+fn fourth() !alloc -> Hold {
+    let h = make()
+    let b = h.all[0]
+    let g = h
+    g.all[0].words.push("${b.words}")
+    g
+}
+
+fn fifth() !alloc -> Vec(Box) {
+    let h = make()
+    let out: Vec(Box) = []
+    for i in 0..2 {
+        let b = h.all[i]
+        if b.words.len() == 1 { break }
+        out.push(b)
+    }
+    let all = h.all
+    let b = all[1]
+    out.push(b)
+    out
+}
+
+// What it was taken from changes while the name is still read.
+fn changed(mut h: Hold) !alloc -> Vec(str) {
+    let out: Vec(str) = []
+    let b = h.all[0]
+    let words = b.words
+    h.all[0].words.push("new")
+    out.push("${b.words} ${words}")
+    let c = h.all[0]
+    h = Hold { all: [] }
+    out.push("${c.words} ${h.all.len()}")
+    out
+}
+
+fn touch(mut h: Hold) !alloc -> i64 {
+    h.all[0].words[0] = "touched"
+    0
+}
+
+// By the call that reads it, by what runs at the end, and by the name itself.
+fn sideways(mut h: Hold) !alloc -> str {
+    let b = h.all[0]
+    let t = "${touch(mut h)} ${b.words} ${h.all[0].words}"
+    let d = h.all[0]
+    d.words.push("mine")
+    let e = h.all[1]
+    defer h.all.clear()
+    "${t} ${d.words} ${h.all[0].words} ${e.words}"
+}
+
+fn in_loop(h: Hold) !alloc -> Vec(str) {
+    let out: Vec(str) = []
+    let g = h
+    for i in 0..3 {
+        let b = g.all[i % 2]
+        let f = || b.words.len()
+        g.all[i % 2].words.push("${i}")
+        out.push("${f()} ${g.all[i % 2].words}")
+    }
+    out
+}
+
+fn through_match(mut h: Hold) !alloc -> str {
+    if let .some(b) = h.all.first() {
+        let w = b.words
+        h.all.clear()
+        return "${w} ${h.all.len()}"
+    }
+    ""
+}
+
+struct Three { boxes: [Box; 3], by: HashMap(str, Box), n: i64 = 0 }
+
+fn next(mut n: i64) -> i64 {
+    n += 1
+    n
+}
+
+fn others(mut t: Three) !alloc -> str {
+    let k = 0
+    let a = t.boxes[next(mut k)]
+    let m = t.by["x"]
+    let s = t.by["x"].words[0][1..3]
+    let n = t.boxes[next(mut t.n)]
+    "${a.words} ${m.words} ${s} ${n.words} ${k} ${t.n}"
+}
+
+// Direct alias whose last direct mention is a view must stay alive through the view's uses.
+fn alias_slice_stmt(prefix: str) !alloc -> str {
+    let s = prefix + "world"
+    let a = s
+    s = ""
+    let v = a[1..6]
+    let w = v[1..4]
+    let out = "${s}:${v}:${w}"
+    out
+}
+
+fn alias_slice_tail(prefix: str) !alloc -> str {
+    let s = prefix + "world"
+    let a = s
+    s = ""
+    let v = a[1..6]
+    let w = v[1..4]
+    w
+}
+
+// What is read before the change only costs no copy of the list: a million numbers, 20,000 times.
+fn rows() !alloc -> i64 {
+    let g = [Vec.filled(1000000, 1)]
+    let sum = 0
+    for i in 0..20000 {
+        let row = g[0]
+        sum += row[i]
+        g[0][i + 1] = sum % 7
+    }
+    sum
+}
+
+fn main() !io !alloc {
+    let x = first()
+    print("${x.h.all[0].words} ${x.b.words} ${x.n}")
+    let y = second()
+    print("${y.a.words} ${y.h.all.len()}")
+    print("${third(0).words} ${third(1).words}")
+    print("${fourth().all[0].words}")
+    print("${fifth().map(|b| b.words)}")
+    let h = make()
+    for t in changed(mut h) { print(t) }
+    h = make()
+    print("${sideways(mut h)} ${h.all.len()}")
+    for t in in_loop(make()) { print(t) }
+    h = make()
+    print(through_match(mut h))
+    let t = Three { boxes: [Box { words: ["0"] }, Box { words: ["1"] }, Box { words: ["2"] }], by: HashMap.new() }
+    t.by["x"] = Box { words: ["word"] }
+    print(others(mut t))
+    print("${alias_slice_stmt("hello")} ${alias_slice_tail("hello")}")
+    print(rows())
+}

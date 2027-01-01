@@ -163,6 +163,11 @@ is greater than one, the runtime allocates a fresh buffer, copies the elements, 
 one variable holds the buffer, the write happens in place. Because any mutation of a list or map may need to copy,
 `push`, `xs[i] = x` and `m[k] = v` carry `!alloc`.
 
+`let row = grid[i]` or `let style = page.styles[n]` makes no copy at all, not even of a large struct, if nothing changes the name or the variable
+it was taken from as long as the name is still read. So `let old = grid[i][j]` before `grid[i][j] = new` costs nothing, and the list changes in place.
+Any change of that variable counts, also of another field: in a method, `self.count += 1` between `let row = self.rows[i]` and the last use of `row` makes
+the copy. A name that is read in a `defer` of the same block always gets its copy. And if the type keeps something open, like a file, the name counts as read until its block ends.
+
 Squid leaves references out of the type system so that no value can hold a pointer into another variable. Without
 references, code cannot produce dangling pointers, aliasing writes or data races, and functions need no lifetime
 annotations or garbage collector to keep memory safe.

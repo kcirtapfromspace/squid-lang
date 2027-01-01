@@ -1,0 +1,68 @@
+//! A match of four arms or more that asks only for the variant, or for a number, becomes a `switch` in C. What asks for more stays a chain.
+enum Op { a, b(i64), c(str), d(i64, i64), e, f(Option(i64)) }
+enum Two { x(Op), y }
+
+fn show(o: Op) !alloc -> str {
+    match o {
+        .a | .e => "a or e"
+        .b(n) => "b ${n}"
+        .d(x, y) => "d ${x + y}"
+        .f(.some(3)) => "f three"
+        .f(_) => "f"
+        .c(s) => s
+    }
+}
+
+// The last arm takes what is left, and its name holds all of it.
+fn rest(o: Op) !alloc -> str {
+    match o {
+        .a => "a"
+        .b(_) => "b"
+        .c(s) => s
+        other => "rest ${show(other)}"
+    }
+}
+
+fn inner(t: Two) -> i64 {
+    match t {
+        .x(.a) => 1
+        .x(.b(_)) => 2
+        .x(_) => 3
+        .y => 4
+    }
+}
+
+fn digit(c: u8) -> i64 { match c { '0' => 0, '1' | '2' => 12, '3' => 3, '4' => 4, _ => -1 } }
+
+fn far(n: i64) -> str { match n { -9223372036854775808 => "least", 9223372036854775807 => "most", 0 => "zero", -1 => "minus one", _ => "other" } }
+
+fn wide(n: u64) -> i64 { match n { 18446744073709551615 => 1, 1 => 2, 2 => 3, 3 | 4 => 4, _ => 5 } }
+
+// Arms that leave: out of the function, out of the loop, and on to the next turn.
+fn walk(ops: Vec(Op)) !alloc -> str {
+    let out = ""
+    for o in ops {
+        let held = "${out}."
+        match o {
+            .a => continue
+            .b(n) => { if n > 5 { break } else { out = held } }
+            .c(s) => return "${out} left at ${s}"
+            .d(x, _) => { for i in 0..x { if i == 2 { break } else { out += "${i}" } } }
+            _ => { out += "-" }
+        }
+        out += "|"
+    }
+    out
+}
+
+fn main() !io !alloc {
+    let all = [Op.a, .b(7), .c("text"), .d(1, 2), .e, .f(.some(3)), .f(.none)]
+    for o in all { print("${show(o)}, ${rest(o)}, ${inner(.x(o))}") }
+    print(inner(.y))
+    print("012345".bytes().map(digit))
+    print([-9223372036854775808, 9223372036854775807, 0, -1, 5].map(far))
+    let large: Vec(u64) = [18446744073709551615, 1, 2, 3, 4, 5]
+    print(large.map(wide))
+    print(walk([.a, .b(1), .d(5, 0), .e, .b(9), .e]))
+    print(walk([.d(1, 0), .c("c"), .a]))
+}

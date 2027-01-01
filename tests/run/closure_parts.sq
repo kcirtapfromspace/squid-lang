@@ -1,0 +1,72 @@
+// A closure holds only the parts of a variable that it mentions. Whatever it holds stays as it was.
+struct Inner { names: Vec(str), count: i64, more: HashMap(str, Vec(i64)) = HashMap.new() }
+struct Outer { title: str, inner: Inner, list: Vec(i64), pair: Vec(str) = ["p", "q"] }
+
+fn Outer.later(mut self) !alloc -> Vec(str) {
+    let told = || "${self.title} ${self.inner.names.len()} ${self.inner.count}"
+    let names = || self.inner.names.join("+")
+    self.title = "changed"
+    self.inner.names.push("new")
+    self.inner.count += 100
+    self.list.push(7)
+    [told(), names(), "${self.title} ${self.inner.names.join("+")} ${self.list}"]
+}
+
+fn twice(f: fn() -> str) !alloc -> str { f() + f() }
+
+// The part outlives the variable that it came from.
+fn made(n: i64) !alloc -> fn(i64) !alloc -> str {
+    let o = Outer { title: "made ${n}", inner: Inner { names: ["x${n}"], count: n }, list: [n, n + 1] }
+    |i: i64| "${o.inner.names[0]} ${o.list[i]} ${o.inner.more.len()}"
+}
+
+fn main() !io !alloc {
+    let o = Outer { title: "one", inner: Inner { names: ["a", "b"], count: 2 }, list: [1, 2, 3] }
+    for t in o.later() { print(t) }
+    print("${o.title} ${o.inner.count} ${o.list.len()}")
+    // A closure in a closure, and both a part and all around it.
+    let deep = |x: i64| [1, 2].map(|y| x * y + o.inner.count + o.list.len()).fold(0, |a, b| a + b)
+    let both = || "${o.inner.count} ${o.inner.names.len()} ${Inner { names: [], count: o.list[0] }.count} ${o.pair[1]}"
+    let whole = || {
+        let i = o.inner
+        "${i.names.len()} ${o.inner.count}"
+    }
+    o.inner = Inner { names: [], count: 0 }
+    o.list = []
+    o.pair.clear()
+    print("${deep(10)} ${both()} ${whole()}")
+    let f = made(5)
+    let g = made(6)
+    print("${f(0)} ${g(1)} ${f(1)}")
+    print(twice(|| o.title))
+    // Each round has a closure of its own.
+    let all: Vec(fn() -> i64) = []
+    for i in 0..3 {
+        o.inner.count = i
+        all.push(|| o.inner.count * 10)
+    }
+    print(all.map(|h| h()))
+    o.inner.more["k"] = [1]
+    let map = || o.inner.more["k"].len()
+    o.inner.more["k"].push(2)
+    print("${map()} ${o.inner.more["k"].len()}")
+    // The length of an array is known without the array.
+    let r = Row { cells: ["x"], n: 2, names: ["n"] }
+    let g2 = || {
+        let size = || r.cells.len()
+        size() + r.n
+    }
+    let g3 = || r.cells.len()
+    print("${g2()} ${g3()}")
+    // What is asked for only in an invariant.
+    let g4 = || {
+        let i = 0
+        while i < r.n
+            invariant r.names.len() >= 0
+        { i += 1 }
+        i
+    }
+    print(g4())
+}
+
+struct Row { cells: [str; 1], n: i64, names: Vec(str) }

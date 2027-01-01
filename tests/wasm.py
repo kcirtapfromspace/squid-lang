@@ -27,7 +27,7 @@ def run(cmd, *, cwd=ROOT, env=None, stdin=None, timeout=180):
 def test_run_suite():
     bad = []
     # There are no threads and no zlib for pictures and no locks, and a size in C has 32 bits.
-    files = [p for p in sorted((HERE / "run").glob("*.sq")) if "task.spawn(" not in p.read_text() and p.stem not in ("to_c", "to_c_structs", "to_c_sockets", "other_readers", "fold_release", "sqlite_turns")]
+    files = [p for p in sorted((HERE / "run").glob("*.sq")) if "task.spawn(" not in p.read_text() and p.stem not in ("to_c", "to_c_structs", "to_c_sockets", "other_readers", "fold_release", "sqlite_turns", "closure_open", "let_open")]
 
     def one(path):
         # Native callers do not appear on WebAssembly.
@@ -156,6 +156,18 @@ fn main() !io !env !fs !time !rand !alloc -> Result(i64) {
 }
 '''
     )
+    # What grows beyond half of the memory there is: there is no room for the old block beside the new one. Not with `--sanitize`, which grows in another way.
+    grow = tmp / "grow.sq"
+    grow.write_text("""fn main() !alloc !io {
+    let s = "a".repeat(8388584)
+    s += "b"
+    print("${s.len()} ${s.ends_with("ab")}")
+}
+""")
+    got = run([SQUIDC, "run", "--target", "wasm", str(grow)], env=dict(ENV, SQUID_CFLAGS="-Wl,--max-memory=33554432"))
+    if got != (0, "8388585 true\n", ""):
+        bad.append(f"growing in little memory: {got}")
+
     wasm = tmp / "wasi_cli.wasm"
     code, out, err = run([SQUIDC, "build", "--target", "wasm", "-o", str(wasm), str(prog)])
     if code != 0:

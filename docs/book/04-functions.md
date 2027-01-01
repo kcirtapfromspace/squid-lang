@@ -108,6 +108,7 @@ share state across threads with a `Mutex`.
 
 Creating a closure that captures variables allocates its environment and requires `!alloc`; a closure that captures
 nothing does not allocate. `?` and `return` inside a closure leave the closure, not the surrounding function.
+One that mentions only some fields of a struct, such as `self.width`, holds only those, and what of the rest can keep a file or a connection open.
 
 Named functions and closures share function types such as `fn(i64) -> i64`, so both can be passed as arguments or
 stored in a list:

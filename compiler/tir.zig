@@ -225,7 +225,7 @@ fn declares(p: *const Pattern, ctx: anytype) void {
     }
 }
 
-fn walkStmt(s: Stmt, ctx: anytype) void {
+pub fn walkStmt(s: Stmt, ctx: anytype) void {
     const names = @hasDecl(@TypeOf(ctx.*), "declares");
     switch (s) {
         .let_ => |l| {

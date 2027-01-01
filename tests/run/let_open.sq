@@ -1,0 +1,31 @@
+// A name for a part of something keeps open what is in there until its block ends, even if nobody reads it any more.
+import "std/fs"
+
+struct Guard { lock: fs.Lock, n: i64 }
+
+fn inside(mut guards: Vec(Guard), path: str) !io !fs !alloc -> bool {
+    let g = guards[0]
+    print(g.n)
+    {
+        guards.clear()
+        fs.try_lock(path).is_ok()
+    }
+}
+
+fn main() !io !fs !alloc -> Result(unit, fs.FsError) {
+    let dir = fs.temp_dir()?
+    defer { let _ = fs.remove_all(dir) }
+    let path = dir + "/lock"
+    let guards = [Guard { lock: fs.try_lock(path)?, n: 7 }]
+    if guards.len() == 1 {
+        let g = guards[0]
+        print(g.n)
+        guards.clear()
+        print("free while the name is there: ${fs.try_lock(path).is_ok()}")
+    }
+    print("free after it: ${fs.try_lock(path).is_ok()}")
+    guards = [Guard { lock: fs.try_lock(path)?, n: 8 }]
+    print("free before the last line of a block is through: ${inside(mut guards, path)}")
+    print("free after it: ${fs.try_lock(path).is_ok()}")
+    .ok
+}
