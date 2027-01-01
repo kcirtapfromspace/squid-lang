@@ -1,0 +1,32 @@
+import "std/bytes"
+
+fn update(mut b: Vec(u8), i: i64) !alloc {
+    bytes.set_u16_le(mut b, i, 513)
+    bytes.set_u32_le(mut b, i + 2, bytes.u32_le(b, i + 2).wrapping_add(3))
+    bytes.set_u64_le(mut b, i + 6, 4)
+}
+
+fn main() !alloc !io {
+    let b: Vec(u8) = []
+    for i in 0..15 { b.push(0) }
+    update(mut b, 1)
+    let saved = b
+    update(mut b, 1)
+    let total: u32 = 0
+    total = bytes.u32_le(b, 1).wrapping_add(bytes.u32_le(b, 3))
+    let low = bytes.u16_le(b, 1)
+    let high = bytes.u64_le(b, 7)
+    print("${total} ${bytes.u32_le(saved, 3)} ${high} ${low}")
+    let i = 0
+    bytes.set_u32_le(mut b, i, 5)
+    bytes.set_u32_le(mut b, i + 4, 6)
+    let alias = b
+    bytes.set_u32_le(mut b, i, 7)
+    bytes.set_u32_le(mut b, i + 4, 8)
+    i = 4
+    if b[0] == 7 { update(mut b, 0) }
+    b.truncate(8)
+    bytes.set_u16_le(mut b, i, 10)
+    bytes.set_u16_le(mut b, i + 2, bytes.u16_le(b, i) + 1)
+    print("${alias} ${b}")
+}

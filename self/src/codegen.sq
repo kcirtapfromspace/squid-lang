@@ -1886,6 +1886,8 @@ enum Place {
     cell(str)
 }
 
+enum WordMode { plain, guarded, unique, fallback }
+
 struct Fun {
     body: tir.Body
     ret: i64
@@ -1896,6 +1898,7 @@ struct Fun {
     seen: Vec(Seen) = []
     /// The entry of a map that has just been looked up, while nothing can change the map.
     entry: Option(Entry) = .none
+    words: WordMode = .plain
     /// How each variable is read in C.
     text: Vec(str) = []
     n: i64 = 0
@@ -2508,10 +2511,128 @@ fn Fun.address(mut self, mut g: Gen, p: Place, ty: i64) !alloc !panic -> str {
 
 // ---- statements
 
+// Spell out every helper so the native import check sees the complete set.
+struct WordHelper { name: str, width: i64 }
+
+fn word_helper(name: str) -> Option(WordHelper) {
+    match name {
+        "u16_le" => .some(WordHelper { name: "sq_bytes_u16_le", width: 2 })
+        "u32_le" => .some(WordHelper { name: "sq_bytes_u32_le", width: 4 })
+        "u64_le" => .some(WordHelper { name: "sq_bytes_u64_le", width: 8 })
+        "set_u16_le" => .some(WordHelper { name: "sq_bytes_set_u16_le", width: 2 })
+        "set_u32_le" => .some(WordHelper { name: "sq_bytes_set_u32_le", width: 4 })
+        "set_u64_le" => .some(WordHelper { name: "sq_bytes_set_u64_le", width: 8 })
+        _ => .none
+    }
+}
+
+// One local vector, one base (-1 for absolute offsets). A failed
+// guard must execute the original operations, including earlier stores.
+struct Words {
+    vec: i64 = 0
+    base: i64 = -1
+    end: i64 = 0
+    count: i64 = 0
+}
+
+fn Words.add(mut self, g: Gen, n: tir.Node) !alloc !panic -> bool {
+    match n.kind {
+        .local(_) | .int(_) => types.is_int(n.ty)
+        .binary(_, a, b) => types.is_int(n.ty) && self.add(g, a) && self.add(g, b)
+        .call(id, args) => {
+            let info = g.s.fns[g.s.insts[id].func]
+            if !info.is_extern { return false }
+            if info.module == 0 && types.is_int(n.ty) && info.full_name.contains(".wrapping_") {
+                for a in args { if a.is_mut || !self.add(g, a.node) { return false } }
+                return true
+            }
+            if g.s.modules[info.module].name != "std/bytes" { return false }
+            let .some(helper) = word_helper(info.full_name) else { return false }
+            let width = helper.width
+            let .local(vec) = args[0].node.kind else { return false }
+            let base = -1
+            let offset: u64 = 0
+            match args[1].node.kind {
+                .int(k) => { offset = k }
+                .local(i) => { base = i }
+                .binary(.add, a, b) => {
+                    let .local(i) = a.kind else { return false }
+                    let .int(k) = b.kind else { return false }
+                    base = i
+                    offset = k
+                }
+                _ => return false
+            }
+            if offset > (9223372036854775807 - width).to_u64() { return false }
+            if self.count != 0 && (vec != self.vec || base != self.base) { return false }
+            self.vec = vec
+            self.base = base
+            let end = offset.to_i64() + width
+            if end > self.end { self.end = end }
+            self.count += 1
+            args.len() == 2 || self.add(g, args[2].node)
+        }
+        _ => false
+    }
+}
+
+fn Fun.word_run(mut self, mut g: Gen, stmts: Vec(tir.Stmt), start: i64) !alloc !panic -> i64 {
+    let words = Words {}
+    let stop = start
+    for i in start..stmts.len() {
+        let next = words
+        let last = false
+        match stmts[i] {
+            .expr(e) => { if !next.add(g, e) { break } }
+            .bind(_, e) => { if !types.is_int(e.ty) || !next.add(g, e) { break } }
+            .assign(target, _, value, _) => {
+                let .local(_) = target.kind else { break }
+                if i != start || !types.is_int(target.ty) || !next.add(g, value) { break }
+                last = true
+            }
+            _ => break
+        }
+        if next.count == words.count { break }
+        words = next
+        stop += 1
+        if last { break }
+    }
+    if words.count < 2 { return start }
+    let base = if words.base >= 0 { self.text[words.base] } else { "0" }
+    self.at = match stmts[start] {
+        .expr(e) => e.span
+        .bind(_, e) => e.span
+        .assign(_, _, _, span) => span
+        _ => self.at
+    }
+    // Integer bindings must remain visible after both branches.
+    for i in start..stop {
+        if let .bind(id, _) = stmts[i] {
+            let c = g.c_type(self.body.locals[id].ty)
+            self.line(g, "${c} ${self.c_name(id)};")
+        }
+    }
+    self.line(g, "if (sq_bytes_fit(${self.text[words.vec]}, ${base}, ((int64_t)${words.end}))) {")
+    self.words = .guarded
+    for i in start..stop { self.statement(mut g, stmts[i], "") }
+    self.words = .fallback
+    self.line(g, "} else {")
+    for i in start..stop { self.statement(mut g, stmts[i], "") }
+    self.line(g, "}")
+    self.words = .plain
+    stop
+}
+
 // Snapshot the arguments of a list used only by one loop in this block.
 fn Fun.statements(mut self, mut g: Gen, block: tir.Node, stmts: Vec(tir.Stmt)) !alloc !panic {
     let streams: HashMap(i64, str) = HashMap.new()
+    let until = 0
     for i, s in stmts {
+        if i < until { continue }
+        if !self.watched {
+            until = self.word_run(mut g, stmts, i)
+            if until > i { continue }
+        }
         let saved = false
         if let .bind(id, value) = s && let .call(_, args) = value.kind {
             let next = g.pieces(value)
@@ -2576,7 +2697,7 @@ fn Fun.statement(mut self, mut g: Gen, s: tir.Stmt, stream: str) !alloc !panic {
             let local = self.body.locals[local_id]
             let name = self.c_name(local_id)
             let c = g.c_type(local.ty)
-            self.line(g, "${c} ${name};")
+            if let .plain = self.words { self.line(g, "${c} ${name};") }
             self.line(g, "{")
             self.push_frame()
             let given = if let .local(i) = value.kind { self.body.given == .some(i) } else { false }
@@ -3954,6 +4075,12 @@ fn Fun.extern_call(mut self, mut g: Gen, n: tir.Node, inst: sema.Inst, info: sem
         return Val { code: "0", ty: types.UNIT, cheap: true }
     }
     let vals = self.extern_args(mut g, args, info.params, moves, false)
+    if let .guarded | .unique = self.words && g.s.modules[info.module].name == "std/bytes" && let .some(helper) = word_helper(info.full_name) {
+        if args.len() == 2 { return self.result(mut g, n, "${helper.name}(${vals[0]}, ${vals[1]})") }
+        let first = self.words == .guarded
+        self.words = .unique
+        return self.result(mut g, n, "${helper.name}(${vals[0]}, ${vals[1]}, ${vals[2]}, ${first})")
+    }
     if let .some(text) = g.sliced(n) && let .some(r) = g.holder(text) && !mutates(args[1].node, r) && !mutates(args[2].node, r) {
         // Borrowed from the text, as an element is from its list.
         let to = if n.open_end { "sqx_str_len(${vals[0]})" } else { vals[2] }

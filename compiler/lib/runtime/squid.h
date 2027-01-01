@@ -493,40 +493,69 @@ static inline void sq_heap_soon(int64_t far, int64_t i, int64_t n, size_t size) 
     __builtin_prefetch((const void *)(at + 4 * size - 1));
 }
 static inline void sqx_heap__soon(int64_t far, int64_t i, int64_t n, const SqType *t) { sq_heap_soon(far, i, n, t->size); }
-// Four or eight bytes at once, the lowest first, as every system that we compile for has them in memory.
-static inline uint32_t sqx_bytes_u32_le(const SqVec *v, int64_t at, const SqSite *site) {
-    int64_t len = sq_vec_len(v);
-    if (SQ_UNLIKELY(at < 0 || at > len - 4)) sq_trap_word(site, at, 4, len);
-    uint32_t x;
-    memcpy(&x, v->data + at, sizeof x);
-    return x;
+// The emitters use one guard for a straight-line group on the same vector.
+// All offsets are nonnegative relative to base and end includes the last width.
+static inline bool sq_bytes_fit(const SqVec *v, int64_t base, int64_t end) {
+    return base >= 0 && base <= sq_vec_len(v) - end;
 }
-static inline uint64_t sqx_bytes_u64_le(const SqVec *v, int64_t at, const SqSite *site) {
-    int64_t len = sq_vec_len(v);
-    if (SQ_UNLIKELY(at < 0 || at > len - 8)) sq_trap_word(site, at, 8, len);
-    uint64_t x;
-    memcpy(&x, v->data + at, sizeof x);
-    return x;
+/// `sq_vec_own` for bytes that somebody else holds as well.
+void sq_bytes_own(SqVec **v);
+static inline void sq_bytes_prepare(SqVec **v) {
+    if (SQ_UNLIKELY(!sq_unique(&(*v)->h))) sq_bytes_own(v);
 }
-static inline uint16_t sqx_bytes_u16_le(const SqVec *v, int64_t at, const SqSite *site) {
-    int64_t len = sq_vec_len(v);
-    if (SQ_UNLIKELY(at < 0 || at > len - 2)) sq_trap_word(site, at, 2, len);
+// Every target is little endian. The guarded helpers require sq_bytes_fit.
+// Only the first store may have to copy, after evaluating all its arguments.
+static inline uint16_t sq_bytes_u16_le(const SqVec *v, int64_t at) {
     uint16_t x;
     memcpy(&x, v->data + at, sizeof x);
     return x;
 }
-/// `sq_vec_own` for bytes that somebody else holds as well.
-void sq_bytes_own(SqVec **v);
-/// Where to write `n` bytes from `at` on. They have to be there already.
-static inline char *sq_bytes_place(SqVec **v, int64_t at, int64_t n, const SqSite *site) {
-    int64_t len = sq_vec_len(*v);
-    if (SQ_UNLIKELY(at < 0 || at > len - n)) sq_trap_word(site, at, n, len);
-    if (SQ_UNLIKELY(!sq_unique(&(*v)->h))) sq_bytes_own(v);
-    return (*v)->data + at;
+static inline void sq_bytes_set_u16_le(SqVec **v, int64_t at, uint16_t x, bool first) {
+    if (first) sq_bytes_prepare(v);
+    memcpy((*v)->data + at, &x, sizeof x);
 }
-static inline void sqx_bytes_set_u16_le(SqVec **v, int64_t at, uint16_t x, const SqSite *site) { memcpy(sq_bytes_place(v, at, 2, site), &x, sizeof x); }
-static inline void sqx_bytes_set_u32_le(SqVec **v, int64_t at, uint32_t x, const SqSite *site) { memcpy(sq_bytes_place(v, at, 4, site), &x, sizeof x); }
-static inline void sqx_bytes_set_u64_le(SqVec **v, int64_t at, uint64_t x, const SqSite *site) { memcpy(sq_bytes_place(v, at, 8, site), &x, sizeof x); }
+static inline uint32_t sq_bytes_u32_le(const SqVec *v, int64_t at) {
+    uint32_t x;
+    memcpy(&x, v->data + at, sizeof x);
+    return x;
+}
+static inline void sq_bytes_set_u32_le(SqVec **v, int64_t at, uint32_t x, bool first) {
+    if (first) sq_bytes_prepare(v);
+    memcpy((*v)->data + at, &x, sizeof x);
+}
+static inline uint64_t sq_bytes_u64_le(const SqVec *v, int64_t at) {
+    uint64_t x;
+    memcpy(&x, v->data + at, sizeof x);
+    return x;
+}
+static inline void sq_bytes_set_u64_le(SqVec **v, int64_t at, uint64_t x, bool first) {
+    if (first) sq_bytes_prepare(v);
+    memcpy((*v)->data + at, &x, sizeof x);
+}
+static inline uint16_t sqx_bytes_u16_le(const SqVec *v, int64_t at, const SqSite *site) {
+    if (SQ_UNLIKELY(!sq_bytes_fit(v, at, 2))) sq_trap_word(site, at, 2, sq_vec_len(v));
+    return sq_bytes_u16_le(v, at);
+}
+static inline void sqx_bytes_set_u16_le(SqVec **v, int64_t at, uint16_t x, const SqSite *site) {
+    if (SQ_UNLIKELY(!sq_bytes_fit(*v, at, 2))) sq_trap_word(site, at, 2, sq_vec_len(*v));
+    sq_bytes_set_u16_le(v, at, x, true);
+}
+static inline uint32_t sqx_bytes_u32_le(const SqVec *v, int64_t at, const SqSite *site) {
+    if (SQ_UNLIKELY(!sq_bytes_fit(v, at, 4))) sq_trap_word(site, at, 4, sq_vec_len(v));
+    return sq_bytes_u32_le(v, at);
+}
+static inline void sqx_bytes_set_u32_le(SqVec **v, int64_t at, uint32_t x, const SqSite *site) {
+    if (SQ_UNLIKELY(!sq_bytes_fit(*v, at, 4))) sq_trap_word(site, at, 4, sq_vec_len(*v));
+    sq_bytes_set_u32_le(v, at, x, true);
+}
+static inline uint64_t sqx_bytes_u64_le(const SqVec *v, int64_t at, const SqSite *site) {
+    if (SQ_UNLIKELY(!sq_bytes_fit(v, at, 8))) sq_trap_word(site, at, 8, sq_vec_len(v));
+    return sq_bytes_u64_le(v, at);
+}
+static inline void sqx_bytes_set_u64_le(SqVec **v, int64_t at, uint64_t x, const SqSite *site) {
+    if (SQ_UNLIKELY(!sq_bytes_fit(*v, at, 8))) sq_trap_word(site, at, 8, sq_vec_len(*v));
+    sq_bytes_set_u64_le(v, at, x, true);
+}
 // How many bytes from `a[i]` and `b[j]` on are equal, `max` at most. Eight at a time: the lowest bit that differs is in the first byte that does.
 static inline int64_t sqx_bytes_same(const SqVec *a, int64_t i, const SqVec *b, int64_t j, int64_t max, const SqSite *site) {
     int64_t la = sq_vec_len(a), lb = sq_vec_len(b);

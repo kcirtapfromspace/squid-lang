@@ -21710,3 +21710,13 @@ Starting at 7ff9cb5, I brought the byte operations and bulk copies over from the
 The split-build loop gave 23949303 on each run. Its median fell from 204.1 to 53.3 million instructions in the first comparison and from 205.7 to 55.3 million in a repeat. The Mac held 31.3 MB after 40 grown vectors and 160.0 MB after 16 JSON loads, down from 486.4 and 1290.4 MB. These are retained sizes. See bench/calamari for reproduction.
 
 37 suites passed with 120 random programs per generator and seed 1. Both compilers agreed on 1,140 programs and 300 random programs. Stages two and three emitted identical C. The separate browser branch still needs its own compiler with AppKit. Calamari 2c9025b on ThinkStudio passed 405 web fixtures and 30 saved interaction checks. The GPU-free Tour differs from its saved visual reference equally on the prior and candidate builds.
+
+## squid-opt-bytes · design · 2027-01-01
+
+Group straight-line little-endian accesses on one local vector and one local index plus nonnegative constants. A successful range test proves every offset fits. On failure emit the ordinary statements with their original traps and order. Materialize the first store's arguments before testing ownership. No ownership fact survives a statement that could share or resize the vector, change the base, call user code or branch. Compare both emitters, the split build and all four byte modes.
+
+## squid-opt-bytes · implementation review · 2027-01-01
+
+The initial fast path wrote memcpy directly. Forced native execution rejected it. Both emitters now call typed runtime helpers, with each name visible to the native symbol test. A guard compares the base with length minus the largest end, so the guard itself cannot overflow. The fallback emits the original statements. Only integer bindings, scalar arithmetic, core wrapping operations and the selected byte operations can share a guard. A local assignment is considered alone, and debug stops retain the original statements.
+
+I checked the generated calls and compared results, trap sites and order with a285127. Separate cases cover aliasing, an exact fit, truncation, a negative base and two kinds of overflow. Five runs of the four updates gave medians of 97.82 and 43.79 instructions per iteration on ThinkMac. Forced native tests passed. Independent review remains for integration.

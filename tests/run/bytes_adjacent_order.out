@@ -1,0 +1,3 @@
+tests/run/bytes_adjacent_order.sq:6:32: trap: integer overflow
+  in main
+exit 134

@@ -1,0 +1,8 @@
+import "std/bytes"
+
+fn main() !alloc {
+    let b: Vec(u8) = []
+    let i = 9223372036854775807
+    bytes.set_u16_le(mut b, i + 2, bytes.u16_le(b, i))
+    bytes.set_u16_le(mut b, i, 1)
+}

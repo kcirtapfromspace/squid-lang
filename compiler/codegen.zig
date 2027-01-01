@@ -1460,6 +1460,7 @@ const Fun = struct {
     seen: std.ArrayList(Seen) = .empty,
     /// The entry of a map that has just been looked up, while nothing can change the map.
     entry: ?Entry = null,
+    words: enum { plain, guarded, unique, fallback } = .plain,
     /// How each variable is read in C.
     text: [][]const u8 = &.{},
     n: u32 = 0,
@@ -1860,13 +1861,108 @@ const Fun = struct {
 
     // ---- statements
 
+    // One local vector, one base (null for absolute offsets). A failed
+    // guard must execute the original operations, including earlier stores.
+    const Words = struct {
+        vec: u32 = 0,
+        base: ?u32 = null,
+        end: u64 = 0,
+        count: usize = 0,
+
+        fn add(w: *Words, g: *Gen, n: *const Node) bool {
+            switch (n.kind) {
+                .local, .int => return n.ty.isInt(),
+                .binary => |b| return n.ty.isInt() and w.add(g, b.lhs) and w.add(g, b.rhs),
+                .call => |c| {
+                    const info = g.s.fns.items[g.s.insts.items[c.inst].fn_];
+                    if (!info.is_extern) return false;
+                    if (info.module == 0 and n.ty.isInt() and std.mem.indexOf(u8, info.full_name, ".wrapping_") != null) {
+                        for (c.args) |a| if (a.is_mut or !w.add(g, a.node)) return false;
+                        return true;
+                    }
+                    if (!std.mem.eql(u8, g.s.modules[info.module].name, "std/bytes")) return false;
+                    const name = info.full_name;
+                    const width: u64 = if (std.mem.eql(u8, name, "u16_le") or std.mem.eql(u8, name, "set_u16_le")) 2 else
+                        if (std.mem.eql(u8, name, "u32_le") or std.mem.eql(u8, name, "set_u32_le")) 4 else
+                        if (std.mem.eql(u8, name, "u64_le") or std.mem.eql(u8, name, "set_u64_le")) 8 else return false;
+                    if (c.args[0].node.kind != .local) return false;
+                    const vec = c.args[0].node.kind.local;
+                    const at = c.args[1].node;
+                    var base: ?u32 = null;
+                    var offset: u64 = 0;
+                    switch (at.kind) {
+                        .int => |k| offset = k,
+                        .local => |id| base = id,
+                        .binary => |b| {
+                            if (b.op != .add or b.lhs.kind != .local or b.rhs.kind != .int) return false;
+                            base = b.lhs.kind.local;
+                            offset = b.rhs.kind.int;
+                        },
+                        else => return false,
+                    }
+                    if (offset > std.math.maxInt(i64) - width) return false;
+                    if (w.count != 0 and (vec != w.vec or base != w.base)) return false;
+                    w.vec = vec;
+                    w.base = base;
+                    w.end = @max(w.end, offset + width);
+                    w.count += 1;
+                    return c.args.len == 2 or w.add(g, c.args[2].node);
+                },
+                else => return false,
+            }
+        }
+    };
+
+    fn wordRun(f: *Fun, stmts: []const tir.Stmt) usize {
+        var words: Words = .{};
+        var size: usize = 0;
+        for (stmts) |s| {
+            const n = switch (s) {
+                .expr => |e| e,
+                .let_ => |l| if (l.value.ty.isInt()) l.value else break,
+                .assign => |a| if (size == 0 and a.target.kind == .local and a.target.ty.isInt()) a.value else break,
+                else => break,
+            };
+            var next = words;
+            if (!next.add(f.g, n) or next.count == words.count) break;
+            words = next;
+            size += 1;
+            if (s == .assign) break;
+        }
+        if (words.count < 2) return 0;
+        const base = if (words.base) |id| f.text[id] else "0";
+        f.at = switch (stmts[0]) {
+            .expr => |e| e.span,
+            .let_ => |l| l.value.span,
+            .assign => |a| a.span,
+            else => unreachable,
+        };
+        // Integer bindings must remain visible after both branches.
+        for (stmts[0..size]) |s| if (s == .let_) {
+            f.line("{s} {s};", .{ f.g.cType(f.body.locals[s.let_.local].ty), f.cName(s.let_.local) });
+        };
+        f.line("if (sq_bytes_fit({s}, {s}, ((int64_t){d}))) {{", .{ f.text[words.vec], base, words.end });
+        f.words = .guarded;
+        for (stmts[0..size]) |s| f.statement(s, null);
+        f.words = .fallback;
+        f.line("}} else {{", .{});
+        for (stmts[0..size]) |s| f.statement(s, null);
+        f.line("}}", .{});
+        f.words = .plain;
+        return size;
+    }
+
     // A named list used only by a loop in this block can stream too.
     // Evaluate and own both arguments here, even if the loop is much later.
     fn statements(f: *Fun, block: *const Node) void {
         const g = f.g;
         const stmts = block.kind.block.stmts;
         var streams: std.AutoHashMapUnmanaged(usize, []const u8) = .empty;
+        var until: usize = 0;
         outer: for (stmts, 0..) |s, i| {
+            if (i < until) continue;
+            until = i + f.wordRun(stmts[i..]);
+            if (until > i) continue;
             if (s == .let_) if (g.pieces(s.let_.value)) |next| {
                 const l = s.let_;
                 for (stmts[i + 1 ..], i + 1..) |later, j| {
@@ -1910,7 +2006,7 @@ const Fun = struct {
             .let_ => |l| {
                 const local = f.body.locals[l.local];
                 const name = f.cName(l.local);
-                f.line("{s} {s};", .{ g.cType(local.ty), name });
+                if (f.words == .plain) f.line("{s} {s};", .{ g.cType(local.ty), name });
                 f.line("{{", .{});
                 f.pushFrame();
                 const given = l.value.kind == .local and f.body.given == l.value.kind.local;
@@ -3002,6 +3098,12 @@ const Fun = struct {
             return .{ .code = "0", .ty = .unit, .cheap = true };
         }
         const vals = f.externArgs(args, info.params, moves, false);
+        if ((f.words == .guarded or f.words == .unique) and std.mem.eql(u8, g.s.modules[info.module].name, "std/bytes")) {
+            if (args.len == 2) return f.result(n, g.fmt("sq_bytes_{s}({s}, {s})", .{ info.full_name, vals[0], vals[1] }));
+            const first = f.words == .guarded;
+            f.words = .unique;
+            return f.result(n, g.fmt("sq_bytes_{s}({s}, {s}, {s}, {})", .{ info.full_name, vals[0], vals[1], vals[2], first }));
+        }
         if (g.sliced(n)) |text| if (g.holder(text)) |r| if (!Mutates.check_(args[1].node, r) and !Mutates.check_(args[2].node, r)) {
             // Borrowed from the text, as an element is from its list.
             const to = if (n.open_end) g.fmt("sqx_str_len({s})", .{vals[0]}) else vals[2];
