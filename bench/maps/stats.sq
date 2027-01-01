@@ -1,0 +1,33 @@
+import "std/env"
+
+fn draw(mut seed: i64) -> i64 {
+    seed = seed * 48271 % 2147483647
+    seed
+}
+
+struct Stat { count: i64, sum: i64, most: i64 }
+
+fn Stat.add(mut self: Stat, reading: i64) {
+    self.count += 1
+    self.sum += reading
+    if reading > self.most { self.most = reading }
+}
+
+fn main() !alloc !env !io {
+    let n = env.args()[0].to_i64() ?? 1
+    let seed = 17
+
+    let stats: HashMap(i64, Stat) = HashMap.new()
+    for _ in 0..n {
+        let sensor = draw(mut seed) % 40000
+        let reading = draw(mut seed) % 1000
+        stats.entry(sensor, Stat { count: 0, sum: 0, most: 0 }).add(reading)
+    }
+    let total = 0
+    let peaks = 0
+    for _, stat in stats {
+        total += stat.sum / stat.count
+        peaks += stat.most
+    }
+    print("${stats.len()} ${total} ${peaks}")
+}

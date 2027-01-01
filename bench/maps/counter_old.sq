@@ -1,0 +1,24 @@
+import "std/env"
+
+fn draw(mut seed: i64) -> i64 {
+    seed = seed * 48271 % 2147483647
+    seed
+}
+
+fn main() !alloc !env !io {
+    let n = env.args()[0].to_i64() ?? 1
+    let seed = 17
+    let words: Vec(str) = []
+    for i in 0..50000 { words.push("word${i}") }
+
+    let counts: HashMap(str, i64) = HashMap.new()
+    for _ in 0..n {
+        let word = words[draw(mut seed) % 50000]
+        counts[word] = (counts.get(word) ?? 0) + 1
+    }
+    let most = 0
+    for _, count in counts {
+        if count > most { most = count }
+    }
+    print("${counts.len()} ${most} ${counts["word7"]}")
+}

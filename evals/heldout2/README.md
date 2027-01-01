@@ -32,7 +32,8 @@ carried over, but they do not speak against it.
 
 - **`prefixes` takes 2.7 times as long**, and that is no matter of tuning. Each node of its tree has two links. Rust keeps them inside the node, `[usize; 2]`. Squid has no arrays of fixed size, so
   they are a `Vec` somewhere else in memory, for each node. Without this row the mean is 1.00.
-- **`limiter`** looks up a client in a map and puts it back, so it searches twice, in both languages. Why ours is slower we have not looked into.
+- **`limiter`** takes a client out of a map, changes it and puts it back. Ours looks for the client twice, with `get` and with `clients[id] = bucket`; Rust's `entry(id).or_insert(...)` looks once. (This line said that both search twice. That was wrong, and it is the reason for the row.)
+  Maps have `m.entry(key, start)` since then. A copy of the program written with it takes as long as Rust's: 59.5 ms against 59.7, where the program as it stands took 71.5, sixteen rounds in turns on a busy machine. The program here stays as it was written, and so does its row.
 - Whoever wrote them wrote down what was awkward: no way to change an entry of a map or make it, many conversions between `u8` and `i64`, no array of two, no swap of two variables, and a search
   for where `args` lives and which effect it has (`!proc`, of all things; since the next day it is `!env`).
 

@@ -1,0 +1,21 @@
+import "std/env"
+
+fn draw(mut seed: i64) -> i64 {
+    seed = seed * 48271 % 2147483647
+    seed
+}
+
+fn main() !alloc !env !io {
+    let n = env.args()[0].to_i64() ?? 1
+    let seed = 17
+
+    // Every key is new: the map grows all the way.
+    let counts: HashMap(i64, i64) = HashMap.new()
+    for _ in 0..n {
+        let id = draw(mut seed)
+        counts[id] = (counts.get(id) ?? 0) + id % 10
+    }
+    let sum = 0
+    for _, count in counts { sum += count }
+    print("${counts.len()} ${sum}")
+}

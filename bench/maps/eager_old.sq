@@ -1,0 +1,23 @@
+import "std/env"
+
+fn draw(mut seed: i64) -> i64 {
+    seed = seed * 48271 % 2147483647
+    seed
+}
+
+fn main() !alloc !env !io {
+    let n = env.args()[0].to_i64() ?? 1
+    let seed = 17
+
+    // What a new key starts with has to be made: a list with the key in it. Nearly every key is there already.
+    let seen: HashMap(i64, Vec(i64)) = HashMap.new()
+    for _ in 0..n {
+        let id = draw(mut seed) % 2000
+        let value = draw(mut seed) % 1000
+        if !seen.contains(id) { seen[id] = [id] }
+        seen[id].push(value)
+    }
+    let sum = 0
+    for _, values in seen { sum += values[0] + values[values.len() - 1] }
+    print("${seen.len()} ${sum}")
+}

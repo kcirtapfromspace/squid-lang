@@ -1,0 +1,34 @@
+import "std/env"
+
+fn draw(mut seed: i64) -> i64 {
+    seed = seed * 48271 % 2147483647
+    seed
+}
+
+struct Team { captain: i64 = -1, scores: HashMap(i64, Vec(i64)) = HashMap.new() }
+
+fn main() !alloc !env !io {
+    let n = env.args()[0].to_i64() ?? 1
+    let seed = 17
+
+    let teams: HashMap(i64, Team) = HashMap.new()
+    for _ in 0..n {
+        let team = draw(mut seed) % 300
+        let who = draw(mut seed) % 400
+        let points = draw(mut seed) % 100
+        teams.entry(team, Team {}).scores.entry(who, []).push(points)
+    }
+    let players = 0
+    let best = 0
+    let captains = 0
+    for _, team in teams {
+        captains += team.captain
+        players += team.scores.len()
+        for _, scores in team.scores {
+            let sum = 0
+            for s in scores { sum += s }
+            if sum > best { best = sum }
+        }
+    }
+    print("${teams.len()} ${players} ${captains} ${best}")
+}
