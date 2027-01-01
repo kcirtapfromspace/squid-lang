@@ -10,6 +10,7 @@
 - **What compiled with 0.2.0 compiles with this one**, as it is or after `squidc fix`: 156 programs and 1,402 signatures of the library are checked with every change. `docs/book/15-packages.md` says what is promised from now on and what is not.
   So do 227 tests of the old library, in the new one. `api-diff.txt`, next to the binaries, names the public functions, types and constants that came, went or changed since the last release.
 - **Arithmetic that answers.** `a.checked_add(b)`, `checked_sub`, `checked_mul` and `checked_div` of an `i64` give `.none` where the operator would stop the program. `squidc new` also works in a folder that is there.
+- **`db.write_transaction`** in `std/sqlite` takes the turn to write before it begins, for programs of which several use one file.
 - **The book is in the compiler.** `squidc guide threads` prints the chapter about threads, and `squidc guide` ends with the list of all fifteen.
 - **Tasks that end together.** `task.group(|mut g| ...)` returns when every thread started in it has ended. Once it has its result, by the last line, `return` or `?`, it asks the rest to stop; `group_within(seconds, ...)` also does so
   when time is up. A stopped task sees what it sees when a time limit has passed, so there is nothing new to handle.

@@ -1,0 +1,41 @@
+// The turn to write comes first, and goes back whatever happens.
+import "std/fs"
+import "std/sqlite"
+
+fn turns(dir: str) !db !alloc !panic -> Result(unit, sqlite.DbError) {
+    let one = sqlite.open(dir + "/jobs.db")?
+    let two = sqlite.open(dir + "/jobs.db")?
+    two.script("pragma busy_timeout = 1; create table jobs(taken)")?
+    let taken = one.write_transaction(| | -> Result(i64, sqlite.DbError) {
+        let n: Vec(i64) = one.query("select count(*) from jobs", [])?
+        // Nobody else gets in between, neither with the same call nor with a plain statement.
+        let other: Result(unit, sqlite.DbError) = two.write_transaction(| | panic("it runs"))
+        assert(other.is_err())
+        assert(two.exec("insert into jobs values(9)", []).is_err())
+        one.exec("insert into jobs values(?)", [.int(n[0])])
+    })?
+    assert_eq(taken, 1)
+    let failed: Result(unit, sqlite.DbError) = one.write_transaction(| | {
+        one.script("insert into jobs values(5)")?
+        .err(sqlite.DbError { message: "no", code: 1, sql: "" })
+    })
+    assert_eq(failed.error().unwrap().message, "no")
+    // Inside of another one it is refused, and the outer one goes on.
+    one.transaction(| | -> Result(unit, sqlite.DbError) {
+        let inner: Result(unit, sqlite.DbError) = one.write_transaction(| | .ok)
+        assert(inner.is_err())
+        one.script("insert into jobs values(1)")
+    })?
+    two.write_transaction(| | two.script("insert into jobs values(2)"))?
+    let all: Vec(i64) = one.query("select taken from jobs order by taken", [])?
+    assert_eq(all, [0, 1, 2])
+    .ok
+}
+
+fn main() !io !fs !db !alloc !panic {
+    let dir = fs.temp_dir().unwrap()
+    let result = turns(dir)
+    fs.remove_all(dir).unwrap()
+    if let .err(e) = result { panic(e.show()) }
+    print("fine")
+}

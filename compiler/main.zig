@@ -848,14 +848,20 @@ const App = struct {
         try Io.File.stdout().writeStreamingAll(app.io, text.items);
     }
 
+    /// Also a link that leads nowhere: writing would follow it out of the folder.
+    fn isThere(io: Io, path: []const u8) bool {
+        _ = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch return false;
+        return true;
+    }
+
     fn cmdNew(app: *App) !void {
         const path = app.path orelse fatal("name the project: `squidc new NAME`", .{});
         const name = std.fs.path.basename(path);
         const cwd = Io.Dir.cwd();
-        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) fatal("a project needs a name; the folder may be there: `squidc new NAME`, from outside of it", .{});
+        if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) fatal("a project needs a name; the folder may be there: `squidc new NAME`, from outside of it", .{});
         for ([_][]const u8{ "squid.toml", "src/main.sq" }) |file| {
             const there = try std.fs.path.join(app.a, &.{ path, file });
-            if (cwd.access(app.io, there, .{})) |_| fatal("{s} is already there", .{there}) else |_| {}
+            if (isThere(app.io, there)) fatal("{s} is already there", .{there});
         }
         const src = try std.fs.path.join(app.a, &.{ path, "src" });
         cwd.createDirPath(app.io, src) catch |e| fatal("cannot make {s}: {t}", .{ src, e });
@@ -879,7 +885,7 @@ const App = struct {
         }) |f| {
             // What somebody has put into the folder before stays.
             const file = try std.fs.path.join(app.a, &.{ path, f[0] });
-            if (cwd.access(app.io, file, .{})) |_| continue else |_| {}
+            if (isThere(app.io, file)) continue;
             try cwd.writeFile(app.io, .{ .sub_path = file, .data = f[1] });
         }
         std.debug.print("{s} is ready: `cd {s} && squidc run`\n", .{ name, path });

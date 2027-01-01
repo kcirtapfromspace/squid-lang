@@ -1,0 +1,15 @@
+{
+ "model": "claude-haiku-5-5",
+ "runs": 5,
+ "tasks": "1c8411bef1c935fdf40c5ebff2b5b2b13e11d6fc99273ad75021a0b737b3d90c",
+ "budget in USD": 0.5,
+ "minutes": 30.0,
+ "at once": 5,
+ "squidc": "d5e581208aa454f24e09d458ef40cdbe5ed0137696270b2b25039835153d3c01",
+ "versions": {
+  "squidc": "squidc 0.0.3-dev",
+  "go": "go version go1.27.5 darwin/arm64",
+  "python": "Python 3.15.3",
+  "claude": "2.1.358 (Claude Code)"
+ }
+}

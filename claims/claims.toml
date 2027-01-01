@@ -20,6 +20,7 @@ every = "change"
 since = "2026-12-31"
 on = ["linux", "macos"]
 check = "tests/kept.py"
+except = { "squidc-x86_64-macos.tar.gz" = "GitHub's Intel Mac has no libpq, which a part of the library needs" }
 cases = { linux = 3570, macos = 3570 }
 
 # From here on: said in our documents, and not on the label. `waits` is what is missing.

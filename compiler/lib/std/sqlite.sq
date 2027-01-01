@@ -80,8 +80,8 @@ pub fn Db.query_one<T>(self: Db, sql: str, params: Vec(Param)) !db !alloc -> Res
 pub fn Db.last_id(self: Db) !db -> i64 { _id(self._h) }
 
 /// Holds the connection throughout f. Commits on success and rolls back on error.
-/// May nest. Keep transaction control SQL out of f. Another process can still write until f does so first: where f reads and then
-/// writes what it read, and several processes use the file, begin with `db.script("BEGIN IMMEDIATE")` and end with `COMMIT` instead.
+/// May nest. Keep transaction control SQL out of f. Another connection can still write until f does so first: where f reads and then writes
+/// what follows from it, and others use the file, take `write_transaction`.
 pub fn Db.transaction<T>(self: Db, f: fn() !any -> Result(T, DbError)) !db !alloc -> Result(T, DbError) {
     _lock(self._h)
     defer _unlock(self._h)
@@ -94,6 +94,23 @@ pub fn Db.transaction<T>(self: Db, f: fn() !any -> Result(T, DbError)) !db !allo
     }
     // This fails when SQLite has rolled back by itself, as it does when the disk is full. What counts is why.
     let _ = self.script("ROLLBACK TO squid_tx; RELEASE squid_tx")
+    result
+}
+
+/// Like `transaction`, and it takes the turn to write before f begins: no other connection and no other process writes between what f reads and what
+/// it writes. It waits five seconds at most for that turn. Then, and inside of another transaction, it is an error and f does not run.
+pub fn Db.write_transaction<T>(self: Db, f: fn() !any -> Result(T, DbError)) !db !alloc -> Result(T, DbError) {
+    _lock(self._h)
+    defer _unlock(self._h)
+    self.script("BEGIN IMMEDIATE")?
+    let result = f()
+    if result.is_ok() {
+        if let .err(e) = self.script("COMMIT") {
+            result = .err(e)
+        } else { return result }
+    }
+    // As above, this fails when SQLite has rolled back by itself.
+    let _ = self.script("ROLLBACK")
     result
 }
 

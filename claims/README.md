@@ -44,8 +44,11 @@ we say elsewhere without a check. GitHub signs it together with the files ([atte
     gh attestation verify GUARANTEE.json --repo kcirtapfromspace/squid-lang
     shasum -a 256 squidc-aarch64-macos.tar.gz                                                # and look for it in GUARANTEE.json
 
-A tag makes a draft only after every test, both claims on the packed files themselves, and the proofs (`.github/workflows/release.yml`). `claims.py guarantee` refuses to write the file when a claim did not hold, when it was tried on a compiler that is not among the files,
-when a system is missing, or when a record comes from another commit. The same is done with every change, without signature and proofs, so that it cannot fail on the day of a release.
+A tag makes a draft only after every test, both claims on the packed files themselves, and the proofs (`.github/workflows/release.yml`). `claims.py guarantee` refuses to write the file when a claim did not hold, had too few cases or another sentence; when it was tried on a compiler that is not among the files, or a file was not tried and
+[`claims.toml`](claims.toml) gives no reason for it; when a record comes from another commit or another run; and when a planted fault is missing from a proof or has no answer. Every change makes the same file without the proofs and the signature, and looks whether every fault can still be planted. The proofs themselves take an hour, so they run
+for releases and by hand.
+
+Two things are still done by hand. The day from which a claim counts its age is a line in `claims.toml`; that it goes back when a claim breaks is a rule for us, and nothing counts the days on which nobody looked. And a check that failed and was then repeated leaves both runs on GitHub, but only the last one in the file.
 
 The signature shows where the paper comes from. It does not show that the checks are good, which is what the proof is for, nor that we have told of every break that somebody reported to us. That remains our word.
 

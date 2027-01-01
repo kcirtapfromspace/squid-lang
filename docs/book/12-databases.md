@@ -84,9 +84,9 @@ insert between your `exec` and `last_id`.
 returns `.ok`, and rolls back on `.err`. Because it uses savepoints, transactions may nest without breaking the outer
 one. Leave manual `BEGIN`, `COMMIT` and `ROLLBACK` out of the closure.
 
-SQLite lets the first one that writes go ahead, and that may be another process, after yours has read. Where several processes read something
-and then write what follows from it, such as a queue of jobs, do without `db.transaction`: begin with `db.script("BEGIN IMMEDIATE")?`, which
-waits for its turn to write, and end with `db.script("COMMIT")?`.
+Inside of `db.transaction`, another process can still write until the closure does so first. Where several processes read something and then write
+what follows from it, such as a queue of jobs, take `db.write_transaction`. It waits for the turn to write before the closure begins, for five
+seconds at most, and then gives an error without running it. It cannot stand inside of another transaction.
 
 ```squid
 import "std/sqlite"
