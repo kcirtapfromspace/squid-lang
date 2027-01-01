@@ -21744,3 +21744,11 @@ On Apple M5 Max five alternating pairs with SQUID_NATIVE=only gave 90.6% fewer r
 A direct local alias of a string or numeric vector can release its count after its last complete statement. Count uses by local ID, including assignment targets, captures, both branches, loop bodies and invariants. Leave a deferred read or a use in the block result to normal cleanup. A nested block runs its own defers before returning. Keep the drop on the frame while emitting the last statement so an early exit still cleans up. On fallthrough emit the drop once and remove it from the frame. Wait until grouped byte statements finish and keep debugger locals intact.
 
 Compared emitted C with 7ba10f4. The table and text examples move one drop ahead of the write. The live snapshot emits identical C and still copies 3,932,160,000 bytes. The other two examples each avoid 30,000 copies. The profiler counts each buffer at these sizes. See bench/cow/run.py and tests/run/cow_last.sq. Searching the remaining statements per alias can cost quadratic time in large blocks. Independent review remains for integration.
+
+## squid-r2-incremental · 2027-01-01
+
+### Codex design and checks
+
+Changing the guide error message in self rebuilt twelve program objects. Its small function lived in the common header, so every part depended on the text of the message. Keep the prototypes there. Give each release part the inline function instances it reaches, including those called by other small functions. Scan the generated names literally, even in comments and strings, except for the final table of trace names. Follow shared helper references in every part. Keep the existing keys over the actual C bytes and leave development and profile builds alone.
+
+The guide edit now rebuilds one program object, a change to fatal rebuilds five, and a change to the layout of Pos still rebuilds twelve. tests/incremental.py compares the ordered object keys and bytes and the program's behavior with a clean build. It also covers recursive helpers, changes to flags and compiler, failed compiles and links and competing builders. bench/incremental.py times through linking. Independent review and regeneration of the two native version stamps remain for integration.
