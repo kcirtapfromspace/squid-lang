@@ -291,7 +291,8 @@ def main():
         groups = Path(tmp, "groups.sq")
         groups.write_text(GROUPS)
         for flag in ["--sanitize", "--sanitize=thread"]:
-            subprocess.run([SQUIDC, "run", flag, groups], check=True, timeout=30)
+            subprocess.run([SQUIDC, "build", flag, groups, "-o", groups.with_suffix(".out")], check=True)
+            subprocess.run([groups.with_suffix(".out")], check=True, timeout=30)
         held_by(tmp, MANY, "2999\n", 15, "3,000 tasks that have ended")
         held_by(tmp, GROWING, "81066720\n", 8, "48 threads whose texts have grown and gone")
         for name, body in [("shared", SHARED), ("channel", CHANNEL), ("detached", DETACHED), ("stack", None)]:

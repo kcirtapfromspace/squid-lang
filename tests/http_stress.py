@@ -440,8 +440,8 @@ def benchmark(port):
         assert rate >= 40000
 
 
-def build(source, binary):
-    subprocess.run([SQUIDC, "build", *EXTRA, source, "-o", binary], cwd=ROOT, check=True)
+def build(source, binary, *flags):
+    subprocess.run([SQUIDC, "build", *EXTRA, *flags, source, "-o", binary], cwd=ROOT, check=True)
 
 
 def slow(tmp):
@@ -729,7 +729,8 @@ def reuse(tmp):
     source.write_text(REUSE.replace("http.get(url).unwrap()", "assert(http.get(url).is_ok())"))
     with Server(("127.0.0.1", 0), Handler) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        subprocess.run([SQUIDC, "run", source, "--", f"http://127.0.0.1:{server.server_port}/"], check=True, timeout=30)
+        build(source, Path(tmp, "reuse"))
+        subprocess.run([Path(tmp, "reuse"), f"http://127.0.0.1:{server.server_port}/"], check=True, timeout=30)
         server.shutdown()
     assert server.seen == 1, f"40 requests opened {server.seen} connections"
 
@@ -741,7 +742,9 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         clients = Path(tmp, "group_clients.sq")
         clients.write_text(GROUP_CLIENTS)
-        subprocess.run([SQUIDC, "run", *SAN, clients], check=True, timeout=30)
+        # Built apart: how long the C compiler takes on a slow machine is not the question.
+        build(clients, Path(tmp, "group_clients"), *SAN)
+        subprocess.run([Path(tmp, "group_clients")], check=True, timeout=30)
         reuse(tmp)
         streams(tmp)
         programs(tmp)
