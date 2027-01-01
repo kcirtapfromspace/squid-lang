@@ -60,9 +60,13 @@ pub struct Adt {
     fields: Vec(Field) = []
     variants: Vec(Variant) = []
     methods: HashMap(str, i64) = HashMap.new()
-    /// Its defaults were checked by themselves, or that is going on.
+    /// Its defaults were checked by themselves, or that is going on: round number so and so of all, from 1.
     looked_at: bool = false
+    round: i64 = 0
 }
+
+/// A default that a struct literal needed before its turn, and the round of its struct.
+pub struct Needed { at: i64, round: i64 }
 
 pub fn Adt.variant(self, name: str) -> Option(i64) {
     for i, v in self.variants { if v.name == name { return .some(i) } }
@@ -158,7 +162,8 @@ pub struct Sema {
     /// Defaults that were checked by themselves, or where that is going on; and of those the ones that a struct
     /// literal needed before their turn, in that order. See `needed` in the checker.
     alone: HashSet(i64) = HashSet.new()
-    needed: Vec(i64) = []
+    needed: Vec(Needed) = []
+    rounds: i64 = 0
     /// Key types written down, looked at once every type is known.
     keys: Vec(Key) = []
     /// Where types stand that may have an array in them, for `check_sizes`.

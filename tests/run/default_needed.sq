@@ -17,6 +17,35 @@ struct Slots < T > {
     c: i64 = K2 + 2
 }
 
+// A hole that is older than all this, kept on purpose until somebody decides to close it: a generic struct that is
+// first made inside a closure which is read twice, in a generic function, loses the messages of its defaults with
+// those of the first reading. `n += x` in `b` is a mistake for most `T`, and nobody says so. A default that was
+// needed early in there must not be the one exception: whether it was said would depend on who else makes the struct.
+struct Unsaid<T> {
+    first: T
+    a: i64 = {
+        let s = Unsaid { first: 1, a: 0, c: 0 }
+        s.b
+    }
+    b: i64 = {
+        let v: Vec(T) = []
+        let n = 0
+        for x in v { n += x }
+        n
+    }
+    c: i64 = 3
+}
+
+fn helper<T>(x: T) -> i64 {
+    let f = |n: i64| {
+        if n > 3 { return 0 }
+        let s = Unsaid { first: n, a: 0, b: 0 }
+        s.c
+    }
+    let _ = x
+    f(1)
+}
+
 trait Bump {
     fn bump(mut self) !alloc -> i64
 }
@@ -36,6 +65,8 @@ fn work<T: Bump>(d: T, mut ms: Vec(HashMap(i64, T))) !alloc -> i64 {
 fn main() !io !alloc {
     let s = Slots { first: "x" }
     print("${s.a} ${s.b} ${s.c} ${K1} ${K2}")
+    let u = Unsaid { first: 7, a: 1, c: 2 }
+    print("${helper(1)} ${u.b}")
     let one: HashMap(i64, Vec(i64)) = HashMap.new()
     let ms: Vec(HashMap(i64, Vec(i64))) = []
     for _ in 0..24 { ms.push(one) }

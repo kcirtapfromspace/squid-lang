@@ -65,8 +65,9 @@ pub const Adt = struct {
     fields: []const Field = &.{},
     variants: []const Variant = &.{},
     methods: std.StringArrayHashMapUnmanaged(u32) = .empty,
-    /// Its defaults were checked by themselves, or that is going on.
+    /// Its defaults were checked by themselves, or that is going on: round number so and so of all, from 1.
     looked_at: bool = false,
+    round: u32 = 0,
 
     pub fn variant(a: *const Adt, name: []const u8) ?u32 {
         for (a.variants, 0..) |v, i| if (std.mem.eql(u8, v.name, name)) return @intCast(i);
@@ -149,7 +150,8 @@ pub const Sema = struct {
     /// Defaults that were checked by themselves, or where that is going on; and of those the ones that a struct
     /// literal needed before their turn, in that order. See `needed` in the checker.
     alone: std.AutoHashMapUnmanaged(*const ast.Expr, void) = .empty,
-    needed: std.ArrayList(*const ast.Expr) = .empty,
+    needed: std.ArrayList(struct { default: *const ast.Expr, round: u32 }) = .empty,
+    rounds: u32 = 0,
     keys: std.ArrayList(struct { ty: Type, span: Span }) = .empty,
     /// Where types stand that may have an array in them, for `checkSizes`.
     wide: std.ArrayList(struct { ty: Type, span: Span }) = .empty,

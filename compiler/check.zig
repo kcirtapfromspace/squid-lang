@@ -117,6 +117,8 @@ fn defaults(s: *Sema, id: u32) void {
     const a = s.adts.items[id];
     if (a.looked_at) return;
     s.adts.items[id].looked_at = true;
+    s.rounds += 1;
+    s.adts.items[id].round = s.rounds;
     const args = s.ownArgs(a.type_params);
     for (a.fields) |f| if (f.default) |e| alone(s, &a, f, e, args);
 }
@@ -128,7 +130,7 @@ fn needed(s: *Sema, id: u32, field: usize) void {
     const a = s.adts.items[id];
     const f = a.fields[field];
     if (s.alone.contains(f.default.?)) return;
-    s.needed.append(s.arena, f.default.?) catch @panic("out of memory");
+    s.needed.append(s.arena, .{ .default = f.default.?, .round = a.round }) catch @panic("out of memory");
     alone(s, &a, f, f.default.?, s.ownArgs(a.type_params));
 }
 
@@ -1947,7 +1949,7 @@ const Ctx = struct {
         if (wf) |f| if (f.params.len != l.params.len) return c.fail("TYP_ARITY", span, "this closure should take {d} parameter{s}: {s}", .{ f.params.len, if (f.params.len == 1) "" else "s", s.show(want) });
         var ret: Type = if (l.ret) |t| c.resolve(t) else if (wf) |f| f.ret else .hole;
         const loose = ret != .hole and s.types.mentions(ret, .hole);
-        const before = .{ s.diags.list.items.len, s.diags.errors, s.needed.items.len };
+        const before = .{ s.diags.list.items.len, s.diags.errors, s.needed.items.len, s.rounds };
         var in: Ctx = .{ .s = s, .module = c.module, .ret = ret, .tparams = c.tparams, .targs = c.targs, .self_type = c.self_type, .generic = c.generic, .parent = c };
         in.push();
         const params = c.list(types.FnParam, l.params.len);
@@ -1976,8 +1978,13 @@ const Ctx = struct {
             if ((ret == .hole or !s.types.mentions(full, .hole)) and !s.types.mentions(full, .err) and full != .never) {
                 s.diags.list.shrinkRetainingCapacity(before[0]);
                 s.diags.errors = before[1];
-                // A default that was needed in there was read by itself, and its messages went with the rest.
-                while (s.needed.items.len > before[2]) _ = s.alone.remove(s.needed.pop().?);
+                // A default that was needed in there was read by itself, and its messages went with the rest. The
+                // round of its struct would have said them later, so it is read once more. Not if that round began
+                // in here too: then it has lost the messages of all its defaults, as it always did.
+                while (s.needed.items.len > before[2]) {
+                    const early = s.needed.pop().?;
+                    if (early.round <= before[3]) _ = s.alone.remove(early.default);
+                }
                 return c.lambda(l, s.types.get(.{ .fn_ = .{ .params = params, .effects = if (wf) |f| f.effects else types.any_effect, .ret = full } }), span);
             }
         }

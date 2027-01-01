@@ -162,6 +162,8 @@ fn defaults(mut s: sema.Sema, id: i64) !alloc !panic {
     let a = s.adts[id]
     if a.looked_at { return }
     s.adts[id].looked_at = true
+    s.rounds += 1
+    s.adts[id].round = s.rounds
     let args = s.own_args(a.type_params)
     for f in a.fields { if let .some(e) = f.default { alone(mut s, a, f, e, args) } }
 }
@@ -174,7 +176,7 @@ fn needed(mut s: sema.Sema, id: i64, field: i64) !alloc !panic {
     let f = a.fields[field]
     let .some(e) = f.default else { return }
     if s.alone.contains(sema.spot(e.span)) { return }
-    s.needed.push(sema.spot(e.span))
+    s.needed.push(sema.Needed { at: sema.spot(e.span), round: a.round })
     alone(mut s, a, f, e, s.own_args(a.type_params))
 }
 
@@ -2011,6 +2013,7 @@ fn Ctx.lambda(mut self, l: tree.Lambda, want: i64, span: tree.Span) !alloc !pani
     let had = self.s.diags.list.len()
     let errors = self.s.diags.errors
     let were_needed = self.s.needed.len()
+    let rounds = self.s.rounds
     self.outer.push(self.f)
     self.f = Frame { ret }
     self.push()
@@ -2043,8 +2046,10 @@ fn Ctx.lambda(mut self, l: tree.Lambda, want: i64, span: tree.Span) !alloc !pani
         let full = if body.ty == NEVER || body.ty == ERR { f.ret } else { self.merged(body.ty, f.ret) }
         if (ret == HOLE || !self.s.types.mentions(full, .hole)) && !self.s.types.mentions(full, .err) && full != NEVER {
             self.s.diags.rewind(had, errors)
-            // A default that was needed in there was read by itself, and its messages went with the rest.
-            while self.s.needed.len() > were_needed { if let .some(e) = self.s.needed.pop() { self.s.alone.remove(e) } }
+            // A default that was needed in there was read by itself, and its messages went with the rest. The
+            // round of its struct would have said them later, so it is read once more. Not if that round began
+            // in here too: then it has lost the messages of all its defaults, as it always did.
+            while self.s.needed.len() > were_needed { if let .some(early) = self.s.needed.pop() && early.round <= rounds { self.s.alone.remove(early.at) } }
             let effects = if let .some(g) = asked { g.effects } else { types.ANY }
             return self.lambda(l, self.s.types.get(.func(types.FnKind { params, effects, ret: full })), span)
         }
