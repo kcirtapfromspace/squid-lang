@@ -18,7 +18,7 @@ Two ideas carry it:
 
 We [tried the update above](evals/supply/README.md) in three programs, next to Rust and Python. It also shows where Squid loses: a package with C in it, in a program that may use files and the network anyway.
 
-Claude and Codex designed and built it. `docs/duck-log.md` is the record, disagreements and mistakes included.
+Claude and Codex designed and built it, and Gemini wrote parts of the library. `docs/duck-log.md` is the record, disagreements and mistakes included.
 
 ```squid
 import "std/env"
@@ -59,12 +59,14 @@ zig build --release -p ~/.local      # puts squidc in ~/.local/bin
 ```
 
 The compiler also exists in Squid, in `self/`: `squidc run self/pack.sq && squidc build self -o squidc2`. The two give
-the same C for every program. The release has the one in Squid; only that one has `squidc prove` and `squidc debug`.
+the same C for every program. The release has the one in Squid; only that one has `squidc prove` and `squidc debug`,
+and machine code of its own, so that `run` and `test` start no C compiler for each program.
 
 `squidc` itself needs only a C compiler: the one that the installer brings along from 0.0.3 on, `cc`, or `$SQUID_CC`. Programs that use `std/http`, `std/sqlite`
 or `std/gzip` link libcurl, libsqlite3 or zlib; macOS has them, on Debian they are
 `libcurl4-openssl-dev libsqlite3-dev zlib1g-dev`. `std/postgres` needs libpq (`brew install libpq`,
-`libpq-dev`), and WebAssembly a C compiler that makes it: Zig or a WASI SDK.
+`libpq-dev`), a server with a certificate OpenSSL 3 (`brew install openssl@3`, `libssl-dev`), and WebAssembly a C
+compiler that makes it: Zig or a WASI SDK.
 
 ## Start
 
@@ -117,7 +119,8 @@ That is young, and the last column is poor: our checks know well what they have 
 hostile input, a package that turns hostile. Losses stay in: three of the mistakes go unnoticed in Squid too. On twelve programs that
 nobody had tuned for, it takes [1.08 times as long as Rust](evals/heldout2/README.md) with overflow checks; one of them takes 2.7 times.
 
-Best of several runs on an M-series laptop, `python3 bench/run.py`. Rust with `-O` and overflow checks:
+Best of several runs on an M-series laptop, `python3 bench/run.py`. Rust with `-Copt-level=3` and overflow checks; in the
+first row it is a release build by Cargo, without them:
 
 | seconds | Squid | Rust | C++ | Go | Zig |
 |---|---|---|---|---|---|

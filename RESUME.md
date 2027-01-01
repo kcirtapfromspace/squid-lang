@@ -13,8 +13,8 @@ same black-box tests. `docs/measurements.md` has the numbers, `docs/neighbours.m
 languages and what it does not do.
 
 There are two compilers. `compiler/` is in Zig: it needs nothing but Zig and is the referee. `self/` is in Squid: it compiles
-itself, has `prove`, and is what `tools/release.sh` packs. A change of the language is made in both, and
-`python3 tests/self.py compare` says whether they still agree to the byte.
+itself, alone has `prove`, `debug` and machine code of its own for `run` and `test`, and is what `tools/release.sh` packs.
+A change of the language is made in both, and `python3 tests/self.py compare` says whether they still agree to the byte.
 
 ## Read order
 
@@ -27,9 +27,11 @@ itself, has `prove`, and is what `tools/release.sh` packs. A change of the langu
 ## Working on it
 
 ```sh
-zig build && zig build test && python3 tests/all.py     # 90 seconds; nothing is done before this passes
+zig build && zig build test && python3 tests/all.py     # some minutes; nothing is done before this passes
 python3 tests/self.py all                               # after any change to a compiler: both give the same
 python3 tests/fuzz.py 3000 1                            # after any change to codegen.zig or squid.c
+python3 tools/native_symbols.py && python3 tools/native_protos.py   # after any change to the runtime's functions,
+python3 tests/native.py && python3 tests/native_machine.py          # for the machine code of our own
 python3 tests/flow.py 3000 1                            # the same, about control flow
 python3 tests/prove_fuzz.py 3000 1                      # after any change to the prover: "proved" must be true
 python3 tests/docs.py --write                           # puts what programs print into the guide; read the difference
@@ -48,12 +50,13 @@ python3 bench/run.py                                    # after any change meant
 
 ## Next
 
-- Before a release: set `version` in `compiler/main.zig` and `self/src/main.sq`, push a tag of the same name
+- Before a release: set `version` in `compiler/main.zig`, `self/src/main.sq` and `self/squid.toml`, push a tag of the same name
   (`v0.0.3`; one step for each release, see `docs/book/15-packages.md`), after CI is green on that commit. `.github/workflows/release.yml` then makes a draft with binaries from `tools/release.sh`.
   Look at the draft, try `SQUID_VERSION=… tools/install.sh`, publish it with `gh release edit TAG --draft=false --latest`, run `tools/keep.py TAG`, then set the version to the next one with `-dev`. The site gives out `tools/install.sh`.
 - `ROADMAP.md` says what comes next and why. A program is held to its `main` by `runtime/confine.c`; after a change there run `tests/confine.py` on macOS, on Linux
   with glibc, with musl, and once without Landlock (a seccomp profile that refuses `landlock_*`).
 - The site shows `docs/`, and its build stops at a link that leads nowhere: after a change there, run `zig-out/bin/squidc run site -- build` before you push.
-- Still missing: HTTP/2, structured concurrency with cancellation, vector instructions.
+- Still missing: vector instructions in the language. The runtime has them in one place, written by hand: the search
+  of `std/regex`.
 - WebAssembly has no threads and no network. WASI preview 2 would bring the network.
 - Packages: `squidc add` takes a path or a git tag. There is no registry, on purpose, until there are packages.

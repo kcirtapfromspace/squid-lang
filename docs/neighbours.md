@@ -39,7 +39,8 @@ Claude, which made a good part of Squid, comes from the company that made Rattle
 - **Windows.** Squid makes programs for macOS and Linux, and WebAssembly.
 - **Proofs of everything.** `squidc prove` shows that an index is in range or that a contract holds, one function at a
   time. It has no "for all" and no "there is", and it says nothing about the machine code. Rattle and SPARK go further.
-- **Control over memory.** Counting references costs time, and you cannot choose where a value lives. For the last
-  bit of speed take Rust, Zig or C.
-- **Cancelling.** There are threads, locks and channels, but no tree of tasks that ends together.
+- **Control over memory.** Counting references costs time. An array of fixed size lies in the value that has it;
+  beyond that you cannot choose where a value lives. For the last bit of speed take Rust, Zig or C.
+- **Stopping by force.** `task.group` ends its threads together, but it asks them: a thread stops where it waits
+  or where it looks, and not in the middle of a long calculation or of a call into C. There is no async.
 - **Years.** The first version is from 2026, and few people have used it.

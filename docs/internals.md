@@ -422,6 +422,7 @@ becomes a JavaScript error and ends the instance, because its memory may be half
 | `wasm.py` | the programs of `tests/run` print the same under WebAssembly, and `pub fn`s called from Node; skipped without a compiler for it and Node |
 | `postgres.py` | `std/postgres` against a real server that it starts, and against a false one that breaks off or falls silent; skipped without PostgreSQL |
 | `ws.py` | `std/ws` against a client and a server written in Python from the RFC, frame by frame |
+| `scripts.py` | the Python scripts of the project read no name that nothing binds, such as a module that was never imported |
 
 Programs are built with the address and undefined-behaviour sanitizers, and a count of blocks never freed.
 `squidc test --sanitize PATH` and `squidc run --sanitize FILE` do the same for one file.
