@@ -1,0 +1,165 @@
+import "std/env"
+
+struct Rng {
+    state: u64
+}
+
+fn Rng.next_u64(mut self: Rng) -> u64 {
+    self.state = self.state.wrapping_add(0x9e3779b97f4a7c15)
+    let z = self.state
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb)
+    z ^ (z >> 31)
+}
+
+fn Rng.next_range(mut self: Rng, bound: i64) -> i64 {
+    (self.next_u64() % bound.to_u64()).to_i64()
+}
+
+struct Interval {
+    start: i64
+    end: i64
+    demand: i64
+}
+
+struct Span {
+    start: i64
+    end: i64
+}
+
+struct Event {
+    pos: i64
+    delta: i64
+}
+
+fn query_merged(merged: Vec(Span), q: i64) -> i64 {
+    let lo = 0
+    let hi = merged.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if merged[mid].start <= q {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo > 0 {
+        let s = merged[lo - 1]
+        if q < s.end {
+            return s.end - s.start
+        }
+    }
+    0
+}
+
+fn parse_size(default_val: i64) !alloc !env -> i64 {
+    match env.args().first() {
+        .some(s) => s.to_i64() ?? default_val
+        .none => default_val
+    }
+}
+
+fn main() !alloc !env !io {
+    let n = parse_size(150000)
+    if n < 1 {
+        n = 1
+    }
+    let horizon = n * 60
+    let rng = Rng { state: 0xa0761d6478bd642f ^ n.to_u64() }
+
+    let intervals: Vec(Interval) = []
+    intervals.reserve(n)
+    let events: Vec(Event) = []
+    events.reserve(n * 2)
+
+    for _ in 0..n {
+        let start = rng.next_range(horizon)
+        let dur = if rng.next_range(20) < 3 {
+            25 + rng.next_range(96)
+        } else {
+            1 + rng.next_range(25)
+        }
+        let end = start + dur
+        let demand = 1 + rng.next_range(200)
+        intervals.push(Interval { start, end, demand })
+        events.push(Event { pos: start, delta: demand })
+        events.push(Event { pos: end, delta: -demand })
+    }
+
+    intervals.sort_by(|a, b| a.start < b.start || (a.start == b.start && a.end < b.end))
+
+    let merged: Vec(Span) = []
+    merged.reserve(n / 2 + 1)
+    let cur_start = intervals[0].start
+    let cur_end = intervals[0].end
+    let span_demand = intervals[0].demand
+    let max_span_demand = span_demand
+    for i in 1..n {
+        let iv = intervals[i]
+        if iv.start <= cur_end {
+            if iv.end > cur_end {
+                cur_end = iv.end
+            }
+            span_demand += iv.demand
+        } else {
+            merged.push(Span { start: cur_start, end: cur_end })
+            if span_demand > max_span_demand {
+                max_span_demand = span_demand
+            }
+            cur_start = iv.start
+            cur_end = iv.end
+            span_demand = iv.demand
+        }
+    }
+    if span_demand > max_span_demand {
+        max_span_demand = span_demand
+    }
+    merged.push(Span { start: cur_start, end: cur_end })
+
+    let covered = 0
+    let max_span = 0
+    for s in merged {
+        let len = s.end - s.start
+        covered += len
+        if len > max_span {
+            max_span = len
+        }
+    }
+
+    events.sort_by(|a, b| a.pos < b.pos || (a.pos == b.pos && a.delta < b.delta))
+
+    let cur_bw = 0
+    let peak_bw = 0
+    let peak_transitions = 0
+    let prev_pos = events[0].pos
+    let integral: u64 = 0
+    let ev_len = events.len()
+
+    for i in 0..ev_len {
+        let ev = events[i]
+        if ev.pos > prev_pos {
+            let dt = (ev.pos - prev_pos).to_u64()
+            integral = integral.wrapping_add(dt.wrapping_mul(cur_bw.to_u64()))
+            prev_pos = ev.pos
+        }
+        cur_bw += ev.delta
+        let at_group_end = i + 1 == ev_len || events[i + 1].pos != ev.pos
+        if at_group_end && cur_bw > peak_bw {
+            peak_bw = cur_bw
+            peak_transitions += 1
+        }
+    }
+
+    let hits = 0
+    let hash: u64 = 0xcbf29ce484222325
+    for _ in 0..n {
+        let q = rng.next_range(horizon + 400)
+        let span_len = query_merged(merged, q)
+        if span_len > 0 {
+            hits += 1
+            hash = (hash ^ span_len.to_u64()).wrapping_mul(0x100000001b3)
+        }
+    }
+
+    print("interval_sweep n=${n} merged=${merged.len()} covered=${covered} max_span=${max_span} max_demand=${max_span_demand} peak=${peak_bw} transitions=${peak_transitions} hits=${hits} integral=${integral} hash=${hash}")
+}

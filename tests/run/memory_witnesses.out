@@ -3,3 +3,9 @@ first_heap_allocated_string_value:done
 original_heap_allocated_string_subject
 item_one_heap_string
 true false different_heap_allocated_key_value
+slice_payload
+wrapped_heap_error_message
+[10, 20, 30]
+150 [100, 101, 102]
+true true
+456789abcdefABCDEFGHIJKLMNOP

@@ -1,22 +1,57 @@
+enum WrapErr { text(str), nums(Vec(i64)) }
+
 fn mutate_vec(mut xs: Vec(str), keep: str) !alloc -> str {
     xs.clear()
     for i in 0..32 { xs.push("overwrite_${i}_long_heap_string") }
     keep
 }
 
-fn replace_opt(mut o: Option(str)) -> bool {
-    o = .some("replaced_with_fresh_heap_allocated_string")
-    true
+fn mutate_str(mut s: str, sub: str) !alloc -> str {
+    s = ""
+    let clobber: Vec(str) = []
+    for i in 0..32 { clobber.push("clobber_${i}_long_heap_string") }
+    sub
+}
+
+fn replace_opt(mut o: Option(str)) !alloc -> bool {
+    o = .some("replaced_with_" + "fresh_heap_allocated_string")
+    let clobber: Vec(str) = []
+    for i in 0..16 { clobber.push("clobber_opt_${i}_long_heap_string") }
+    clobber.len() == 16
+}
+
+fn fail_str() !alloc -> Result(i64, str) { .err("wrapped_" + "heap_error_message") }
+fn fail_nums() !alloc -> Result(i64, Vec(i64)) { .err([10, 20, 30]) }
+fn wrap_str() !alloc -> Result(i64, WrapErr) { .ok(fail_str()?) }
+fn wrap_nums() !alloc -> Result(i64, WrapErr) {
+    let r = fail_nums()
+    .ok(r?)
+}
+
+fn dirty_stack(seed: i64) -> i64 {
+    let a: [i64; 32] = [seed; 32]
+    let sum = 0
+    for i in 0..32 {
+        a[i] = seed ^ i
+        sum = sum ^ a[i]
+    }
+    sum ^ a[0]
+}
+
+fn partial_array(ok: bool) !alloc -> Option([Vec(i64); 3]) {
+    let opt: Option(Vec(i64)) = if ok { .some([9]) } else { .none }
+    let arr: [Vec(i64); 3] = [[1, 2], opt?, [3, 4]]
+    .some(arr)
 }
 
 fn main() !alloc !io {
     // Witness 1: mut argument through a function value must steady earlier reads of the same variable.
-    let xs = ["alpha_heap_allocated_string_value", "beta_heap_allocated_string_value"]
+    let xs = ["alpha_" + "heap_allocated_string_value", "beta_" + "heap_allocated_string_value"]
     let f: fn(mut Vec(str), str) !alloc -> str = mutate_vec
     let got = f(mut xs, xs[0])
     print(got)
 
-    let ys = ["first_heap_allocated_string_value", "second_heap_allocated_string_value"]
+    let ys = ["first_" + "heap_allocated_string_value", "second_" + "heap_allocated_string_value"]
     let g: fn(mut Vec(str)) !alloc -> str = |mut v| {
         v.clear()
         for i in 0..32 { v.push("clobber_${i}_long_heap_string") }
@@ -25,11 +60,11 @@ fn main() !alloc !io {
     print("${ys[0]}:${g(mut ys)}")
 
     // Witness 2: if-let subject mutated in a later condition (not in the body) must be copied.
-    let o: Option(str) = .some("original_heap_allocated_string_subject")
+    let o: Option(str) = .some("original_" + "heap_allocated_string_subject")
     if let .some(s) = o && replace_opt(mut o) {
         print(s)
     }
-    let o2: Option(Vec(str)) = .some(["item_one_heap_string", "item_two_heap_string"])
+    let o2: Option(Vec(str)) = .some(["item_one_" + "heap_string", "item_two_" + "heap_string"])
     if let .some(vs) = o2 && {
         o2 = .none
         true
@@ -38,11 +73,46 @@ fn main() !alloc !io {
     }
 
     // Witness 3: map key evaluated before RHS mutates the key variable.
-    let k = "key_allocated_on_heap_for_map_test"
+    let k = "key_allocated_" + "on_heap_for_map_test"
     let m: HashMap(str, str) = HashMap.new()
     m[k] = {
-        k = "different_heap_allocated_key_value"
+        k = "different_" + "heap_allocated_key_value"
         "val"
     }
     print("${m.contains("key_allocated_on_heap_for_map_test")} ${m.contains("different_heap_allocated_key_value")} ${k}")
+
+    // Witness 4: string slice passed alongside mut arg of the same string.
+    let s = "prefix_" + "slice_payload_heap_string"
+    print(mutate_str(mut s, s[7..20]))
+
+    // Witness 5: `?` wrapping a managed error into a variant of the function's own error enum.
+    match wrap_str() {
+        .err(.text(msg)) => print(msg)
+        _ => print("bad")
+    }
+    match wrap_nums() {
+        .err(.nums(ns)) => print("${ns}")
+        _ => print("bad")
+    }
+
+    // Witness 6: loop writing a list by index while a closure in the loop captures that list.
+    let nums = [10, 20, 30]
+    let snap: fn() -> i64 = || 0
+    for i in 0..nums.len() {
+        nums[i] = i + 100
+        if i == 0 { snap = || nums[0] + nums[1] + nums[2] }
+    }
+    print("${snap()} ${nums}")
+
+    // Witness 7: managed-element array literal unwinding mid-initialization via `?`.
+    let d = dirty_stack(6148914691236517205)
+    let w7_none = partial_array(false).is_none()
+    let w7_some = partial_array(true).is_some()
+    if d != 0 { print("${w7_none} ${w7_some}") }
+
+    // Witness 8: sliced string growing in place checks remaining capacity from slice offset.
+    let grown = "0123456789abcdef" + "0123456789abcdef"
+    grown = grown[20..]
+    grown += "ABCDEFGHIJKLMNOP"
+    print(grown)
 }

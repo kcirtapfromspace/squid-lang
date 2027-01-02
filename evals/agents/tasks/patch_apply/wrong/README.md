@@ -1,0 +1,5 @@
+- `1.py` Writes each patched file immediately instead of atomically rolling back when a later file fails.
+- `2.py` Normalizes CRLF target files to LF when writing back.
+- `3.py` Searches negative hunk offsets before positive offsets (`-k` before `+k`).
+- `4.py` Ignores `\ No newline at end of file` mismatch against the original file.
+- `5.py` Follows symlinks instead of rejecting symlink targets and symlinked parent directories.

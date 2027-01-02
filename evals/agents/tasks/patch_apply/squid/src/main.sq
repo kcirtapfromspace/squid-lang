@@ -1,0 +1,364 @@
+import "std/env"
+import "std/fs"
+import "std/io"
+
+const NO_NL = "\\ No newline at end of file"
+
+struct Hunk {
+    old_start: i64
+    old_count: i64
+    new_start: i64
+    new_count: i64
+    old_lines: Vec(str)
+    new_lines: Vec(str)
+    added: i64
+    removed: i64
+    old_no_nl: bool
+    new_no_nl: bool
+}
+
+struct FilePatch {
+    op: str
+    path: str
+    bad_path: bool
+    hunks: Vec(Hunk)
+}
+
+struct PlanItem {
+    op: str
+    path: str
+    full: str
+    out_bytes: Vec(u8)
+    nhunks: i64
+    added: i64
+    removed: i64
+}
+
+fn is_ascii_digits(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+fn parse_uint(s: str) -> Option(i64) {
+    if !is_ascii_digits(s) { return .none }
+    let v = s.to_i64()?
+    if v < 0 || v > 10000000 { return .none }
+    .some(v)
+}
+
+fn valid_rel_path(p: str) !alloc -> bool {
+    if p.len() == 0 || p.starts_with("/") || p.ends_with("/") || p.contains("//") || p.contains("\\") { return false }
+    for part in p.split("/") {
+        if part.len() == 0 || part == "." || part == ".." { return false }
+    }
+    true
+}
+
+fn parse_range(tok: str, prefix: str) -> Option([i64; 2]) {
+    if !tok.starts_with(prefix) { return .none }
+    let body = tok[1..]
+    match body.find(",") {
+        .some(pos) => {
+            let a = parse_uint(body[..pos])?
+            let b = parse_uint(body[pos + 1..])?
+            .some([a, b])
+        }
+        .none => {
+            let a = parse_uint(body)?
+            .some([a, 1])
+        }
+    }
+}
+
+fn parse_hunk_header(line: str) !alloc -> Option([i64; 4]) {
+    if !line.starts_with("@@ ") { return .none }
+    let rest = line[3..]
+    let .some(end_pos) = rest.find(" @@") else { return .none }
+    let after = rest[end_pos + 3..]
+    if after.len() > 0 && !after.starts_with(" ") { return .none }
+    let mid = rest[..end_pos]
+    let parts = mid.split(" ")
+    if parts.len() != 2 { return .none }
+    let r1 = parse_range(parts[0], "-")?
+    let r2 = parse_range(parts[1], "+")?
+    .some([r1[0], r1[1], r2[0], r2[1]])
+}
+
+fn parse_patch(text: str) !alloc -> Result(Vec(FilePatch), str) {
+    if text.len() == 0 || text.contains("\r") { return .err("SYNTAX") }
+    let body = if text.ends_with("\n") { text[..text.len() - 1] } else { text }
+    let lines = body.split("\n")
+    let i = 0
+    let n = lines.len()
+    let files: Vec(FilePatch) = []
+    while i < n {
+        if i + 1 >= n || !lines[i].starts_with("--- ") || !lines[i + 1].starts_with("+++ ") {
+            return .err("SYNTAX")
+        }
+        let old_hdr = lines[i][4..]
+        let new_hdr = lines[i + 1][4..]
+        i += 2
+        if old_hdr == "/dev/null" && new_hdr == "/dev/null" { return .err("SYNTAX") }
+        let op = ""
+        let path = ""
+        let bad_path = false
+        if old_hdr == "/dev/null" {
+            if !new_hdr.starts_with("b/") { return .err("SYNTAX") }
+            op = "CREATE"
+            path = new_hdr[2..]
+            bad_path = !valid_rel_path(path)
+        } else if new_hdr == "/dev/null" {
+            if !old_hdr.starts_with("a/") { return .err("SYNTAX") }
+            op = "DELETE"
+            path = old_hdr[2..]
+            bad_path = !valid_rel_path(path)
+        } else {
+            if !old_hdr.starts_with("a/") || !new_hdr.starts_with("b/") { return .err("SYNTAX") }
+            op = "MODIFY"
+            let p_old = old_hdr[2..]
+            let p_new = new_hdr[2..]
+            path = p_old
+            bad_path = (p_old != p_new) || !valid_rel_path(p_old)
+        }
+        let hunks: Vec(Hunk) = []
+        while i < n && lines[i].starts_with("@@ ") {
+            let .some(hdr) = parse_hunk_header(lines[i]) else { return .err("SYNTAX") }
+            i += 1
+            let old_lines: Vec(str) = []
+            let new_lines: Vec(str) = []
+            let added = 0
+            let removed = 0
+            let old_no_nl = false
+            let new_no_nl = false
+            let last_tag = ""
+            while i < n && !lines[i].starts_with("@@ ") && !lines[i].starts_with("--- ") {
+                let ln = lines[i]
+                i += 1
+                if ln == NO_NL {
+                    if last_tag == "" { return .err("SYNTAX") }
+                    if last_tag == "-" || last_tag == " " { old_no_nl = true }
+                    if last_tag == "+" || last_tag == " " { new_no_nl = true }
+                    last_tag = ""
+                } else if ln.starts_with(" ") {
+                    old_lines.push(ln[1..])
+                    new_lines.push(ln[1..])
+                    last_tag = " "
+                } else if ln.starts_with("-") {
+                    old_lines.push(ln[1..])
+                    removed += 1
+                    last_tag = "-"
+                } else if ln.starts_with("+") {
+                    new_lines.push(ln[1..])
+                    added += 1
+                    last_tag = "+"
+                } else {
+                    return .err("SYNTAX")
+                }
+            }
+            if old_lines.len() != hdr[1] || new_lines.len() != hdr[3] { return .err("SYNTAX") }
+            hunks.push(Hunk {
+                old_start: hdr[0], old_count: hdr[1], new_start: hdr[2], new_count: hdr[3],
+                old_lines, new_lines, added, removed, old_no_nl, new_no_nl
+            })
+        }
+        if hunks.len() == 0 { return .err("SYNTAX") }
+        files.push(FilePatch { op, path, bad_path, hunks })
+    }
+    if files.len() == 0 { return .err("SYNTAX") }
+    .ok(files)
+}
+
+fn check_no_symlinks(root: str, rel: str) !alloc !fs -> Result(unit, str) {
+    let cur = root
+    let parts = rel.split("/")
+    for idx, part in parts {
+        cur = "${cur}/${part}"
+        if fs.read_link(cur).is_ok() { return .err("PATH") }
+        if !fs.exists(cur) { return .ok }
+        if idx < parts.len() - 1 && !fs.is_dir(cur) { return .err("PATH") }
+    }
+    .ok
+}
+
+struct FileLines {
+    lines: Vec(str)
+    ends_nl: bool
+    delim: str
+}
+
+fn split_file_bytes(raw: Vec(u8)) !alloc -> Result(FileLines, str) {
+    if raw.contains(0) { return .err("BINARY") }
+    let .some(text) = str.from_utf8(raw) else { return .err("BINARY") }
+    if text.len() == 0 { return .ok(FileLines { lines: [], ends_nl: false, delim: "\n" }) }
+    let has_crlf = text.contains("\r\n")
+    let stripped = text.replace("\r\n", "")
+    let is_crlf = has_crlf && !stripped.contains("\n") && !stripped.contains("\r")
+    let delim = if is_crlf { "\r\n" } else { "\n" }
+    let ends_nl = text.ends_with(delim)
+    let body = if ends_nl { text[..text.len() - delim.len()] } else { text }
+    let lines: Vec(str) = if body.len() == 0 && ends_nl { [""] } else if body.len() == 0 { [] } else { body.split(delim) }
+    .ok(FileLines { lines, ends_nl, delim })
+}
+
+fn join_file_bytes(lines: Vec(str), ends_nl: bool, delim: str) !alloc -> Vec(u8) {
+    if lines.len() == 0 { return [] }
+    let s = lines.join(delim) + (if ends_nl { delim } else { "" })
+    s.bytes()
+}
+
+fn slice_eq(a: Vec(str), pos: i64, want: Vec(str)) -> bool {
+    for j in 0..want.len() {
+        if a[pos + j] != want[j] { return false }
+    }
+    true
+}
+
+fn apply_hunks(orig_lines: Vec(str), orig_ends_nl: bool, hunks: Vec(Hunk)) !alloc -> Result(FileLines, str) {
+    let cur = orig_lines
+    let ends_nl = orig_ends_nl
+    let delta = 0
+    let min_pos = 0
+    for h in hunks {
+        let base = if h.old_count == 0 {
+            h.old_start + delta
+        } else {
+            if h.old_start < 1 { return .err("CONTEXT") }
+            (h.old_start - 1) + delta
+        }
+        let offsets: Vec(i64) = [0]
+        for k in 1..51 {
+            offsets.push(k)
+            offsets.push(-k)
+        }
+        let matched = -1
+        for d in offsets {
+            let pos = base + d
+            if pos < min_pos || pos + h.old_count > cur.len() { continue }
+            if !slice_eq(cur, pos, h.old_lines) { continue }
+            let at_end = pos + h.old_count == cur.len()
+            if h.old_no_nl {
+                if !(at_end && !ends_nl) { continue }
+            } else if at_end && h.old_count > 0 {
+                if !ends_nl { continue }
+            }
+            matched = pos
+            break
+        }
+        if matched < 0 { return .err("CONTEXT") }
+        let old_len = cur.len()
+        let next: Vec(str) = []
+        for idx in 0..matched { next.push(cur[idx]) }
+        for ln in h.new_lines { next.push(ln) }
+        for idx in matched + h.old_count..cur.len() { next.push(cur[idx]) }
+        cur = next
+        if matched + h.old_count == old_len {
+            if cur.len() == 0 {
+                ends_nl = false
+            } else if h.new_count > 0 || h.old_count > 0 {
+                ends_nl = !h.new_no_nl
+            }
+        }
+        delta += h.new_count - h.old_count
+        min_pos = matched + h.new_count
+    }
+    .ok(FileLines { lines: cur, ends_nl, delim: "\n" })
+}
+
+fn strip_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 1 && s.byte(end - 1) == '/' { end -= 1 }
+    s[..end]
+}
+
+fn parent_dir(p: str) -> Option(str) {
+    let i = p.len() - 1
+    while i >= 0 {
+        if p.byte(i) == '/' {
+            if i == 0 { return .some("/") }
+            return .some(p[..i])
+        }
+        i -= 1
+    }
+    .none
+}
+
+fn run_patch(args: Vec(str)) !alloc !fs !io -> Result(str, str) {
+    if args.len() != 1 { return .err("PATH") }
+    let root = strip_slashes(args[0])
+    if !fs.is_dir(root) { return .err("PATH") }
+    let raw_patch = io.read_bytes()
+    if raw_patch.contains(0) { return .err("BINARY") }
+    let .some(patch_text) = str.from_utf8(raw_patch) else { return .err("BINARY") }
+    let files = parse_patch(patch_text)?
+
+    let seen: HashSet(str) = HashSet.new()
+    let plan: Vec(PlanItem) = []
+    for f in files {
+        if f.bad_path || seen.contains(f.path) { return .err("PATH") }
+        seen.insert(f.path)
+        check_no_symlinks(root, f.path)?
+        let full = "${root}/${f.path}"
+        let exists = fs.exists(full) || fs.read_link(full).is_ok()
+        let added = 0
+        let removed = 0
+        for h in f.hunks {
+            added += h.added
+            removed += h.removed
+        }
+        if f.op == "CREATE" {
+            if exists { return .err("EXISTS") }
+            if f.hunks.len() != 1 || f.hunks[0].old_start != 0 || f.hunks[0].old_count != 0 {
+                return .err("CONTEXT")
+            }
+            let h0 = f.hunks[0]
+            let ends_nl = h0.new_lines.len() > 0 && !h0.new_no_nl
+            let out_bytes = join_file_bytes(h0.new_lines, ends_nl, "\n")
+            plan.push(PlanItem { op: "CREATE", path: f.path, full, out_bytes, nhunks: f.hunks.len(), added, removed })
+        } else {
+            if !exists { return .err("MISSING") }
+            if fs.is_dir(full) || !fs.is_file(full) { return .err("PATH") }
+            let .ok(orig) = fs.read(full) else { return .err("PATH") }
+            let fl = split_file_bytes(orig)?
+            let res = apply_hunks(fl.lines, fl.ends_nl, f.hunks)?
+            if f.op == "DELETE" {
+                if res.lines.len() != 0 { return .err("DELETE") }
+                plan.push(PlanItem { op: "DELETE", path: f.path, full, out_bytes: [], nhunks: f.hunks.len(), added, removed })
+            } else {
+                let out_bytes = join_file_bytes(res.lines, res.ends_nl, fl.delim)
+                plan.push(PlanItem { op: "MODIFY", path: f.path, full, out_bytes, nhunks: f.hunks.len(), added, removed })
+            }
+        }
+    }
+
+    let out = ""
+    for item in plan {
+        if item.op == "DELETE" {
+            if fs.remove(item.full).is_err() { return .err("PATH") }
+        } else {
+            if let .some(par) = parent_dir(item.full) {
+                if fs.make_dir(par).is_err() { return .err("PATH") }
+            }
+            if fs.write(item.full, item.out_bytes).is_err() { return .err("PATH") }
+        }
+        out += "${item.op} ${item.path} ${item.nhunks} ${item.added} ${item.removed}\n"
+    }
+    out += "OK ${plan.len()}\n"
+    .ok(out)
+}
+
+fn main() !alloc !env !fs !io -> i64 {
+    match run_patch(env.args()) {
+        .ok(out) => {
+            let _ = io.write_bytes(out.bytes())
+            0
+        }
+        .err(reason) => {
+            print("ERR ${reason}")
+            1
+        }
+    }
+}

@@ -107,19 +107,19 @@ def keep(name, kind, squidc, result, start):
 
 
 def label():
-    print(f"{'claim':10}{'system':9}{'holds since':14}{'tried':>6}{'  last':20}{'proof':>8}{'blind':>8}   broke")
+    print(f"{'claim':12}{'system':9}{'holds since':14}{'tried':>6}{'  last':20}{'proof':>8}{'blind':>8}   broke")
     for name in CLAIMS:
         records = [json.loads(p.read_text()) for p in sorted((HERE / "records" / name).glob("*.json"))]
         broke = len(CLAIMS[name].get("broke", []))
         # What still waits is not on the label, with or without records of a trial.
-        if not records or "waits" in CLAIMS[name]: print(f"{name:10}{'not on the label: ' + CLAIMS[name]['waits'][:90] if 'waits' in CLAIMS[name] else 'not tried yet'}")
+        if not records or "waits" in CLAIMS[name]: print(f"{name:12}{'not on the label: ' + CLAIMS[name]['waits'][:90] if 'waits' in CLAIMS[name] else 'not tried yet'}")
         for system in CLAIMS[name].get("on", []) if "waits" not in CLAIMS[name] else []:
             here = [r for r in records if r["system"] == system]
             tries, since = [r for r in here if r["kind"] == "try"], None
             # Another sentence, or other conditions, is another claim, and starts again.
             for r in tries: since = None if r["verdict"] != "held" or (r["says"], r["under"]) != (CLAIMS[name]["says"], CLAIMS[name]["under"]) else since or r["started"][:10]
             proof = [r for r in here if r["kind"] == "proof"]
-            if here: print(f"{name:10}{system:9}{since or 'does not hold':14}{len(tries):>6}  {(tries or here)[-1]['started'][:16].replace('T', ' '):18}{proof[-1]['proof'] if proof else '-':>8}{blind(name):>8}   {broke or ''}")
+            if here: print(f"{name:12}{system:9}{since or 'does not hold':14}{len(tries):>6}  {(tries or here)[-1]['started'][:16].replace('T', ' '):18}{proof[-1]['proof'] if proof else '-':>8}{blind(name):>8}   {broke or ''}")
 
 
 def git(*args): return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True, check=True).stdout.strip()

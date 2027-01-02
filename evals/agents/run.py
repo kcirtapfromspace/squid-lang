@@ -15,7 +15,7 @@ HERE = Path(__file__).resolve().parent
 ROOM = Path("/private/tmp/squid-trial")
 # What the models said, for looking things up. It names the account that ran them, so it stays here, where no run can read it.
 SAID = Path.home() / ".cache/squid-trial"
-TASKS = ("csv", "script", "ledger", "queue")
+TASKS = ("csv", "script", "ledger", "queue", "diff_tree", "cron_window", "patch_apply", "search_idx")
 # How it is built, how it is started, and where the manual is. Nothing else in the prompt differs.
 LANGUAGES = {
     "squid": {"name": "Squid", "build": "squidc build . -o app", "run": ["./app"], "files": "src/main.sq",
@@ -139,8 +139,8 @@ def judged(task, folder, build, start):
         if build:
             p = subprocess.run([*cage(folder, rest, ROOM / "cache"), "sh", "-c", build], cwd=folder, env=env, capture_output=True, text=True, timeout=300)
             if p.returncode: return False, [("it builds", False, (p.stdout + p.stderr)[-600:])]
-        # The whole path: some tests start it in another folder.
-        command = [*cage(folder, rest), *(str(folder / x) if (folder / x).exists() else x for x in start)]
+        # The whole path: some tests start it in another folder or via run.command without env.
+        command = [*cage(folder, rest), *(str(folder / x) if (folder / x).exists() else (shutil.which(x, path=env["PATH"]) or x) for x in start)]
 
         def run(args, stdin=b"", timeout=10, cwd=None):
             p = subprocess.run([*command, *args], input=stdin, capture_output=True, cwd=cwd or folder, timeout=timeout, env=env)

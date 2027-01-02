@@ -2157,7 +2157,7 @@ fn Ctx.record(mut self, p: tree.Expr, inits: Vec(tree.FieldInit), want: i64, spa
         out.push(tir.FieldInit { index: i, node: v })
     }
     if !lacking.is_empty() { return self.fail("TYP_MISSING_FIELDS", span, "`${d.name}` also needs: ${lacking.join(", ")}") }
-    if !whole { return bad(span) }
+    if !whole || out.len() < d.fields.len() { return bad(span) }
     let ty = self.s.types.get(.adt(id, slots))
     if !slots.is_empty() { self.s.widen(ty, span) }
     for k in 0..out.len() { out[k].node = self.settle(out[k].node, self.s.types.subst(d.fields[out[k].index].ty, slots)) }

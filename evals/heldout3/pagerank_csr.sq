@@ -1,0 +1,176 @@
+import "std/env"
+
+const DAMPING: f64 = 0.85
+
+struct Rng {
+    state: u64
+}
+
+fn Rng.next_u64(mut self: Rng) -> u64 {
+    self.state = self.state.wrapping_add(0x9e3779b97f4a7c15)
+    let z = self.state
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb)
+    z ^ (z >> 31)
+}
+
+fn Rng.next_range(mut self: Rng, bound: i64) -> i64 {
+    (self.next_u64() % bound.to_u64()).to_i64()
+}
+
+struct CsrGraph {
+    n: i64
+    edges: i64
+    row_ptr: Vec(i64)
+    col_idx: Vec(i64)
+    out_deg: Vec(i64)
+    inv_out: Vec(f64)
+}
+
+fn build_csr(n: i64) !alloc -> CsrGraph {
+    let rng = Rng { state: 0x243f6a8885a308d3 ^ n.to_u64() }
+    let est_edges = n * 8
+    let src: Vec(i64) = []
+    src.reserve(est_edges)
+    let dst: Vec(i64) = []
+    dst.reserve(est_edges)
+    let out_deg = Vec.filled(n, 0)
+    let in_deg = Vec.filled(n, 0)
+
+    for u in 0..n {
+        if u % 25 == 0 {
+            continue
+        }
+        let h1_lim = 1 + rng.next_range(n)
+        let h1 = rng.next_range(h1_lim)
+        let h2_lim = 1 + rng.next_range(n)
+        let h2 = rng.next_range(h2_lim)
+        let targets: [i64; 8] = [
+            (u + 1) % n,
+            (u + 7) % n,
+            h1,
+            h2,
+            rng.next_range(n),
+            rng.next_range(n),
+            rng.next_range(n),
+            rng.next_range(n),
+        ]
+        for k in 0..8 {
+            let v = targets[k]
+            src.push(u)
+            dst.push(v)
+            out_deg[u] += 1
+            in_deg[v] += 1
+        }
+    }
+
+    let m = src.len()
+    let row_ptr = Vec.filled(n + 1, 0)
+    let acc = 0
+    for v in 0..n {
+        row_ptr[v] = acc
+        acc += in_deg[v]
+    }
+    row_ptr[n] = acc
+
+    let cursor = Vec.filled(n, 0)
+    for v in 0..n {
+        cursor[v] = row_ptr[v]
+    }
+
+    let col_idx = Vec.filled(m, 0)
+    for e in 0..m {
+        let v = dst[e]
+        let pos = cursor[v]
+        col_idx[pos] = src[e]
+        cursor[v] = pos + 1
+    }
+
+    let inv_out = Vec.filled(n, 0.0)
+    for u in 0..n {
+        if out_deg[u] > 0 {
+            inv_out[u] = 1.0 / out_deg[u].to_f64()
+        }
+    }
+
+    CsrGraph { n, edges: m, row_ptr, col_idx, out_deg, inv_out }
+}
+
+fn spmv_step(
+    g: CsrGraph,
+    rank: Vec(f64),
+    mut next: Vec(f64),
+    mut contrib: Vec(f64),
+) !alloc -> f64 {
+    let n = g.n
+    let dangling = 0.0
+    for u in 0..n {
+        if g.out_deg[u] == 0 {
+            dangling += rank[u]
+            contrib[u] = 0.0
+        } else {
+            contrib[u] = rank[u] * g.inv_out[u]
+        }
+    }
+
+    let base = (1.0 - DAMPING + DAMPING * dangling) / n.to_f64()
+    let diff = 0.0
+    for v in 0..n {
+        let start = g.row_ptr[v]
+        let end = g.row_ptr[v + 1]
+        let sum = 0.0
+        for e in start..end {
+            sum += contrib[g.col_idx[e]]
+        }
+        let nv = base + DAMPING * sum
+        diff += (nv - rank[v]).abs()
+        next[v] = nv
+    }
+    diff
+}
+
+fn parse_size(default_val: i64) !alloc !env -> i64 {
+    match env.args().first() {
+        .some(s) => s.to_i64() ?? default_val
+        .none => default_val
+    }
+}
+
+fn main() !alloc !env !io {
+    let n = parse_size(40000)
+    if n < 16 {
+        n = 16
+    }
+    let g = build_csr(n)
+    let init = 1.0 / n.to_f64()
+    let rank = Vec.filled(n, init)
+    let next = Vec.filled(n, 0.0)
+    let contrib = Vec.filled(n, 0.0)
+
+    let last_diff = 0.0
+    for _ in 0..12 {
+        let _ = spmv_step(g, rank, mut next, mut contrib)
+        last_diff = spmv_step(g, next, mut rank, mut contrib)
+    }
+
+    let top_node = 0
+    let max_rank = rank[0]
+    let sum_rank = 0.0
+    let weighted = 0.0
+    for v in 0..n {
+        let r = rank[v]
+        sum_rank += r
+        weighted += ((v % 97) + 1).to_f64() * r
+        if r > max_rank {
+            max_rank = r
+            top_node = v
+        }
+    }
+
+    let sum_scaled = (sum_rank * 1000000.0).round().to_i64()
+    let weighted_scaled = (weighted * 1000000.0).round().to_i64()
+    let max_scaled = (max_rank * 100000000.0).round().to_i64()
+    let diff_scaled = (last_diff * 1000000000.0).round().to_i64()
+
+    print("pagerank_csr n=${n} edges=${g.edges} top=${top_node} max=${max_scaled} sum=${sum_scaled} weighted=${weighted_scaled} diff=${diff_scaled}")
+}

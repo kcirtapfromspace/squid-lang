@@ -1,0 +1,217 @@
+import "std/env"
+
+struct Rng {
+    state: u64
+}
+
+fn Rng.next_u64(mut self: Rng) -> u64 {
+    self.state = self.state.wrapping_add(0x9e3779b97f4a7c15)
+    let z = self.state
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb)
+    z ^ (z >> 31)
+}
+
+fn Rng.next_range(mut self: Rng, bound: i64) -> i64 {
+    (self.next_u64() % bound.to_u64()).to_i64()
+}
+
+struct Entry {
+    key: i64
+    val: i64
+    prev: i64
+    next: i64
+}
+
+struct LruCache {
+    cap: i64
+    head: i64
+    tail: i64
+    len: i64
+    nodes: Vec(Entry)
+    free_slots: Vec(i64)
+    index: HashMap(i64, i64)
+    evictions: i64
+}
+
+fn LruCache.new(cap: i64) !alloc -> LruCache {
+    let nodes: Vec(Entry) = []
+    nodes.reserve(cap)
+    let free_slots: Vec(i64) = []
+    free_slots.reserve(cap / 4 + 4)
+    LruCache {
+        cap
+        head: -1
+        tail: -1
+        len: 0
+        nodes
+        free_slots
+        index: HashMap.new()
+        evictions: 0
+    }
+}
+
+fn LruCache.unlink(mut self: LruCache, slot: i64) !alloc {
+    let p = self.nodes[slot].prev
+    let n = self.nodes[slot].next
+    if p != -1 {
+        self.nodes[p].next = n
+    } else {
+        self.head = n
+    }
+    if n != -1 {
+        self.nodes[n].prev = p
+    } else {
+        self.tail = p
+    }
+    self.nodes[slot].prev = -1
+    self.nodes[slot].next = -1
+}
+
+fn LruCache.push_front(mut self: LruCache, slot: i64) !alloc {
+    let old_head = self.head
+    self.nodes[slot].prev = -1
+    self.nodes[slot].next = old_head
+    if old_head != -1 {
+        self.nodes[old_head].prev = slot
+    } else {
+        self.tail = slot
+    }
+    self.head = slot
+}
+
+fn LruCache.get(mut self: LruCache, key: i64) !alloc -> Option(i64) {
+    let .some(slot) = self.index.get(key) else { return .none }
+    if slot != self.head {
+        self.unlink(slot)
+        self.push_front(slot)
+    }
+    .some(self.nodes[slot].val)
+}
+
+fn LruCache.put(mut self: LruCache, key: i64, val: i64) !alloc {
+    if let .some(slot) = self.index.get(key) {
+        self.nodes[slot].val = val
+        if slot != self.head {
+            self.unlink(slot)
+            self.push_front(slot)
+        }
+        return
+    }
+
+    if self.len == self.cap {
+        let victim = self.tail
+        let victim_key = self.nodes[victim].key
+        self.unlink(victim)
+        let _ = self.index.remove(victim_key)
+        self.free_slots.push(victim)
+        self.len -= 1
+        self.evictions += 1
+    }
+
+    let slot = match self.free_slots.pop() {
+        .some(s) => {
+            self.nodes[s] = Entry { key, val, prev: -1, next: -1 }
+            s
+        }
+        .none => {
+            let s = self.nodes.len()
+            self.nodes.push(Entry { key, val, prev: -1, next: -1 })
+            s
+        }
+    }
+
+    self.push_front(slot)
+    self.index[key] = slot
+    self.len += 1
+}
+
+fn LruCache.remove(mut self: LruCache, key: i64) !alloc -> Option(i64) {
+    let .some(slot) = self.index.remove(key) else { return .none }
+    let val = self.nodes[slot].val
+    self.unlink(slot)
+    self.free_slots.push(slot)
+    self.len -= 1
+    .some(val)
+}
+
+fn pick_key(mut rng: Rng, hot_keys: i64, cold_keys: i64) -> i64 {
+    if rng.next_range(100) < 65 {
+        rng.next_range(hot_keys)
+    } else {
+        rng.next_range(cold_keys)
+    }
+}
+
+fn parse_size(default_val: i64) !alloc !env -> i64 {
+    match env.args().first() {
+        .some(s) => s.to_i64() ?? default_val
+        .none => default_val
+    }
+}
+
+fn main() !alloc !env !io {
+    let ops = parse_size(300000)
+    if ops < 32 {
+        ops = 32
+    }
+    let cap = if ops >= 16384 { 4096 } else { max(16, ops / 4) }
+    let hot_keys = max(8, cap * 3 / 4)
+    let cold_keys = cap * 6
+
+    let rng = Rng { state: 0xbb67ae8584caa73b ^ ops.to_u64() }
+    let cache = LruCache.new(cap)
+
+    let hits = 0
+    let misses = 0
+    let removed = 0
+    let op_hash: u64 = 0xcbf29ce484222325
+
+    for step in 0..ops {
+        let roll = rng.next_range(100)
+        let key = pick_key(mut rng, hot_keys, cold_keys)
+        if roll < 60 {
+            match cache.get(key) {
+                .some(v) => {
+                    hits += 1
+                    op_hash = (op_hash ^ v.wrap_u64()).wrapping_mul(0x100000001b3)
+                }
+                .none => {
+                    misses += 1
+                    if rng.next_range(2) == 0 {
+                        let val = step * 31 + key * 17
+                        cache.put(key, val)
+                    }
+                }
+            }
+        } else if roll < 92 {
+            let val = step * 13 + key * 7 + 5
+            cache.put(key, val)
+        } else {
+            if let .some(v) = cache.remove(key) {
+                removed += 1
+                op_hash = (op_hash ^ v.wrap_u64()).wrapping_mul(0x100000001b3)
+            }
+        }
+    }
+
+    let list_hash: u64 = 0xcbf29ce484222325
+    let fwd = 0
+    let cur = cache.head
+    while cur != -1 {
+        let e = cache.nodes[cur]
+        list_hash = (list_hash ^ e.key.wrap_u64()).wrapping_mul(0x100000001b3)
+        list_hash = (list_hash ^ e.val.wrap_u64()).wrapping_mul(0x100000001b3)
+        cur = e.next
+        fwd += 1
+    }
+
+    let bwd = 0
+    let rcur = cache.tail
+    while rcur != -1 {
+        rcur = cache.nodes[rcur].prev
+        bwd += 1
+    }
+
+    print("lru_cache ops=${ops} cap=${cap} len=${cache.len} walk=${fwd}/${bwd} hits=${hits} misses=${misses} evicts=${cache.evictions} removed=${removed} op_hash=${op_hash} list_hash=${list_hash}")
+}

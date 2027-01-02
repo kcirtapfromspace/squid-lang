@@ -99,7 +99,7 @@ C code of the system can draw and calculate on the graphics card, and a card's d
 graphics = true
 ```
 
-That opens the card of Apple's own chips to Metal, the memory that its pictures lie in, and the process of the system that compiles shaders. It opens no window, no other device and no file: compiled shaders are not kept from one
+That opens the card of Apple's own chips (bare metal or virtualised) to Metal, the memory that its pictures lie in, and the process of the system that compiles shaders. It opens no window, no other device and no file: compiled shaders are not kept from one
 start to the next, and Metal says so on stderr. If the kernel cannot hold the program to the rest, it does not start. Of a Mac with an Intel chip nothing is promised; its cards have other names.
 
 On Linux the setting changes nothing. There a card is a file in `/dev/dri`, and what `main` and `read` and `write` say about files counts for it too. That has not been tried with a card.

@@ -1,0 +1,254 @@
+import "std/env"
+
+const WINDOW: i64 = 4096
+const WINDOW_MASK: i64 = 4095
+const HASH_SIZE: i64 = 4096
+const HASH_MASK: i64 = 4095
+const MIN_MATCH: i64 = 3
+const MAX_MATCH: i64 = 18
+const MAX_CHAIN: i64 = 16
+
+struct Rng {
+    state: u64
+}
+
+fn Rng.next_u64(mut self: Rng) -> u64 {
+    self.state = self.state.wrapping_add(0x9e3779b97f4a7c15)
+    let z = self.state
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb)
+    z ^ (z >> 31)
+}
+
+fn Rng.next_range(mut self: Rng, bound: i64) -> i64 {
+    (self.next_u64() % bound.to_u64()).to_i64()
+}
+
+fn push_str_bytes(mut dst: Vec(u8), s: str, limit: i64) !alloc {
+    let rem = limit - dst.len()
+    let take = if s.len() < rem { s.len() } else { rem }
+    for i in 0..take {
+        dst.push(s.byte(i))
+    }
+}
+
+fn generate_input(size: i64) !alloc -> Vec(u8) {
+    let templates = [
+        "ts=2026-01-02T00:00:00Z svc=gateway status=200 region=us-east ",
+        "ts=2026-01-02T00:00:01Z svc=billing status=200 region=eu-west ",
+        "ts=2026-01-02T00:00:02Z svc=search  status=204 region=us-west ",
+        "ts=2026-01-02T00:00:03Z svc=indexer status=503 region=ap-east ",
+        "metric=cpu_usage host=worker-04 value=0.4218 unit=ratio\n",
+        "metric=mem_bytes host=worker-04 value=842100 unit=bytes\n",
+        "metric=req_delay host=worker-07 value=0.0124 unit=seconds\n",
+        "event=cache_evict key=session:004812 reason=lru_full\n",
+    ]
+    let rng = Rng { state: 0x6a09e667f3bcc908 ^ size.to_u64() }
+    let buf: Vec(u8) = []
+    buf.reserve(size)
+    let seq = 0
+    while buf.len() < size {
+        let mode = rng.next_range(10)
+        if mode < 7 {
+            let tpl = templates[rng.next_range(templates.len())]
+            push_str_bytes(mut buf, tpl, size)
+            if buf.len() < size {
+                buf.push((48 + (seq % 10)).to_u8())
+            }
+            if buf.len() < size {
+                buf.push((48 + ((seq / 10) % 10)).to_u8())
+            }
+            if buf.len() < size {
+                buf.push('\n')
+            }
+            seq += 1
+        } else if mode < 9 {
+            let run_ch = (65 + rng.next_range(26)).to_u8()
+            let run_len = 4 + rng.next_range(16)
+            for _ in 0..run_len {
+                if buf.len() < size {
+                    buf.push(run_ch)
+                }
+            }
+        } else {
+            let burst = 8 + rng.next_range(16)
+            for _ in 0..burst {
+                if buf.len() < size {
+                    buf.push((33 + rng.next_range(90)).to_u8())
+                }
+            }
+        }
+    }
+    buf
+}
+
+fn hash3(src: Vec(u8), pos: i64) -> i64 {
+    let a = src[pos].to_i64()
+    let b = src[pos + 1].to_i64()
+    let c = src[pos + 2].to_i64()
+    (((a * 257) ^ (b * 17)) * 31 + c) & HASH_MASK
+}
+
+fn insert_hash(src: Vec(u8), pos: i64, mut head: Vec(i64), mut prev: Vec(i64)) !alloc {
+    let h = hash3(src, pos)
+    prev[pos & WINDOW_MASK] = head[h]
+    head[h] = pos
+}
+
+fn compress(src: Vec(u8)) !alloc -> Vec(u8) {
+    let n = src.len()
+    let out: Vec(u8) = []
+    out.reserve(n / 2 + 16)
+
+    let nu = n.to_u32()
+    out.push((nu & 255).to_u8())
+    out.push(((nu >> 8) & 255).to_u8())
+    out.push(((nu >> 16) & 255).to_u8())
+    out.push(((nu >> 24) & 255).to_u8())
+
+    let head = Vec.filled(HASH_SIZE, -1)
+    let prev = Vec.filled(WINDOW, -1)
+
+    let pos = 0
+    while pos < n {
+        let flag_pos = out.len()
+        out.push(0)
+        let flags: u32 = 0
+        let bit: u32 = 0
+
+        while bit < 8 && pos < n {
+            let best_len = 0
+            let best_dist = 0
+
+            if pos + MIN_MATCH <= n {
+                let h = hash3(src, pos)
+                let cand = head[h]
+                let steps = 0
+                let limit = n - pos
+                if limit > MAX_MATCH {
+                    limit = MAX_MATCH
+                }
+                while cand != -1 && pos - cand <= WINDOW && steps < MAX_CHAIN {
+                    if src[cand + best_len] == src[pos + best_len] {
+                        let mlen = 0
+                        while mlen < limit && src[cand + mlen] == src[pos + mlen] {
+                            mlen += 1
+                        }
+                        if mlen > best_len {
+                            best_len = mlen
+                            best_dist = pos - cand
+                            if best_len == limit {
+                                break
+                            }
+                        }
+                    }
+                    let next_cand = prev[cand & WINDOW_MASK]
+                    if next_cand >= cand {
+                        break
+                    }
+                    cand = next_cand
+                    steps += 1
+                }
+            }
+
+            if best_len >= MIN_MATCH {
+                flags = flags | (1 << bit)
+                let packed = ((best_dist - 1) << 4) | (best_len - MIN_MATCH)
+                out.push((packed & 255).to_u8())
+                out.push(((packed >> 8) & 255).to_u8())
+                for k in 0..best_len {
+                    if pos + k + MIN_MATCH <= n {
+                        insert_hash(src, pos + k, mut head, mut prev)
+                    }
+                }
+                pos += best_len
+            } else {
+                out.push(src[pos])
+                if pos + MIN_MATCH <= n {
+                    insert_hash(src, pos, mut head, mut prev)
+                }
+                pos += 1
+            }
+            bit += 1
+        }
+        out[flag_pos] = flags.to_u8()
+    }
+    out
+}
+
+fn decompress(comp: Vec(u8)) !alloc -> Vec(u8) {
+    if comp.len() < 4 {
+        return []
+    }
+    let orig_len = comp[0].to_i64()
+        | (comp[1].to_i64() << 8)
+        | (comp[2].to_i64() << 16)
+        | (comp[3].to_i64() << 24)
+    let out: Vec(u8) = []
+    out.reserve(orig_len)
+    let ip = 4
+    let clen = comp.len()
+
+    while out.len() < orig_len && ip < clen {
+        let flags = comp[ip].to_u32()
+        ip += 1
+        let bit: u32 = 0
+        while bit < 8 && out.len() < orig_len && ip < clen {
+            if (flags & (1 << bit)) != 0 {
+                let lo = comp[ip].to_i64()
+                let hi = comp[ip + 1].to_i64()
+                ip += 2
+                let packed = lo | (hi << 8)
+                let mlen = (packed & 15) + MIN_MATCH
+                let dist = (packed >> 4) + 1
+                let start = out.len() - dist
+                for k in 0..mlen {
+                    let b = out[start + k]
+                    out.push(b)
+                }
+            } else {
+                out.push(comp[ip])
+                ip += 1
+            }
+            bit += 1
+        }
+    }
+    out
+}
+
+fn fnv1a(data: Vec(u8)) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for b in data {
+        h = (h ^ b.to_u64()).wrapping_mul(0x100000001b3)
+    }
+    h
+}
+
+fn parse_size(default_val: i64) !alloc !env -> i64 {
+    match env.args().first() {
+        .some(s) => s.to_i64() ?? default_val
+        .none => default_val
+    }
+}
+
+fn main() !alloc !env !io {
+    let size = parse_size(300000)
+    if size < 16 {
+        size = 16
+    }
+    let raw = generate_input(size)
+    let comp = compress(raw)
+    let dec = decompress(comp)
+
+    let mismatches = if dec.len() != raw.len() { 1 } else { 0 }
+    let check_len = if dec.len() < raw.len() { dec.len() } else { raw.len() }
+    for i in 0..check_len {
+        if dec[i] != raw[i] {
+            mismatches += 1
+        }
+    }
+
+    let comp_hash = fnv1a(comp)
+    let dec_hash = fnv1a(dec)
+    print("lz77_codec raw=${raw.len()} comp=${comp.len()} mismatches=${mismatches} comp_hash=${comp_hash} dec_hash=${dec_hash}")
+}

@@ -1,0 +1,5 @@
+- `1.py` Fires twice on a DST fall-back repeated minute instead of once at the earlier instant.
+- `2.py` Checks `EXCLUDE` dates against the UTC calendar date instead of the local date in `TZ`.
+- `3.py` Intersects `dom` and `dow` even when both are restricted instead of taking their union.
+- `4.py` Treats `*/2` on `dom` as restricted (`== "*"` instead of `startswith("*")`), causing OR instead of AND with `dow`.
+- `5.py` Truncates `START` seconds down to the minute boundary, firing at `:00` when `START` is `:01`.

@@ -11,6 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SQUIDC = os.environ.get("SQUIDC", str(ROOT / "zig-out/bin/squidc"))
+SLOW = float(os.environ.get("SQUID_SLOW", "1"))
 HOUR = 3600
 # What a program without any function of its own leaves: its runtime, its own part and the program.
 SOURCE = 'fn main() !io {{ print("{}") }}\n'
@@ -141,44 +142,76 @@ def ends_with_an_error(home):
     print("ok   what cannot be built ends with an error")
 
 
+# Different combinations of small pure-C modules give each `large(n)` a header of its own, so only some of the six
+# headers are held at once while the others can be cleared away.
+LARGE_MODULES = (
+    ("std/rand", "!rand", "let _ = rand.bytes(0)"),
+    ("std/time", "!time", "let _ = time.now()"),
+    ("std/env", "!env", 'let _ = env.get("NONE")'),
+)
+
+
 # Long enough for several parts, which share a header.
-def large(n): return "".join(f"fn part{i}(a: i64) -> i64 {{\n    let x = a\n    for k in 0..{i + 2} {{ if x % 3 == 0 {{ x += k * {n + 1} }} else {{ x = x / 2 + {i} }} }}\n    x\n}}\n" for i in range(700)) + "fn main() !alloc !io {\n    let s = 0\n" + "".join(f"    s += part{i}(s + {i}) % 1000\n" for i in range(700)) + "    print(\"${s}\")\n}\n"
+def large(n):
+    picked = [LARGE_MODULES[i] for i in range(len(LARGE_MODULES)) if n & (1 << i)]
+    imports = "".join(f'import "{m}"\n' for m, _, _ in picked)
+    caps = "".join(f" {cap}" for _, cap, _ in picked)
+    calls = "".join(f"    {call}\n" for _, _, call in picked)
+    return (imports
+            + "".join(f"fn part{i}(a: i64) -> i64 {{\n    let x = a\n    for k in 0..{i + 2} {{ if x % 3 == 0 {{ x += k * {n + 1} }} else {{ x = x / 2 + {i} }} }}\n    x\n}}\n" for i in range(350))
+            + f"fn main() !alloc !io{caps} {{\n{calls}    let s = 0\n"
+            + "".join(f"    s += part{i}(s + {i}) % 1000\n" for i in range(350))
+            + '    print("${s}")\n}\n')
 
 
 def many_at_once(home):
     """Eight compilers at once, while all that none of them uses looks old and is cleared away."""
     for n in range(80): (home.folder / f"q{n}.sq").write_text(large(n) if n < 6 else SOURCE.format(f"q{n}"))
-    until = time.monotonic() + 15
-    code = ("import sys,subprocess,time,random\n"
+    start = time.monotonic()
+    min_end = start + 15
+    max_end = start + max(45.0, 15.0 * SLOW)
+    stop = home.folder / "stop"
+    code = ("import os,sys,subprocess,time,random\n"
             "home,squidc,k,left=sys.argv[1],sys.argv[2],int(sys.argv[3]),float(sys.argv[4])\n"
             "end=time.monotonic()+left; n=0\n"
-            "while time.monotonic()<end:\n"
+            "while time.monotonic()<end and not os.path.exists(f'{home}/stop'):\n"
             "    p=f'{home}/q{random.randrange(6) if k<3 else random.randrange(6,80)}.sq'\n"
             "    r=subprocess.run([squidc,'build',p,'-o',f'{home}/out{k}'],capture_output=True,text=True)\n"
             "    if r.returncode: sys.exit(r.stdout+r.stderr)\n"
             "    n+=1\n"
+            "    with open(f'{home}/done{k}','a') as f: f.write('x')\n"
             "print(n)\n")
-    workers = [subprocess.Popen([sys.executable, "-c", code, str(home.folder), SQUIDC, str(k), str(until - time.monotonic())], env={**home.env, "SQUID_CACHE_GB": "0"}, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for k in range(8)]
+    workers = [subprocess.Popen([sys.executable, "-c", code, str(home.folder), SQUIDC, str(k), str(max_end - time.monotonic())], env={**home.env, "SQUID_CACHE_GB": "0"}, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for k in range(8)]
     gone = heads = 0
-    while time.monotonic() < until:
-        before = {p.name for p in home.objects.iterdir() if p.name != "swept"}
-        for name in before:
-            p = home.objects / name
-            try:
-                if p.is_dir():
-                    # A program is used once more when its build is over: it is copied. In truth there is an hour for that.
-                    if (p / "program").exists() and time.time() - (p / "size").stat().st_mtime < 3: continue
-                    p /= "size"
-                os.utime(p, (time.time() - 5 * HOUR,) * 2)
-            except OSError: pass
-        home.look_again()
-        time.sleep(0.05)
-        lost = before - {p.name for p in home.objects.iterdir()}
-        gone += len(lost)
-        heads += sum(n.endswith(".h") for n in lost)
+    try:
+        while time.monotonic() < max_end:
+            if any(w.poll() not in (None, 0) for w in workers): break
+            before = {p.name for p in home.objects.iterdir() if p.name != "swept"}
+            for name in before:
+                p = home.objects / name
+                try:
+                    if p.is_dir():
+                        # A program is used once more when its build is over: it is copied. In truth there is an hour for that.
+                        if (p / "program").exists() and time.time() - (p / "size").stat().st_mtime < 3: continue
+                        p /= "size"
+                    os.utime(p, (time.time() - 5 * HOUR,) * 2)
+                except OSError: pass
+            home.look_again()
+            time.sleep(0.05)
+            lost = before - {p.name for p in home.objects.iterdir()}
+            gone += len(lost)
+            heads += sum(n.endswith(".h") for n in lost)
+            if time.monotonic() >= min_end and gone > 20 and heads > 0:
+                done = []
+                for k in range(8):
+                    try: done.append((home.folder / f"done{k}").stat().st_size)
+                    except OSError: done.append(0)
+                if min(done) > 1: break
+    finally:
+        stop.write_text("stop")
     built = []
     for w in workers:
-        out, err = w.communicate(timeout=120)
+        out, err = w.communicate(timeout=max(120, int(60 * SLOW)))
         assert w.returncode == 0, err
         built.append(int(out))
     assert gone > 20 and heads > 0 and min(built) > 1, (gone, heads, built)

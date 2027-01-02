@@ -1,0 +1,219 @@
+import "std/bytes"
+import "std/env"
+import "std/fs"
+import "std/hash"
+import "std/json"
+
+struct FileInfo {
+    encoding: str
+    is_exec: bool
+    size: i64
+    sha256: str
+    raw: Vec(u8)
+}
+
+enum Entry {
+    dir
+    link(str)
+    file(FileInfo)
+}
+
+struct Change {
+    path: str
+    op: str
+    payload: json.Value
+}
+
+fn strip_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 1 && s.byte(end - 1) == '/' { end -= 1 }
+    s[..end]
+}
+
+fn join_path(base: str, name: str) !alloc -> str {
+    if base == "/" { "/${name}" } else { "${base}/${name}" }
+}
+
+fn is_text_bytes(raw: Vec(u8)) !alloc -> bool {
+    if raw.contains(0) { return false }
+    str.from_utf8(raw).is_some()
+}
+
+fn classify(full: str) !alloc !fs -> Result(Entry) {
+    if let .ok(target) = fs.read_link(full) {
+        return .ok(.link(target))
+    }
+    if fs.is_dir(full) {
+        return .ok(.dir)
+    }
+    let raw = fs.read(full)?
+    let enc = if is_text_bytes(raw) { "text" } else { "binary" }
+    let ex = fs.is_executable(full)
+    let digest = bytes.hex(hash.sha256(raw))
+    .ok(.file(FileInfo { encoding: enc, is_exec: ex, size: raw.len(), sha256: digest, raw }))
+}
+
+fn kind_name(e: Entry) -> str {
+    match e {
+        .dir => "dir"
+        .link(_) => "link"
+        .file(_) => "file"
+    }
+}
+
+fn emit_entry(op: str, rel: str, e: Entry) !alloc -> Change {
+    let obj: HashMap(str, json.Value) = HashMap.new()
+    obj["op"] = .str(op)
+    obj["path"] = .str(rel)
+    match e {
+        .dir => {
+            obj["kind"] = .str("dir")
+        }
+        .link(target) => {
+            obj["kind"] = .str("link")
+            obj["target"] = .str(target)
+        }
+        .file(f) => {
+            obj["kind"] = .str("file")
+            obj["encoding"] = .str(f.encoding)
+            obj["exec"] = .bool(f.is_exec)
+            obj["size"] = .int(f.size)
+            obj["sha256"] = .str(f.sha256)
+        }
+    }
+    Change { path: rel, op, payload: .object(obj) }
+}
+
+fn emit_subtree(op: str, root: str, rel: str, mut changes: Vec(Change)) !alloc !fs -> Result(unit) {
+    let full = join_path(root, rel)
+    let e = classify(full)?
+    changes.push(emit_entry(op, rel, e))
+    if let .dir = e {
+        for name in fs.list(full)? {
+            emit_subtree(op, root, "${rel}/${name}", mut changes)?
+        }
+    }
+    .ok
+}
+
+fn diff_dirs(left_root: str, right_root: str, rel_prefix: str, mut changes: Vec(Change)) !alloc !fs -> Result(unit) {
+    let l_dir = if rel_prefix == "" { left_root } else { join_path(left_root, rel_prefix) }
+    let r_dir = if rel_prefix == "" { right_root } else { join_path(right_root, rel_prefix) }
+    let l_list = fs.list(l_dir)?
+    let r_list = fs.list(r_dir)?
+    let l_set: HashSet(str) = HashSet.from(l_list)
+    let r_set: HashSet(str) = HashSet.from(r_list)
+    let names: Vec(str) = []
+    for x in l_list { names.push(x) }
+    for x in r_list { if !l_set.contains(x) { names.push(x) } }
+    names.sort()
+    for name in names {
+        let rel = if rel_prefix == "" { name } else { "${rel_prefix}/${name}" }
+        let in_l = l_set.contains(name)
+        let in_r = r_set.contains(name)
+        if in_l && !in_r {
+            emit_subtree("del", left_root, rel, mut changes)?
+        } else if in_r && !in_l {
+            emit_subtree("add", right_root, rel, mut changes)?
+        } else {
+            let le = classify(join_path(left_root, rel))?
+            let re = classify(join_path(right_root, rel))?
+            let lk = kind_name(le)
+            let rk = kind_name(re)
+            if lk != rk {
+                let obj: HashMap(str, json.Value) = HashMap.new()
+                obj["op"] = .str("type")
+                obj["path"] = .str(rel)
+                obj["from"] = .str(lk)
+                obj["to"] = .str(rk)
+                changes.push(Change { path: rel, op: "type", payload: .object(obj) })
+            } else {
+                match le {
+                    .dir => diff_dirs(left_root, right_root, rel, mut changes)?
+                    .link(lt) => {
+                        if let .link(rt) = re && lt != rt {
+                            let obj: HashMap(str, json.Value) = HashMap.new()
+                            obj["op"] = .str("mod")
+                            obj["path"] = .str(rel)
+                            obj["kind"] = .str("link")
+                            obj["from"] = .str(lt)
+                            obj["to"] = .str(rt)
+                            changes.push(Change { path: rel, op: "mod", payload: .object(obj) })
+                        }
+                    }
+                    .file(lf) => {
+                        if let .file(rf) = re {
+                            let content = lf.raw != rf.raw
+                            let mode = lf.is_exec != rf.is_exec
+                            if content || mode {
+                                let obj: HashMap(str, json.Value) = HashMap.new()
+                                obj["op"] = .str("mod")
+                                obj["path"] = .str(rel)
+                                obj["kind"] = .str("file")
+                                obj["content"] = .bool(content)
+                                obj["mode"] = .bool(mode)
+                                obj["from_encoding"] = .str(lf.encoding)
+                                obj["to_encoding"] = .str(rf.encoding)
+                                obj["from_exec"] = .bool(lf.is_exec)
+                                obj["to_exec"] = .bool(rf.is_exec)
+                                obj["from_size"] = .int(lf.size)
+                                obj["to_size"] = .int(rf.size)
+                                obj["from_sha256"] = .str(lf.sha256)
+                                obj["to_sha256"] = .str(rf.sha256)
+                                changes.push(Change { path: rel, op: "mod", payload: .object(obj) })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .ok
+}
+
+fn run_diff(args: Vec(str)) !alloc !fs -> Result(str) {
+    if args.len() != 2 { return .err(error("args")) }
+    let left = strip_slashes(args[0])
+    let right = strip_slashes(args[1])
+    if !fs.is_dir(left) || !fs.is_dir(right) { return .err(error("not dir")) }
+    let changes: Vec(Change) = []
+    diff_dirs(left, right, "", mut changes)?
+    changes.sort_by(|a, b| a.path < b.path)
+    let add_n = 0
+    let del_n = 0
+    let mod_n = 0
+    let type_n = 0
+    let items: Vec(json.Value) = []
+    for c in changes {
+        match c.op {
+            "add" => add_n += 1
+            "del" => del_n += 1
+            "mod" => mod_n += 1
+            "type" => type_n += 1
+            _ => {}
+        }
+        items.push(c.payload)
+    }
+    let summary: HashMap(str, json.Value) = HashMap.new()
+    summary["add"] = .int(add_n)
+    summary["del"] = .int(del_n)
+    summary["mod"] = .int(mod_n)
+    summary["type"] = .int(type_n)
+    let root: HashMap(str, json.Value) = HashMap.new()
+    root["summary"] = .object(summary)
+    root["changes"] = .list(items)
+    .ok(json.Value.object(root).to_text())
+}
+
+fn main() !alloc !env !fs !io -> i64 {
+    match run_diff(env.args()) {
+        .ok(out) => {
+            print(out)
+            0
+        }
+        .err(_) => {
+            print("ERR")
+            2
+        }
+    }
+}

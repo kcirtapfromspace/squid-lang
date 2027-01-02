@@ -1,0 +1,319 @@
+import "std/io"
+import "std/time"
+
+enum Tz {
+    fixed(i64)
+    iana(time.Zone)
+}
+
+fn Tz.offset(self: Tz, unix: i64) -> i64 {
+    match self {
+        .fixed(off) => off
+        .iana(z) => z.offset(unix)
+    }
+}
+
+fn Tz.at(self: Tz, unix: i64) -> time.DateTime {
+    match self {
+        .fixed(off) => {
+            let local = unix + off
+            let days = if local >= 0 { local / 86400 } else { (local - 86399) / 86400 }
+            let rem = local - days * 86400
+            let d = time.Date.from_days(days)
+            time.DateTime { date: d, hour: rem / 3600, minute: (rem % 3600) / 60, second: rem % 60, offset: off, zone: "" }
+        }
+        .iana(z) => z.at(unix)
+    }
+}
+
+fn is_ascii_digits(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+fn parse_uint(s: str) -> Option(i64) {
+    if !is_ascii_digits(s) { return .none }
+    s.to_i64()
+}
+
+fn parse_offset(s: str) -> Option(i64) {
+    if s.len() != 6 || s.byte(3) != ':' { return .none }
+    let sign = match s.byte(0) {
+        '+' => 1
+        '-' => -1
+        _ => return .none
+    }
+    let hh = parse_uint(s[1..3])?
+    let mm = parse_uint(s[4..6])?
+    if hh > 14 || mm > 59 || (hh == 14 && mm > 0) { return .none }
+    if sign == -1 && hh == 0 && mm == 0 { return .none }
+    .some(sign * (hh * 3600 + mm * 60))
+}
+
+fn valid_iana_name(s: str) !alloc -> bool {
+    if s.len() == 0 || s.starts_with("/") || s.ends_with("/") { return false }
+    for part in s.split("/") {
+        if part.len() == 0 || part == ".." || part == "." { return false }
+        for i in 0..part.len() {
+            let c = part.byte(i)
+            let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '+' || c == '-'
+            if !ok { return false }
+        }
+    }
+    true
+}
+
+fn parse_zone(s: str) !alloc !fs -> Option(Tz) {
+    if s == "UTC" { return .some(.fixed(0)) }
+    if let .some(off) = parse_offset(s) { return .some(.fixed(off)) }
+    if !valid_iana_name(s) { return .none }
+    match time.Zone.load(s) {
+        .ok(z) => .some(.iana(z))
+        .err(_) => .none
+    }
+}
+
+fn parse_date(s: str) -> Option(time.Date) {
+    if s.len() != 10 || s.byte(4) != '-' || s.byte(7) != '-' { return .none }
+    let y = parse_uint(s[0..4])?
+    let mo = parse_uint(s[5..7])?
+    let d = parse_uint(s[8..10])?
+    if y < 1970 || y > 2200 { return .none }
+    let dt = time.Date { year: y, month: mo, day: d }
+    if !dt.valid() { return .none }
+    .some(dt)
+}
+
+fn parse_timestamp(s: str) -> Option(i64) {
+    if s.len() < 20 || s.byte(10) != 'T' || s.byte(13) != ':' || s.byte(16) != ':' { return .none }
+    let d = parse_date(s[0..10])?
+    let hh = parse_uint(s[11..13])?
+    let mm = parse_uint(s[14..16])?
+    let ss = parse_uint(s[17..19])?
+    if hh > 23 || mm > 59 || ss > 59 { return .none }
+    let tz_part = s[19..]
+    let off = if tz_part == "Z" { 0 } else { parse_offset(tz_part)? }
+    let dt = time.DateTime { date: d, hour: hh, minute: mm, second: ss, offset: off, zone: "" }
+    .some(dt.to_unix())
+}
+
+fn name_value(tok: str, kind: i64) !alloc -> Option(i64) {
+    let up = tok.upper()
+    if kind == 1 {
+        return match up {
+            "JAN" => .some(1)
+            "FEB" => .some(2)
+            "MAR" => .some(3)
+            "APR" => .some(4)
+            "MAY" => .some(5)
+            "JUN" => .some(6)
+            "JUL" => .some(7)
+            "AUG" => .some(8)
+            "SEP" => .some(9)
+            "OCT" => .some(10)
+            "NOV" => .some(11)
+            "DEC" => .some(12)
+            _ => .none
+        }
+    }
+    if kind == 2 {
+        return match up {
+            "SUN" => .some(0)
+            "MON" => .some(1)
+            "TUE" => .some(2)
+            "WED" => .some(3)
+            "THU" => .some(4)
+            "FRI" => .some(5)
+            "SAT" => .some(6)
+            _ => .none
+        }
+    }
+    .none
+}
+
+fn parse_atom(tok: str, lo: i64, hi: i64, kind: i64) !alloc -> Option(i64) {
+    if let .some(v) = name_value(tok, kind) { return .some(v) }
+    let v = parse_uint(tok)?
+    if v < lo || v > hi { return .none }
+    .some(v)
+}
+
+fn parse_field(expr: str, lo: i64, hi: i64, kind: i64, map_seven: bool) !alloc -> Option(Vec(i64)) {
+    if expr.len() == 0 { return .none }
+    let seen: HashSet(i64) = HashSet.new()
+    for part in expr.split(",") {
+        if part.len() == 0 { return .none }
+        let step = 1
+        let base = part
+        let has_slash = part.contains("/")
+        if has_slash {
+            let pieces = part.split("/")
+            if pieces.len() != 2 { return .none }
+            base = pieces[0]
+            let s = parse_uint(pieces[1])?
+            if s < 1 || s > 2147483647 { return .none }
+            step = s
+        }
+        let start = 0
+        let end = 0
+        if base == "*" {
+            start = lo
+            end = hi
+        } else if base.contains("-") {
+            let ab = base.split("-")
+            if ab.len() != 2 { return .none }
+            start = parse_atom(ab[0], lo, hi, kind)?
+            end = parse_atom(ab[1], lo, hi, kind)?
+            if start > end { return .none }
+        } else {
+            if has_slash { return .none }
+            let v = parse_atom(base, lo, hi, kind)?
+            start = v
+            end = v
+        }
+        let v = start
+        while v <= end {
+            seen.insert(if map_seven && v == 7 { 0 } else { v })
+            if v > end - step { break }
+            v += step
+        }
+    }
+    let out: Vec(i64) = []
+    for v in lo..hi + 1 {
+        if seen.contains(v) { out.push(v) }
+    }
+    .some(out)
+}
+
+struct Hit {
+    unix: i64
+    dt: time.DateTime
+}
+
+fn resolve_earliest(tz: Tz, d: time.Date, hour: i64, minute: i64) !alloc -> Option(Hit) {
+    let naive_u = d.days() * 86400 + hour * 3600 + minute * 60
+    let best: Option(Hit) = .none
+    for delta in [-50400, -28800, 0, 28800, 50400] {
+        let off = tz.offset(naive_u + delta)
+        let u = naive_u - off
+        let dt = tz.at(u)
+        if dt.date == d && dt.hour == hour && dt.minute == minute && dt.second == 0 {
+            match best {
+                .none => best = .some(Hit { unix: u, dt })
+                .some(prev) => { if u < prev.unix { best = .some(Hit { unix: u, dt }) } }
+            }
+        }
+    }
+    best
+}
+
+fn pad2(n: i64) !alloc -> str { "${n}".pad_start(2, "0") }
+fn pad4(n: i64) !alloc -> str { "${n}".pad_start(4, "0") }
+
+fn format_dt(dt: time.DateTime) !alloc -> str {
+    let sign = if dt.offset >= 0 { "+" } else { "-" }
+    let aoff = dt.offset.abs() / 60
+    let oh = aoff / 60
+    let om = aoff % 60
+    "${pad4(dt.date.year)}-${pad2(dt.date.month)}-${pad2(dt.date.day)}T${pad2(dt.hour)}:${pad2(dt.minute)}:00${sign}${pad2(oh)}:${pad2(om)}"
+}
+
+fn solve() !alloc !fs !io -> Option(str) {
+    let raw = io.read_bytes()
+    let text = str.from_utf8(raw)?
+    if text.len() == 0 || text.contains("\r") { return .none }
+    if text.ends_with("\n") { text = text[..text.len() - 1] }
+    if text.len() == 0 { return .none }
+    let lines = text.split("\n")
+    let seen: HashMap(str, Vec(str)) = HashMap.new()
+    let excludes: HashSet(i64) = HashSet.new()
+    for line in lines {
+        if line.len() == 0 || line.starts_with(" ") || line.ends_with(" ") || line.contains("  ") { return .none }
+        let parts = line.split(" ")
+        let cmd = parts[0]
+        if cmd == "TZ" || cmd == "START" || cmd == "END" || cmd == "LIMIT" || cmd == "CRON" {
+            if seen.contains(cmd) { return .none }
+            seen[cmd] = parts[1..]
+        } else if cmd == "EXCLUDE" {
+            if parts.len() != 2 { return .none }
+            let d = parse_date(parts[1])?
+            excludes.insert(d.days())
+        } else {
+            return .none
+        }
+    }
+    if seen.len() != 5 { return .none }
+    let tz_args = seen.get("TZ")?
+    let start_args = seen.get("START")?
+    let end_args = seen.get("END")?
+    let lim_args = seen.get("LIMIT")?
+    let cron_args = seen.get("CRON")?
+    if tz_args.len() != 1 || start_args.len() != 1 || end_args.len() != 1 || lim_args.len() != 1 || cron_args.len() != 5 { return .none }
+
+    let tz = parse_zone(tz_args[0])?
+    let start_u = parse_timestamp(start_args[0])?
+    let end_u = parse_timestamp(end_args[0])?
+    if end_u < start_u { return .none }
+    let lim_s = lim_args[0]
+    let limit = parse_uint(lim_s)?
+    if limit > 1000 || "${limit}" != lim_s { return .none }
+
+    let mins = parse_field(cron_args[0], 0, 59, 0, false)?
+    let hours = parse_field(cron_args[1], 0, 23, 0, false)?
+    let doms = parse_field(cron_args[2], 1, 31, 0, false)?
+    let mons = parse_field(cron_args[3], 1, 12, 1, false)?
+    let dows = parse_field(cron_args[4], 0, 7, 2, true)?
+    let dom_set: HashSet(i64) = HashSet.from(doms)
+    let mon_set: HashSet(i64) = HashSet.from(mons)
+    let dow_set: HashSet(i64) = HashSet.from(dows)
+    let dom_star = cron_args[2].starts_with("*")
+    let dow_star = cron_args[4].starts_with("*")
+
+    if limit == 0 { return .some("COUNT 0\n") }
+
+    let cur = tz.at(start_u).date.add_days(-1)
+    let end_day = tz.at(end_u).date.add_days(1).days()
+    let hits: Vec(Hit) = []
+    while cur.days() <= end_day && hits.len() < limit {
+        if !mon_set.contains(cur.month) {
+            cur = if cur.month == 12 { time.Date { year: cur.year + 1, month: 1, day: 1 } } else { time.Date { year: cur.year, month: cur.month + 1, day: 1 } }
+            continue
+        }
+        if !excludes.contains(cur.days()) {
+            let dow = cur.weekday() % 7 // Sun=7->0, Mon=1..Sat=6
+            let dom_ok = dom_set.contains(cur.day)
+            let dow_ok = dow_set.contains(dow)
+            let day_ok = if dom_star || dow_star { dom_ok && dow_ok } else { dom_ok || dow_ok }
+            if day_ok {
+                for hh in hours {
+                    for mm in mins {
+                        if let .some(h) = resolve_earliest(tz, cur, hh, mm) {
+                            if h.unix >= start_u && h.unix <= end_u {
+                                hits.push(h)
+                                if hits.len() >= limit { break }
+                            }
+                        }
+                    }
+                    if hits.len() >= limit { break }
+                }
+            }
+        }
+        cur = cur.add_days(1)
+    }
+    hits.sort_by(|a, b| a.unix < b.unix)
+    let out = ""
+    for h in hits { out += format_dt(h.dt) + "\n" }
+    out += "COUNT ${hits.len()}\n"
+    .some(out)
+}
+
+fn main() !alloc !fs !io {
+    match solve() {
+        .some(out) => { let _ = io.write_bytes(out.bytes()) }
+        .none => print("ERR")
+    }
+}

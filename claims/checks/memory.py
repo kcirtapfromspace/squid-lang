@@ -193,7 +193,9 @@ def suite(base, name, *args):
     if not ended: return {"case": case, "outcome": "unclear", "said": "it was not done in time"}
     said = (p.stdout + p.stderr).decode(errors="replace")
     if p.returncode == 0: return {"case": case, "outcome": "held", "count": 0}
-    return {"case": case, "outcome": "unclear" if TOOLS.search(said) else "broken", "said": said.strip()[-600:]}
+    outcome = "unclear" if TOOLS.search(said) else "broken"
+    if outcome == "broken": full.set()
+    return {"case": case, "outcome": outcome, "said": said.strip()[-600:]}
 
 
 def main():
@@ -220,10 +222,11 @@ def batch(base, seed, times):
         return 2 if wrong["outcome"] == "unclear" else 1
     worst = 0
     with cf.ThreadPoolExecutor(int(os.environ.get("SQUID_TEST_JOBS", 4))) as pool:
+        # Start the deterministic suites alongside the first random programs so a finding there does not wait behind all 76 programs.
+        others = [pool.submit(suite, base, "alias.py"), pool.submit(suite, base, "lengths.py", "20", str(seed))]
         # The makers take turns, so that a finding of one does not wait for all of another.
         jobs = sorted(((i / SIZE[m], m, seed + i) for m in SIZE for i in range(SIZE[m] * times)))
         futures = {pool.submit(trial, m, s, base): (m, s) for _, m, s in jobs}
-        others = [pool.submit(suite, base, "alias.py"), pool.submit(suite, base, "lengths.py", "20", str(seed))]
         ended, traps, tried = dict.fromkeys(SIZE, 0), dict.fromkeys(SIZE, 0), dict.fromkeys(SIZE, 0)
         # As they end, so that a finding is said at once; and a program on which the check itself fails is unclear, and takes nothing from the others.
         for f in cf.as_completed(futures):

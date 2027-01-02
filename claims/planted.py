@@ -70,6 +70,10 @@ FAULTS = [
     ("memory", "`f(mut a, a.x)`: what is read from the variable that the call changes is not copied", BOTH, [(CODE, "            if (!v.owned and a.node.kind != .str) if (g.holder(a.node)) |r| for (args) |x| {\n                if (x.is_mut and root(x.node) == r) {", "            if (!v.owned and a.node.kind != .str) if (g.holder(a.node)) |r| for (args) |x| {\n                if (x.is_mut and root(x.node) == r and a.is_mut) {")]),
     ("memory", "`xs.insert(0, xs[1])`: what a function of the library reads from the list that it changes is not copied", BOTH, [(CODE, "            } else if (!v.owned and !copes and a.node.kind != .str) if (g.holder(a.node)) |r| for (args) |x| {\n                if (x.is_mut and root(x.node) == r) {", "            } else if (!v.owned and !copes and a.node.kind != .str) if (g.holder(a.node)) |r| for (args) |x| {\n                if (x.is_mut and root(x.node) == r and a.is_mut) {")]),
     ("memory", "`xs.extend(xs[a..b])` reads the old elements after the list has moved", BOTH, [(HEAD, "    if (same) more = x;\n", "")]),
+    # The claim `twins`, by the one who wrote its check: one compiler disagrees with the other.
+    ("twins", "the Zig compiler names temporaries differently from the self-hosted compiler", BOTH, [(CODE, 'return f.g.fmt("t{d}", .{f.n});', 'return f.g.fmt("tmp_{d}", .{f.n});')]),
+    ("twins", "the Zig compiler phrases an unknown guide topic differently", BOTH, [(MAIN, 'fatal("the guide has no topic {s}. There are {s}", .{ topic, names });', 'fatal("unknown guide topic {s}. Available: {s}", .{ topic, names });')]),
+    ("twins", "the Zig compiler formats diagnostic carets differently", BOTH, [("compiler/diag.zig", "try w.writeByte('^');", "try w.writeByte('~');")]),
 ]
 
 # By somebody who had not seen the checks, and who wanted them to miss something.

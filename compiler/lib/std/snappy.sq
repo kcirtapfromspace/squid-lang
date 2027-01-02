@@ -362,14 +362,21 @@ pub fn decompress_with(data: Vec(u8), options: Options) !alloc -> Result(Vec(u8)
     let max_size = min(options.max_size, 4611686018427387903)
     if data.is_empty() { return .err(bad("empty input")) }
     let tbl = crc32c_table()
-    let out: Vec(u8) = []
-    out.reserve(min(options.max_size, min(data.len(), 8388608) * 2))
+    let parts: Vec(Vec(u8)) = []
+    let cur: Vec(u8) = []
+    let total = 0
+    cur.reserve(min(max_size, 65536))
     let pos = 0
     let n = data.len()
     let seen_id = false
     while pos < n
-        invariant 0 <= pos && pos <= n && out.len() <= max_size
+        invariant 0 <= pos && pos <= n && 0 <= total && total <= max_size && cur.len() <= max_size - total
     {
+        if cur.len() >= 4194304 {
+            total += cur.len()
+            parts.push(cur)
+            cur = []
+        }
         if n - pos < 4 { return .err(bad("truncated chunk header")) }
         let kind = data[pos].to_i64()
         let clen = data[pos + 1].to_i64() + data[pos + 2].to_i64() * 256 + data[pos + 3].to_i64() * 65536
@@ -384,27 +391,32 @@ pub fn decompress_with(data: Vec(u8), options: Options) !alloc -> Result(Vec(u8)
         } else if kind == 0x00 {
             if clen < 4 { return .err(bad("short compressed chunk")) }
             let want = bytes.u32_le(data, cstart)
-            let before = out.len()
-            let cap = min(65536, max_size - before)
-            decode_block_into(data, cstart + 4, cstart + clen, cap, mut out)?
-            if mask_crc(crc32c_slice(tbl, out, before, out.len() - before)) != want {
+            let before = cur.len()
+            let cap = min(65536, max_size - total - before)
+            decode_block_into(data, cstart + 4, cstart + clen, cap, mut cur)?
+            if mask_crc(crc32c_slice(tbl, cur, before, cur.len() - before)) != want {
                 return .err(bad("bad chunk checksum"))
             }
         } else if kind == 0x01 {
             if clen < 4 || clen - 4 > 65536 { return .err(bad("invalid uncompressed chunk size")) }
             let want = bytes.u32_le(data, cstart)
             let raw_len = clen - 4
-            if raw_len > max_size - out.len() { return .err(bad("output exceeds limit")) }
+            if raw_len > max_size - total - cur.len() { return .err(bad("output exceeds limit")) }
             if mask_crc(crc32c_slice(tbl, data, cstart + 4, raw_len)) != want {
                 return .err(bad("bad chunk checksum"))
             }
-            copy_bytes(mut out, data, cstart + 4, raw_len)
+            copy_bytes(mut cur, data, cstart + 4, raw_len)
         } else if kind == 0xfe || (kind >= 0x80 && kind <= 0xfd) {
             continue
         } else {
             return .err(bad("unsupported chunk type"))
         }
     }
+    if parts.is_empty() { return .ok(cur) }
+    let out: Vec(u8) = []
+    out.reserve(total + cur.len())
+    for p in parts { out.extend(p) }
+    out.extend(cur)
     .ok(out)
 }
 

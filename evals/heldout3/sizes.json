@@ -1,0 +1,14 @@
+{
+  "dijkstra_grid": 320,
+  "expr_eval": 20000,
+  "interval_sweep": 150000,
+  "multi_pattern": 2000000,
+  "lz77_codec": 300000,
+  "pagerank_csr": 40000,
+  "lru_cache": 300000,
+  "segtree_range": 80000,
+  "proto_frames": 40000,
+  "par_prime_sieve": 24000000,
+  "merkle_proofs": 16384,
+  "myers_diff": 1200
+}

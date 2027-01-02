@@ -1,0 +1,166 @@
+import "std/env"
+import "std/task"
+
+const WORKERS: i64 = 4
+const SEG_SIZE: i64 = 32768
+
+struct WorkerResult {
+    count: i64
+    twins: i64
+    first_prime: i64
+    last_prime: i64
+    sum_primes: i64
+    xor_hash: u64
+}
+
+fn isqrt(n: i64) -> i64 {
+    let x = n.to_f64().sqrt().to_i64()
+    while (x + 1) * (x + 1) <= n {
+        x += 1
+    }
+    while x * x > n {
+        x -= 1
+    }
+    x
+}
+
+fn compute_base_primes(root: i64) !alloc -> Vec(i64) {
+    let is_comp = Vec.filled(root + 1, false)
+    let p = 3
+    while p * p <= root {
+        if !is_comp[p] {
+            let m = p * p
+            while m <= root {
+                is_comp[m] = true
+                m += p * 2
+            }
+        }
+        p += 2
+    }
+    let primes: Vec(i64) = []
+    let q = 3
+    while q <= root {
+        if !is_comp[q] {
+            primes.push(q)
+        }
+        q += 2
+    }
+    primes
+}
+
+fn sieve_range(chunk_start: i64, chunk_end: i64, base_primes: Vec(i64)) !alloc -> WorkerResult {
+    let seg = Vec.filled(SEG_SIZE, 0.to_u8())
+    let count = 0
+    let twins = 0
+    let first_prime = 0
+    let last_prime = 0
+    let sum_primes = 0
+    let xor_hash: u64 = 0
+    let num_base = base_primes.len()
+
+    let blk_start = chunk_start
+    while blk_start < chunk_end {
+        let blk_end = blk_start + SEG_SIZE
+        if blk_end > chunk_end {
+            blk_end = chunk_end
+        }
+        let blen = blk_end - blk_start
+        for i in 0..blen {
+            seg[i] = 0
+        }
+
+        let lo_val = blk_start * 2 + 3
+        let hi_val = (blk_end - 1) * 2 + 3
+
+        for bi in 0..num_base {
+            let p = base_primes[bi]
+            let p2 = p * p
+            if p2 > hi_val {
+                break
+            }
+            let first = if p2 >= lo_val {
+                p2
+            } else {
+                let m = ((lo_val + p - 1) / p) * p
+                if m % 2 == 0 { m + p } else { m }
+            }
+            let k = (first - lo_val) / 2
+            while k < blen {
+                seg[k] = 1
+                k += p
+            }
+        }
+
+        for k in 0..blen {
+            if seg[k] == 0 {
+                let val = lo_val + k * 2
+                count += 1
+                if first_prime == 0 {
+                    first_prime = val
+                }
+                if last_prime != 0 && val - last_prime == 2 {
+                    twins += 1
+                }
+                last_prime = val
+                sum_primes += val
+                xor_hash = xor_hash ^ val.to_u64().wrapping_mul(0x9e3779b97f4a7c15)
+            }
+        }
+
+        blk_start = blk_end
+    }
+
+    WorkerResult { count, twins, first_prime, last_prime, sum_primes, xor_hash }
+}
+
+fn parse_size(default_val: i64) !alloc !env -> i64 {
+    match env.args().first() {
+        .some(s) => s.to_i64() ?? default_val
+        .none => default_val
+    }
+}
+
+fn main() !alloc !env !io !thread {
+    let limit = parse_size(24000000)
+    if limit < 100 {
+        limit = 100
+    }
+    let root = isqrt(limit)
+    let base_primes = compute_base_primes(root)
+    let total_odds = (limit - 1) / 2
+
+    let results: Vec(WorkerResult) = task.group(|mut g| {
+        let handles: Vec(task.Task(WorkerResult)) = []
+        for w in 0..WORKERS {
+            let start = (total_odds * w) / WORKERS
+            let end = (total_odds * (w + 1)) / WORKERS
+            handles.push(g.spawn(|| sieve_range(start, end, base_primes)))
+        }
+        let out: Vec(WorkerResult) = []
+        for h in handles {
+            out.push(h.join())
+        }
+        out
+    })
+
+    let total_count = 1
+    let total_twins = 0
+    let total_sum = 2
+    let total_xor: u64 = (2.to_u64()).wrapping_mul(0x9e3779b97f4a7c15)
+    let prev_last = 2
+
+    for r in results {
+        if r.count > 0 {
+            if r.first_prime - prev_last == 2 {
+                total_twins += 1
+            }
+            prev_last = r.last_prime
+        }
+        total_count += r.count
+        total_twins += r.twins
+        total_sum += r.sum_primes
+        total_xor = total_xor ^ r.xor_hash
+    }
+
+    print("par_prime_sieve limit=${limit} workers=${WORKERS} primes=${total_count} twins=${total_twins} last=${prev_last} sum=${total_sum} xor=${total_xor}")
+}
