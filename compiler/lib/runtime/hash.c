@@ -8,6 +8,12 @@ static bool sqx_hash_constant_time_eq(SqVec *a, SqVec *b) {
     return diff == 0;
 }
 
+/// Comes out as it went in, but the C compiler does not know that.
+static inline uint64_t sqx_hash_hidden(uint64_t x) {
+    __asm__("" : "+r"(x));
+    return x;
+}
+
 #ifdef __APPLE__
 #include <CommonCrypto/CommonDigest.h>
 

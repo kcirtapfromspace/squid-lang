@@ -11,7 +11,8 @@ pub struct Dep {
 }
 
 /// What is left of `!fs` and `!net` to the finished program. `runtime/confine.c` reads the text: a line for each, `r`, `w`, `l` or `c` first.
-pub struct Limits { files: bool = false, network: bool = false, text: str = "" }
+/// `graphics` is the other way round: the card is refused to every program that does not ask for it here.
+pub struct Limits { files: bool = false, network: bool = false, graphics: bool = false, text: str = "" }
 
 pub struct Manifest {
     name: str = ""
@@ -154,8 +155,13 @@ fn Reader.text(self, k: str, v: Value) !alloc -> Result(str, Failure) {
 }
 
 fn Reader.limit(self, mut limits: Limits, k: str, v: Value) !alloc -> Result(unit, Failure) {
+    if k == "graphics" {
+        let .boolean(on) = v else { return .err(self.fail("`graphics` is `true` or `false`")) }
+        limits.graphics = on
+        return .ok
+    }
     if !["read", "write", "listen", "connect"].contains(k) {
-        return .err(self.fail("`[limits]` has no setting `${k}`; there are read, write, listen and connect"))
+        return .err(self.fail("`[limits]` has no setting `${k}`; there are read, write, listen, connect and graphics"))
     }
     let example = match k { "listen" => "8080", "connect" => "\"example.com:443\"", _ => "\"data\"" }
     let wrong = "`${k}` is a list: `${k} = [${example}]`"
@@ -364,9 +370,12 @@ test "manifest errors point at the line being read" {
 
 test "limits" {
     let l = parse("[limits]\nread = [\"data\", \"/etc/x\"]\nlisten = [8080, 0]\nconnect = [\"a.example:443\", \"[::1]:80\", \"*:25\", \"*\"]\n")?.limits
-    assert(l.files && l.network)
+    assert(l.files && l.network && !l.graphics)
+    assert(parse("[limits]\ngraphics = true\n")?.limits.graphics)
+    assert(!parse("[limits]\ngraphics = false\n")?.limits.graphics)
     assert_eq(l.text, "rdata\nr/etc/x\nl8080\nl0\nca.example:443\nc[::1]:80\nc*:25\nc*\n")
     let wrong = [
+        "graphics = 1", "graphics = \"true\"", "graphics = []",
         "read = \"data\"", "read = [\"\"]", "listen = [65536]", "listen = [\"x\"]", "connect = [\"a.example\"]", "connect = [\"a.example:0\"]",
         "connect = [\"a b:1\"]", "connect = [\"https://a.example:443\"]", "connect = [\":80\"]", "run = []",
         "read = [123]", "connect = [443]", "connect = [\"[abc]:443\"]", "connect = [\"[1::2::3]:443\"]", "connect = [\"[1:2:3:4:5:6:7]:443\"]",

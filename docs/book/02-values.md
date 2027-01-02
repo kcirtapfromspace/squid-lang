@@ -133,10 +133,11 @@ INFO: 1 [4]
 
 `start` is worked out whether the key is there or not. `0`, `[]` and a struct of numbers cost nothing. A list with
 something in it or text that is put together is made and thrown away each time the key is there; where that is nearly
-always, ask first: `if !m.contains(k) { m[k] = [first] }`.
+always, use `m.entry_with(k, || [first])`, which calls the closure only when the key is missing (or ask first:
+`if !m.contains(k) { m[k] = [first] }`).
 
-Read as a value, `m.entry(k, start)` gives a copy of what is there and still makes the entry, so the map must be one
-that you may change. To look without changing the map, write `m.get(k) ?? start`.
+Read as a value, `m.entry(k, start)` and `m.entry_with(k, || start)` give a copy of what is there and still make the
+entry, so the map must be one that you may change. To look without changing the map, write `m.get(k) ?? start`.
 
 ## Copies and why there are no references
 
@@ -162,6 +163,11 @@ Copying does not duplicate elements immediately. Strings, lists and maps keep a 
 is greater than one, the runtime allocates a fresh buffer, copies the elements, and writes into the new copy. If only
 one variable holds the buffer, the write happens in place. Because any mutation of a list or map may need to copy,
 `push`, `xs[i] = x` and `m[k] = v` carry `!alloc`.
+
+`let row = grid[i]` or `let style = page.styles[n]` makes no copy at all, not even of a large struct, if nothing changes the name or the variable
+it was taken from as long as the name is still read. So `let old = grid[i][j]` before `grid[i][j] = new` costs nothing, and the list changes in place.
+Any change of that variable counts, also of another field: in a method, `self.count += 1` between `let row = self.rows[i]` and the last use of `row` makes
+the copy. A name that is read in a `defer` of the same block always gets its copy. And if the type keeps something open, like a file, the name counts as read until its block ends.
 
 Squid leaves references out of the type system so that no value can hold a pointer into another variable. Without
 references, code cannot produce dangling pointers, aliasing writes or data races, and functions need no lifetime

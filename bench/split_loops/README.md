@@ -1,12 +1,12 @@
-# Squid loops in Calamari
+# Split-build vector and byte loops
 
-From the Squid root, point the baseline at a second checkout built from 7ff9cb5. Use the same toolchain for both. With a macOS baseline the limit below fails if the new build takes over half as many instructions. Without a baseline this checks output and reports the current counts. On other platforms it checks the output only.
+From the Squid root, point the baseline at a second compiler binary to compare retired instructions. Use the same toolchain for both. With a macOS baseline the limit below fails if the new build takes over half as many instructions. Without a baseline this checks output and reports the current counts. On other platforms it checks the output only.
 
 ```sh
-python3 bench/calamari/run.py zig-out/bin/squidc-self --baseline /path/to/old/squidc-self --max-ratio 0.5
+python3 bench/split_loops/run.py zig-out/bin/squidc-self --baseline /path/to/old/squidc-self --max-ratio 0.5
 ```
 
-Adapted from Calamari 1fece23. The runner generates 400 functions in a temporary directory to exercise the same C build split as a large program. It builds the source independently with each compiler, alternates the run order five times, checks the output every time and takes medians. No emitted C is edited. The loop shifts bytes and words. The second program checks four different byte access patterns with the new compiler only. The printed ratios measure the loop program on this machine. They do not measure browser frame rates.
+The runner generates 400 functions in a temporary directory to exercise the same C build split as a large program. It builds the source independently with each compiler, alternates the run order five times, checks the output every time and takes medians. No emitted C is edited. The loop shifts bytes and words. The second program checks four different byte access patterns with the new compiler only. The printed ratios measure the loop program on this machine.
 
 ## Reproduce the other checks
 

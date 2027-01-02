@@ -29,6 +29,34 @@ fn branch(left: bool) !alloc !io {
     print(xs)
 }
 
+struct Bag {
+    items: Vec(str)
+    pad: [i64; 8] = [0; 8]
+}
+
+fn generalized() !alloc !io {
+    // Vec(str), HashMap, and managed structs release dead aliases early too.
+    let words = ["a" + "1", "b" + "2"]
+    let w_old = words
+    print(w_old[0])
+    words.push("c" + "3")
+    print(words)
+
+    let m: HashMap(str, Vec(i64)) = HashMap.new()
+    m["k"] = [1, 2]
+    let m_old = m
+    print(m_old["k"])
+    m["k"].push(3)
+    print(m["k"])
+
+    // Direct alias of a managed struct followed by a `let` view into it.
+    let bag = Bag { items: ["x" + "1", "y" + "2"] }
+    let alias = bag
+    bag = Bag { items: ["new"] }
+    let first = alias.items[0]
+    print("${bag.items} ${first}")
+}
+
 fn main() !alloc !io {
     let xs = [1, 2]
     let saved = xs
@@ -52,4 +80,5 @@ fn main() !alloc !io {
     branch(false)
     print(check(true))
     print(check(false))
+    generalized()
 }

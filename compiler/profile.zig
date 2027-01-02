@@ -45,6 +45,7 @@ pub const Profile = struct {
     outside: i64 = 0,
     folded: std.StringArrayHashMapUnmanaged(i64) = .empty,
     want_folded: bool = false,
+    exact_copies: bool = false,
     // For the sample at hand. There can be millions, of only a few kinds.
     stack: std.ArrayList(Frame) = .empty,
     key: std.ArrayList(u8) = .empty,
@@ -134,22 +135,11 @@ pub const Profile = struct {
             const r = std.process.run(p.a, p.io, .{ .argv = argv }) catch continue;
             if (r.term == .exited and r.term.exited == 0) break r.stdout;
         } else return error.NoSymbolizer;
+        if (mac) return p.macFrames(own, text);
         var here: std.ArrayList(Frame) = .empty;
         var i: usize = 0;
         var lines = std.mem.splitScalar(u8, text, '\n');
-        if (mac) {
-            // "name (in program) (/path/file:12)", a line for each function, and an empty one after each address.
-            while (lines.next()) |l| {
-                if (l.len > 0) {
-                    const name = l[0 .. std.mem.indexOf(u8, l, " (in ") orelse l.len];
-                    try here.append(p.a, try p.frame(name, std.mem.trimEnd(u8, l[name.len..], ")")));
-                } else if (here.items.len > 0) {
-                    if (i < own.len) try p.frames.put(p.a, own[i], try here.toOwnedSlice(p.a));
-                    here = .empty;
-                    i += 1;
-                }
-            }
-        } else while (lines.next()) |l| {
+        while (lines.next()) |l| {
             // The address, then "name" and "/path/file:12" for each function.
             if (std.mem.startsWith(u8, l, "0x") or l.len == 0) {
                 if (here.items.len > 0) {
@@ -161,6 +151,23 @@ pub const Profile = struct {
             }
             const at = lines.next() orelse break;
             if (i < own.len) try here.append(p.a, try p.frame(l, at[0 .. std.mem.indexOf(u8, at, " (discriminator") orelse at.len]));
+        }
+    }
+
+    /// With inline frames, atos separates addresses with two newlines. An
+    /// unresolved address can have no text at all. It still takes up a place.
+    fn macFrames(p: *Profile, own: []const u64, text: []const u8) Error!void {
+        var groups = std.mem.splitSequence(u8, text, "\n\n");
+        for (own) |address| {
+            const group = groups.next() orelse break;
+            if (group.len == 0) continue;
+            var frames: std.ArrayList(Frame) = .empty;
+            var lines = std.mem.tokenizeScalar(u8, group, '\n');
+            while (lines.next()) |l| {
+                const name = l[0 .. std.mem.indexOf(u8, l, " (in ") orelse l.len];
+                try frames.append(p.a, try p.frame(name, std.mem.trimEnd(u8, l[name.len..], ")")));
+            }
+            try p.frames.put(p.a, address, try frames.toOwnedSlice(p.a));
         }
     }
 
@@ -312,11 +319,15 @@ pub const Profile = struct {
         return @as(f64, @floatFromInt(ns)) / 1e9;
     }
 
+    fn copySize(w: *Io.Writer, size: i64, count: i64) !void {
+        try w.print("   {d} byte{s} in {d} {s}", .{ size, if (size == 1) "" else "s", count, if (count == 1) "copy" else "copies" });
+    }
+
     /// `short` makes a path fit for people; `source` gives the text of a line.
     pub fn report(p: *Profile, w: *Io.Writer, ctx: anytype) !void {
         const cpu = p.totals[0];
         try w.print("\n{d:.2} s of processor time in {d:.2} s, {d} thread{s}, {d} samples\n", .{ p.head.cpu, p.head.end - p.head.start, p.head.threads, if (p.head.threads == 1) "" else "s", p.counts[0] });
-        if (p.head.lost > 0) try w.print("The profile is full: {d} later samples are missing.\n", .{p.head.lost});
+        if (p.head.lost > 0) try w.print("The profile is incomplete. It lost {d} record{s}.\n", .{ p.head.lost, if (p.head.lost == 1) "" else "s" });
         if (cpu > 0) {
             try w.writeAll("\n   self   total  function\n");
             const order = try p.sorted(&p.fns, "self");
@@ -343,8 +354,14 @@ pub const Profile = struct {
             try w.print("\nmemory asked for: {d:.0} MB in {d} blocks\n", .{ @as(f64, @floatFromInt(p.totals[1])) / 1048576, p.counts[1] });
             try p.section(w, ctx, .alloc, "", 5);
         }
-        if (p.totals[2] > 1 << 20) {
-            try w.print("\ncopied because a value was changed while something else held it: {d:.0} MB in {d} copies\n", .{ @as(f64, @floatFromInt(p.totals[2])) / 1048576, p.counts[2] });
+        if (p.exact_copies) {
+            try w.writeAll("\ncopy on write");
+            try copySize(w, p.totals[2], p.counts[2]);
+            try w.writeAll("\n");
+            try p.section(w, ctx, .copy, "", 5);
+            if (p.counts[2] > 0) try w.writeAll("Check which names or closures still hold the old value at these writes.\n");
+        } else if (p.totals[2] > 1 << 20) {
+            try w.print("\ncopied because a value was changed while something else held it: {d:.0} MB in {d} copies (sampled)\n", .{ @as(f64, @floatFromInt(p.totals[2])) / 1048576, p.counts[2] });
             try p.section(w, ctx, .copy, "", 5);
         }
         if (seconds(p.totals[3]) > 0.01 * (p.head.end - p.head.start)) {
@@ -360,10 +377,12 @@ pub const Profile = struct {
         for (order[0..@min(order.len, most)]) |i| {
             const x = m.values()[i];
             const share = part(x.weight, p.totals[@intFromEnum(kind)]);
-            if (share < 1) break;
+            const exact = kind == .copy and p.exact_copies;
+            if (share < 1 and !exact) break;
             const where = try std.fmt.allocPrint(p.a, "{s}:{d}", .{ ctx.short(x.path), x.line });
             const b = top(&x.below);
             try w.print(" {d:5.1}%  {s: <24} {s}", .{ share, where, ctx.source(x.path, x.line) });
+            if (exact) try copySize(w, x.weight, x.count);
             if (b[1] * 4 > x.weight and kind != .wait and (kind == .cpu or !std.mem.eql(u8, b[0], "malloc and free"))) try w.print("   [{s} {d:.0}%]", .{ b[0], part(b[1], x.weight) });
             try w.writeAll("\n");
         }
@@ -383,6 +402,10 @@ pub const Profile = struct {
         try j.write(p.head.cpu);
         try j.objectField("threads");
         try j.write(p.head.threads);
+        try j.objectField("lost_records");
+        try j.write(p.head.lost);
+        try j.objectField("copy_totals");
+        try j.write(.{ .sampled = !p.exact_copies, .bytes = p.totals[2], .count = p.counts[2] });
         try j.objectField("functions");
         try j.beginArray();
         for (try p.sorted(&p.fns, "self")) |i| {
@@ -405,3 +428,18 @@ pub const Profile = struct {
         try w.writeAll("\n");
     }
 };
+
+test "blank output for an address in atos does not shift the following frames" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const names: std.StringHashMapUnmanaged(codegen.Name) = .empty;
+    var p: Profile = .{ .a = arena.allocator(), .io = std.testing.io, .names = &names, .header = 0 };
+    try p.macFrames(&.{ 10, 20, 30, 40 }, "foo (in app) (/p.sq:7)\n\n\n\nbar (in app) (/p.sq:8)\nbaz (in app) (/p.sq:9)\n\n\n\n");
+    try std.testing.expectEqual(@as(u32, 7), p.frames.get(10).?[0].line);
+    try std.testing.expect(!p.frames.contains(20));
+    const pair = p.frames.get(30).?;
+    try std.testing.expectEqual(@as(usize, 2), pair.len);
+    try std.testing.expectEqualStrings("bar", pair[0].text);
+    try std.testing.expectEqual(@as(u32, 9), pair[1].line);
+    try std.testing.expect(!p.frames.contains(40));
+}

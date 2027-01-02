@@ -1237,18 +1237,20 @@ fn Ctx.place_type(mut self, e: tree.Expr) !alloc -> Option(i64) {
     }
 }
 
-/// The type of the map in `m.entry(key, start)`, the one call that is a place: `m[key]` that makes the entry when
-/// the key is missing.
+/// The type of the map in `m.entry(key, start)` or `m.entry_with(key, make)`, the calls that are places:
+/// `m[key]` that makes the entry when the key is missing.
 fn Ctx.entry_map(mut self, e: tree.Expr) !alloc -> Option(i64) {
     let .call(callee, _, _) = e.kind else { return .none }
     let .field(o, name) = callee.kind else { return .none }
-    if name.text != "entry" || self.path(o).is_some() { return .none }
+    let lazy = name.text == "entry_with"
+    if (!lazy && name.text != "entry") || self.path(o).is_some() { return .none }
     let ty = self.place_type(o)?
     let is_map = match self.s.types.kind(ty) { .map(_, _) => true, _ => false }
     if !is_map || self.asked_trait(ty, name) { return .none }
     // A method of that name which a trait gave the map is a call like any other.
     let m = self.trait_method(ty, name) ?? self.own_entry(ty, name) ?? self.method(ty, name.text)
-    if let .some(.func(id)) = m && id == self.s.core_methods["HashMap.entry"] { .some(ty) } else { .none }
+    let id = self.s.core_methods[if lazy { "HashMap.entry_with" } else { "HashMap.entry" }]
+    if let .some(.func(fid)) = m && fid == id { .some(ty) } else { .none }
 }
 
 fn Ctx.place(mut self, e: tree.Expr) !alloc !panic -> tir.Node { self.place_as(e, .none) }
@@ -1298,13 +1300,14 @@ fn Ctx.place_as(mut self, e: tree.Expr, checked: Option(tir.Node)) !alloc !panic
         }
         .call(callee, args, tys) => {
             let .some(of) = self.entry_map(e) else { return self.fail("MUT_NOT_A_PLACE", e.span, "only a variable, a field or an element can be changed") }
-            let id = self.s.core_methods["HashMap.entry"]
-            // The call as it was checked: of this map, and of `entry` where the node says of what (generic code
-            // by itself does not).
-            if let .some(n) = checked && let .call(inst, made) = n.kind && made.len() == 3 && made[0].node.ty == of && let .map(_, v) = self.s.types.kind(of) && n.ty == v && (inst == 0 || self.s.insts[inst].func == id) {
-                return node(n.ty, e.span, .entry(made[0].node, made[1].node, made[2].node))
-            }
             let .field(map, name) = callee.kind else { return bad(e.span) }
+            let lazy = name.text == "entry_with"
+            let id = self.s.core_methods[if lazy { "HashMap.entry_with" } else { "HashMap.entry" }]
+            // The call as it was checked: of this map, and of `entry` / `entry_with` where the node says of what
+            // (generic code by itself does not).
+            if let .some(n) = checked && let .call(inst, made) = n.kind && made.len() == 3 && made[0].node.ty == of && let .map(_, v) = self.s.types.kind(of) && n.ty == v && (inst == 0 || self.s.insts[inst].func == id) {
+                return node(n.ty, e.span, .entry(made[0].node, made[1].node, made[2].node, lazy))
+            }
             let obj = self.place(map)
             self.s.use_sym(name.span, .func(id))
             if obj.ty == ERR {
@@ -1316,7 +1319,7 @@ fn Ctx.place_as(mut self, e: tree.Expr, checked: Option(tir.Node)) !alloc !panic
             let n = self.call_fn(id, .some(obj), args, HOLE, name.span, e.span)
             if !tys.is_empty() { let _ = self.given.pop() }
             let .call(_, out) = n.kind else { return n }
-            node(n.ty, e.span, .entry(out[0].node, out[1].node, out[2].node))
+            node(n.ty, e.span, .entry(out[0].node, out[1].node, out[2].node, lazy))
         }
         _ => self.fail("MUT_NOT_A_PLACE", e.span, "only a variable, a field or an element can be changed")
     }
@@ -1328,7 +1331,7 @@ fn root(n: tir.Node) -> Option(i64) {
         .local(i) => .some(i)
         .field(o, _) => root(o)
         .index(o, _) => root(o)
-        .entry(o, _, _) => root(o)
+        .entry(o, _, _, _) => root(o)
         _ => .none
     }
 }
@@ -1633,7 +1636,8 @@ fn Ctx.expr_kind(mut self, e: tree.Expr, want: i64) !alloc !panic -> tir.Node {
         .dot(name, args) => self.dot(name, args, want, e.span)
         .record(p, fields) => self.record(p, fields, want, e.span)
         .list(xs) => {
-            let elem = self.s.elem_of(want) ?? HOLE
+            let want_elem = self.s.elem_of(want) ?? HOLE
+            let elem = want_elem
             let len = if let .array(_, n) = self.s.types.kind(want) { n } else { -1 }
             if len >= 0 && xs.len() != len {
                 for x in xs { let _ = self.expr(x, elem) }
@@ -1642,9 +1646,13 @@ fn Ctx.expr_kind(mut self, e: tree.Expr, want: i64) !alloc !panic -> tir.Node {
             if xs.is_empty() { return node(if len >= 0 { want } else { self.s.types.get(.vec(elem)) }, e.span, .vec_new([])) }
             let out: Vec(tir.Node) = []
             for x in xs {
-                let found = self.expect(x, elem)
-                let n = self.part(found)
-                if n.ty != NEVER && self.s.types.mentions(elem, .hole) { elem = n.ty }
+                let hint = if want_elem == HOLE && let .func(_) = self.s.types.kind(elem) { self.s.types.fn_hint(elem) } else { elem }
+                let raw = self.part(self.expr(x, hint))
+                if want_elem == HOLE && raw.ty != NEVER {
+                    if self.s.types.mentions(elem, .hole) { elem = raw.ty }
+                    else if let .some(joined) = self.s.types.join_fn(elem, raw.ty) { elem = joined }
+                } else if raw.ty != NEVER && self.s.types.mentions(elem, .hole) { elem = raw.ty }
+                let n = self.fit(raw, elem)
                 if n.ty == UNIT { self.err("TYP_NO_VALUE", x.span, "there is no value here") }
                 out.push(n)
             }
@@ -1728,13 +1736,32 @@ fn Ctx.choose(mut self, conds: Vec(tree.Cond), then_: tree.Block, else_: Option(
         if want != UNIT && want != HOLE && want != ERR { return self.fail("TYP_NO_VALUE", span, "this `if` has no `else`, so it has no value; expected ${self.s.show_type(want)}") }
         return node(UNIT, span, .choose(tests, then, .none))
     }
-    let partial = self.s.types.mentions(want, .hole)
+    let any_fn = self.s.types.is_any_fn(want)
+    let flex = want == HOLE || any_fn
+    let partial = self.s.types.mentions(want, .hole) || any_fn
     // `if x { 0 } else { n }`: the 0 is what n is.
     let first: Option(tir.Node) = if partial && block_needs_context(then_) && !needs_context(other_) { .some(self.expr(other_, want)) } else { .none }
-    let then = self.block(then_, if let .some(x) = first && x.ty != NEVER && x.ty != ERR { x.ty } else { want })
+    let then_hint = if let .some(x) = first && x.ty != NEVER && x.ty != ERR {
+        if flex && let .func(_) = self.s.types.kind(x.ty) { self.s.types.fn_hint(x.ty) } else { x.ty }
+    } else { want }
+    let then = self.block(then_, then_hint)
     self.pop()
-    let other = first ?? self.expect(other_, if partial && then.ty != NEVER && then.ty != ERR { then.ty } else { want })
-    let ty = if then.ty == NEVER { other.ty } else { then.ty }
+    let ty = if let .some(x) = first {
+        if x.ty == NEVER { then.ty }
+        else if flex && then.ty != NEVER && then.ty != ERR { self.s.types.join_fn(x.ty, then.ty) ?? then.ty }
+        else { then.ty }
+    } else { then.ty }
+    let other = if let .some(x) = first { x } else {
+        let else_want = if partial && then.ty != NEVER && then.ty != ERR { then.ty } else { want }
+        if flex && let .func(_) = self.s.types.kind(else_want) {
+            let raw = self.expr(other_, self.s.types.fn_hint(else_want))
+            if let .some(joined) = self.s.types.join_fn(else_want, raw.ty) {
+                ty = joined
+                raw
+            } else { self.fit(raw, else_want) }
+        } else { self.expect(other_, else_want) }
+    }
+    if then.ty == NEVER { ty = other.ty }
     // The first branch may have been vague, such as `.none`.
     if partial && other.ty != NEVER && self.s.types.mentions(ty, .hole) {
         ty = other.ty
@@ -1898,8 +1925,11 @@ fn Ctx.coalesce(mut self, at: tree.Span, l: tree.Expr, r: tree.Expr, want: i64, 
         return self.fail("TYP_OPERATOR", at, "`??` gives a default for an `Option` or a `Result`, not for ${self.s.show_type(a.ty)}")
     }
     // `a ?? b` where b may be missing too.
-    let other = self.expr(r, inner)
+    let flex = want == HOLE || self.s.types.is_any_fn(want)
+    let hint = if flex && let .func(_) = self.s.types.kind(inner) { self.s.types.fn_hint(inner) } else { inner }
+    let other = self.expr(r, hint)
     if other.ty == a.ty && other.ty != inner { return node(a.ty, span, .coalesce(a, other)) }
+    if flex && let .some(joined) = self.s.types.join_fn(inner, other.ty) { return node(joined, span, .coalesce(a, other)) }
     node(if inner == HOLE { other.ty } else { inner }, span, .coalesce(a, self.fit(other, inner)))
 }
 
@@ -1954,7 +1984,9 @@ fn Ctx.attempt(mut self, x: tree.Expr, want: i64, span: tree.Span) !alloc !panic
 fn Ctx.matches(mut self, subject: tree.Expr, arms: Vec(tree.Arm), want: i64, span: tree.Span) !alloc !panic -> tir.Node {
     let n = self.settled_expr(subject)
     let out = Vec.filled(arms.len(), tir.Arm { pattern: ANYTHING, guard: .none, body: bad(span) })
-    let partial = self.s.types.mentions(want, .hole)
+    let any_fn = self.s.types.is_any_fn(want)
+    let flex = want == HOLE || any_fn
+    let partial = self.s.types.mentions(want, .hole) || any_fn
     let ty = if partial { NEVER } else { want }
     let ends = true
     let failed = false
@@ -1968,7 +2000,15 @@ fn Ctx.matches(mut self, subject: tree.Expr, arms: Vec(tree.Arm), want: i64, spa
             let pattern = self.pattern(a.pattern, n.ty, .bind)
             if self.s.diags.errors > had { wrong = true }
             let guard: Option(tir.Node) = if let .some(g) = a.guard { .some(self.expect(g, BOOL)) } else { .none }
-            let body = self.expect(a.body, if partial && ty != NEVER { ty } else { want })
+            let arm_want = if partial && ty != NEVER { ty } else { want }
+            let body = if flex && let .func(_) = self.s.types.kind(arm_want) {
+                let raw = self.expr(a.body, self.s.types.fn_hint(arm_want))
+                if ty == NEVER { if any_fn { self.fit(raw, want) } else { raw } }
+                else if let .some(joined) = self.s.types.join_fn(arm_want, raw.ty) {
+                    ty = joined
+                    raw
+                } else { self.fit(raw, arm_want) }
+            } else { self.expect(a.body, arm_want) }
             self.pop()
             if body.ty != NEVER { ends = false }
             if body.ty == ERR { failed = true }
@@ -2540,7 +2580,11 @@ fn Ctx.call_fn(mut self, id: i64, receiver: Option(tir.Node), args: Vec(tree.Arg
     }
     let n = info.type_params.len()
     let slots = Vec.filled(n, HOLE)
-    if let .some(r) = receiver { self.s.types.infer(params[0].ty, r.ty, mut slots) }
+    let pinned = Vec.filled(n, false)
+    if let .some(r) = receiver {
+        self.s.types.infer(params[0].ty, r.ty, mut slots)
+        for k in 0..n { if slots[k] != HOLE { pinned[k] = true } }
+    }
     for i in 0..self.given.len() {
         if self.given[i].span != span { continue }
         // Only the types that the receiver does not tell.
@@ -2552,6 +2596,7 @@ fn Ctx.call_fn(mut self, id: i64, receiver: Option(tir.Node), args: Vec(tree.Arg
         for k in 0..n {
             if slots[k] != HOLE { continue }
             slots[k] = self.resolve(tys[next])
+            pinned[k] = true
             next += 1
         }
     }
@@ -2559,12 +2604,26 @@ fn Ctx.call_fn(mut self, id: i64, receiver: Option(tir.Node), args: Vec(tree.Arg
     if let .some(r) = receiver { out[0] = tir.Arg { node: r, is_mut: params[0].is_mut } }
     // First what has a type of its own, then the caller's wishes, then literals, then closures.
     for round in 0..3 {
-        if round == 1 && want != HOLE && want != ERR { self.s.types.infer(info.ret, want, mut slots) }
+        if round == 1 && want != HOLE && want != ERR {
+            self.s.types.infer(info.ret, want, mut slots)
+            for k in 0..n { if slots[k] != HOLE { pinned[k] = true } }
+        }
         for i, a in args {
             if turn(a.expr, n) != round { continue }
             let p = params[i + skip]
-            let x = self.argument(a, self.s.types.subst(p.ty, slots), p.is_mut, "`${p.name}`")
-            self.s.types.infer(p.ty, x.node.ty, mut slots)
+            let wanted = self.s.types.subst(p.ty, slots)
+            let x = if !p.is_mut && let .param(_, slot_idx, _) = self.s.types.kind(p.ty) && !pinned[slot_idx] && let .func(_) = self.s.types.kind(wanted) {
+                let arg = self.argument(a, self.s.types.fn_hint(wanted), false, "`${p.name}`")
+                if let .some(joined) = self.s.types.join_fn(wanted, arg.node.ty) {
+                    slots[slot_idx] = joined
+                    arg
+                } else { tir.Arg { node: self.fit(arg.node, wanted), is_mut: false } }
+            } else {
+                let arg = self.argument(a, wanted, p.is_mut, "`${p.name}`")
+                self.s.types.infer(p.ty, arg.node.ty, mut slots)
+                if p.is_mut { for k in 0..n { if slots[k] != HOLE { pinned[k] = true } } }
+                arg
+            }
             out[i + skip] = x
         }
     }

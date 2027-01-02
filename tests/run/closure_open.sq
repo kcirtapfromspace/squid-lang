@@ -1,0 +1,18 @@
+// A closure holds only what it mentions of a variable, and what of it can keep something open: nothing closes sooner for it.
+import "std/net"
+
+struct Door { socket: net.Listener, port: i64, names: Vec(str) = [] }
+struct House { door: Door, number: i64 }
+
+fn kept() !alloc !net -> Result(fn() -> i64, net.NetError) {
+    let socket = net.listen("127.0.0.1", 0)?
+    let h = House { door: Door { socket, port: socket.port() }, number: 1 }
+    .ok(|| h.door.port)
+}
+
+fn main() !io !alloc !net -> Result(unit, net.NetError) {
+    let port = kept()?
+    print(net.listen("127.0.0.1", port()).is_ok())
+    print(port() > 0)
+    .ok
+}

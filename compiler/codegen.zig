@@ -796,6 +796,80 @@ const Gen = struct {
         g.names.put(g.a, header[start..end], .{ .name = text, .path = path, .line = g.s.diags.pos(at.file, at.start).line, .std_ = std.mem.startsWith(u8, path, "std/") }) catch oom();
     }
 
+    fn dotted(g: *Gen, path: []const u32) []const u8 {
+        var out: Buf = .empty;
+        for (path) |i| g.put(&out, ".f{d}", .{i});
+        return out.items;
+    }
+
+    /// Whether a value of this type can keep something open: a file, a connection, or a function that holds one.
+    fn keeps(g: *Gen, t: Type, seen: *std.ArrayList(Type)) bool {
+        switch (g.s.types.kind(t)) {
+            .simple => return t == .handle,
+            .fn_ => return true,
+            .param => return false,
+            .vec => |e| return g.keeps(e, seen),
+            .map => |m| return g.keeps(m.key, seen) or g.keeps(m.value, seen),
+            .array => |a| return g.keeps(a.elem, seen),
+            .adt => {
+                if (std.mem.indexOfScalar(Type, seen.items, t) != null) return false;
+                seen.append(g.a, t) catch oom();
+                for (g.fields(t)) |f| if (g.keeps(f, seen)) return true;
+                for (0..g.s.adts.items[g.s.adtOf(t).?.id].variants.len) |v| for (g.payload(t, v)) |p| if (g.keeps(p, seen)) return true;
+                return false;
+            },
+        }
+    }
+
+    /// Adds what is not asked for but can keep something open, which would else be closed sooner than without this.
+    fn keepOpen(g: *Gen, t: Type, path: []const u32, out: *std.ArrayList(Piece)) void {
+        for (g.fields(t), 0..) |ty, i| {
+            const at = std.mem.concat(g.a, u32, &.{ path, &.{@intCast(i)} }) catch oom();
+            var seen: std.ArrayList(Type) = .empty;
+            if (Piece.has(out.items, at) or !g.keeps(ty, &seen)) continue;
+            if (g.s.adtOf(ty) != null and !g.isEnum(ty)) g.keepOpen(ty, at, out) else out.append(g.a, .{ .path = at, .ty = ty }) catch oom();
+        }
+    }
+
+    /// What a closure holds of a variable, null for all of it. It looks the same either way, but whoever changes another part then need not copy
+    /// what the closure does not ask for.
+    fn held(g: *Gen, b: *const tir.Body, id: u32) ?[]const Piece {
+        const ty = b.locals[id].ty;
+        if (!g.managed(ty) or g.s.adtOf(ty) == null or g.isEnum(ty)) return null;
+        var all: Pieces = .{ .a = g.a, .id = id };
+        tir.walk(b.body, &all);
+        if (all.whole) return null;
+        std.mem.sort(Piece, all.list.items, {}, Piece.goesFirst);
+        var out: std.ArrayList(Piece) = .empty;
+        for (all.list.items) |x| if (!Piece.has(out.items, x.path)) out.append(g.a, x) catch oom();
+        g.keepOpen(ty, &.{}, &out);
+        std.mem.sort(Piece, out.items, {}, Piece.goesFirst);
+        return out.items;
+    }
+
+    /// The members of a struct that has only these parts, each where the whole one has it.
+    fn members(g: *Gen, name: []const u8, parts: []const Piece, depth: usize) []const u8 {
+        var out: Buf = .empty;
+        for (parts, 0..) |x, n| {
+            const i = x.path[depth];
+            const done = for (parts[0..n]) |y| {
+                if (y.path[depth] == i) break true;
+            } else false;
+            if (done) continue;
+            if (x.path.len == depth + 1) {
+                g.put(&out, " {s} f{d};", .{ g.cType(x.ty), i });
+                continue;
+            }
+            var some: std.ArrayList(Piece) = .empty;
+            for (parts) |y| if (y.path[depth] == i) some.append(g.a, y) catch oom();
+            const sub = g.fmt("{s}_{d}", .{ name, i });
+            const inner = g.members(sub, some.items, depth + 1);
+            g.put(&g.decls, "struct {s} {{{s} }};\n", .{ sub, inner });
+            g.put(&out, " struct {s} f{d};", .{ sub, i });
+        }
+        return out.items;
+    }
+
     fn paramList(g: *Gen, b: *const tir.Body, first: []const u8) []const u8 {
         var ps: Buf = .empty;
         ps.appendSlice(g.a, first) catch oom();
@@ -950,7 +1024,7 @@ const Gen = struct {
         const limits = g.s.packages[1].limits;
         return @as(u32, @intFromBool(has(e, "fs") or has(e, "db"))) | @as(u32, @intFromBool(net)) << 1 | @as(u32, @intFromBool(proc and g.spawns)) << 2 |
             @as(u32, @intFromBool(local)) << 3 | @as(u32, @intFromBool(proc)) << 4 | @as(u32, @intFromBool(c)) << 5 |
-            @as(u32, @intFromBool(limits.files)) << 6 | @as(u32, @intFromBool(limits.network)) << 7 | g.narrows;
+            @as(u32, @intFromBool(limits.files)) << 6 | @as(u32, @intFromBool(limits.network)) << 7 | @as(u32, @intFromBool(limits.graphics)) << 10 | g.narrows;
     }
 
     fn uses(g: *Gen, names: []const []const u8) bool {
@@ -1229,6 +1303,63 @@ const Stops = struct {
     }
 };
 
+/// A part of a variable that a closure mentions: `{1, 3}` is the field 3 of its field 1.
+const Piece = struct {
+    path: []const u32,
+    ty: Type,
+
+    /// By the first field that differs, and a whole before its parts.
+    fn goesFirst(_: void, x: Piece, y: Piece) bool {
+        return std.mem.lessThan(u32, x.path, y.path);
+    }
+
+    /// Whether one of them is the part at `path`, or has it inside.
+    fn has(parts: []const Piece, path: []const u32) bool {
+        for (parts) |p| if (std.mem.startsWith(u32, path, p.path)) return true;
+        return false;
+    }
+};
+
+/// Collects the parts of local `id` that a closure mentions, or finds that it needs all of it.
+const Pieces = struct {
+    a: std.mem.Allocator,
+    id: u32,
+    list: std.ArrayList(Piece) = .empty,
+    whole: bool = false,
+
+    pub fn visit(c: *Pieces, n: *const Node) bool {
+        if (c.whole) return false;
+        switch (n.kind) {
+            .local => |i| if (i == c.id) {
+                c.whole = true;
+            },
+            .lambda => |b| {
+                for (b.captures) |k| if (k.outer == c.id) {
+                    const mine = c.id;
+                    c.id = k.inner;
+                    tir.walk(b.body, c);
+                    c.id = mine;
+                };
+                return false;
+            },
+            .field => {
+                var path: std.ArrayList(u32) = .empty;
+                var at = n;
+                while (at.kind == .field) : (at = at.kind.field.obj) path.append(c.a, at.kind.field.index) catch oom();
+                if (at.kind != .local) {
+                    tir.walk(at, c);
+                } else if (at.kind.local == c.id) {
+                    std.mem.reverse(u32, path.items);
+                    c.list.append(c.a, .{ .path = path.items, .ty = n.ty }) catch oom();
+                }
+                return false;
+            },
+            else => {},
+        }
+        return true;
+    }
+};
+
 const Count = struct {
     id: u32,
     n: u32 = 0,
@@ -1250,6 +1381,16 @@ const Count = struct {
         return true;
     }
 };
+
+/// Whether it only says where something lies.
+fn isPlace(n: *const Node) bool {
+    return switch (n.kind) {
+        .local => true,
+        .field => |x| isPlace(x.obj),
+        .index => |x| isPlace(x.obj),
+        else => false,
+    };
+}
 
 /// A variable, or fields of one.
 fn isPath(n: *const Node) bool {
@@ -1463,6 +1604,8 @@ const Fun = struct {
     words: enum { plain, guarded, unique, fallback } = .plain,
     /// How each variable is read in C.
     text: [][]const u8 = &.{},
+    /// The variables that a `let` looks into instead of having a copy, see `viewed`.
+    views: std.AutoHashMapUnmanaged(u32, []const u32) = .empty,
     n: u32 = 0,
     is_test: bool = false,
     /// What the code written now is for.
@@ -1763,8 +1906,8 @@ const Fun = struct {
         field: struct { obj: *const Place, index: u32 },
         elem: struct { obj: *const Place, index: Val, elem: Type, span: ast.Span, seen: ?Seen },
         entry: struct { obj: *const Place, key: Val, k: Type, v: Type, span: ast.Span },
-        /// `m.entry(key, start)`: the entry is made when the address is taken. Until then `start` is ours.
-        made: struct { obj: *const Place, key: Val, start: Val, k: Type, v: Type },
+        /// `m.entry(key, start)` or `m.entry_with(key, make)`: the entry is made when the address is taken.
+        made: struct { obj: *const Place, key: Val, start: Val, k: Type, v: Type, lazy: bool },
         /// An element of an array. `at` checks the index.
         slot: struct { obj: *const Place, at: []const u8, array: Type },
         cell: []const u8,
@@ -1798,7 +1941,7 @@ const Fun = struct {
                 const m = f.g.s.types.kind(x.obj.ty).map;
                 const k = f.expr(x.key);
                 const own_key = if (x.key.kind == .str) f.owned(m.key, k.code) else f.keep(k);
-                break :blk .{ .made = .{ .obj = obj, .key = own_key, .start = f.keep(f.expr(x.start)), .k = m.key, .v = m.value } };
+                break :blk .{ .made = .{ .obj = obj, .key = own_key, .start = f.keep(f.expr(x.start)), .k = m.key, .v = m.value, .lazy = x.lazy } };
             },
             .cell => |x| .{ .cell = f.expr(x).code },
             else => unreachable,
@@ -1845,9 +1988,32 @@ const Fun = struct {
             },
             .made => |x| {
                 const v = f.address(x.obj, .unit);
+                const kd = f.g.desc(x.k);
+                const vd = f.g.desc(x.v);
+                if (!x.lazy) {
+                    const t = f.temp();
+                    // The map takes `start` over, or drops it.
+                    f.line("{s} *{s} = sq_map_mut_or({s}, &{s}, &{s}, {s}, {s});", .{ f.g.cType(x.v), t, v, x.key.code, f.take(x.start), kd, vd });
+                    return t;
+                }
+                const idx = f.temp();
                 const t = f.temp();
-                // The map takes `start` over, or drops it.
-                f.line("{s} *{s} = sq_map_mut_or({s}, &{s}, &{s}, {s}, {s});", .{ f.g.cType(x.v), t, v, x.key.code, f.take(x.start), f.g.desc(x.k), f.g.desc(x.v) });
+                const vc = f.g.cType(x.v);
+                f.line("int64_t {s} = sq_map_find(*{s}, &{s}, {s});", .{ idx, v, x.key.code, kd });
+                f.line("{s} *{s};", .{ vc, t });
+                f.line("if ({s} >= 0) {{", .{idx});
+                f.line("    sq_map_own({s}, {s}, {s});", .{ v, kd, vd });
+                f.line("    {s} = sq_map_value(*{s}, {s});", .{ t, v, idx });
+                f.line("}} else {{", .{});
+                const val = f.temp();
+                if (x.v == .unit or x.v == .never) {
+                    f.line("    ((void (*)(SqEnv *)){s}.fn)({s}.env);", .{ x.start.code, x.start.code });
+                    f.line("    SqUnit {s} = 0;", .{val});
+                } else {
+                    f.line("    {s} {s} = (({s} (*)(SqEnv *)){s}.fn)({s}.env);", .{ vc, val, f.g.retType(x.v), x.start.code, x.start.code });
+                }
+                f.line("    {s} = sq_map_mut_or({s}, &{s}, &{s}, {s}, {s});", .{ t, v, x.key.code, val, kd, vd });
+                f.line("}}", .{});
                 return t;
             },
             .slot => |x| {
@@ -1952,36 +2118,76 @@ const Fun = struct {
         return size;
     }
 
-    // Only shorten the lifetime of an owned, direct alias with no user resources.
+    // Only shorten the lifetime of an owned, direct alias with no open resources.
     // The whole last statement (including its branches and loop) must finish first.
     // Earlier exits still emit the ordinary frame cleanup. Escapes own their counts.
     const AliasEnd = struct { id: u32, after: usize };
 
-    fn aliasEnd(f: *Fun, block: *const Node, start: usize) ?AliasEnd {
+    /// Records the last statement index where each local is referenced, or -1 if pinned by `defer` or block tail.
+    const LastUses = struct {
+        a: std.mem.Allocator,
+        last: *std.AutoHashMapUnmanaged(u32, i64),
+        at: i64,
+
+        fn mark(u: *LastUses, id: u32) void {
+            const gop = u.last.getOrPut(u.a, id) catch oom();
+            if (!gop.found_existing) {
+                gop.value_ptr.* = u.at;
+            } else if (gop.value_ptr.* != -1) {
+                if (u.at < 0 or u.at > gop.value_ptr.*) gop.value_ptr.* = u.at;
+            }
+        }
+
+        pub fn visit(u: *LastUses, n: *const Node) bool {
+            switch (n.kind) {
+                .local => |id| u.mark(id),
+                .lambda => |b| {
+                    for (b.captures) |k| u.mark(k.outer);
+                    return false;
+                },
+                else => {},
+            }
+            return true;
+        }
+    };
+
+    fn isAliasCandidate(f: *Fun, s: tir.Stmt) bool {
+        if (s != .let_) return false;
+        const l = s.let_;
+        if (l.value.kind != .local) return false;
+        const local = f.body.locals[l.local];
+        if (local.kind != .let_ or !f.g.managed(local.ty)) return false;
+        var seen: std.ArrayList(Type) = .empty;
+        return !f.g.keeps(local.ty, &seen);
+    }
+
+    fn aliasEnds(f: *Fun, block: *const Node) std.AutoHashMapUnmanaged(usize, AliasEnd) {
+        const g = f.g;
         const b = block.kind.block;
-        const l = b.stmts[start].let_;
-        if (l.value.kind != .local) return null;
-        const ty = l.value.ty;
-        if (ty != .str) {
-            const k = f.g.s.types.kind(ty);
-            if (k != .vec or !(k.vec.isInt() or k.vec == .f64)) return null;
+        var out: std.AutoHashMapUnmanaged(usize, AliasEnd) = .empty;
+        const any = for (b.stmts) |s| {
+            if (f.isAliasCandidate(s)) break true;
+        } else false;
+        if (!any) return out;
+        var last: std.AutoHashMapUnmanaged(u32, i64) = .empty;
+        for (b.stmts, 0..) |s, i| {
+            var u: LastUses = .{ .a = g.a, .last = &last, .at = if (s == .defer_) -1 else @intCast(i) };
+            tir.walkStmt(s, &u);
         }
-        var uses: Count = .{ .id = l.local };
-        if (b.value) |v| walk(v, &uses);
-        if (uses.n != 0) return null;
-        var after = start + 1;
-        var one = block.*;
-        one.kind.block.value = null;
-        for (start + 1..b.stmts.len) |i| {
-            one.kind.block.stmts = b.stmts[i..][0..1];
-            uses.n = 0;
-            walk(&one, &uses);
-            if (uses.n == 0) continue;
-            if (b.stmts[i] == .defer_) return null;
-            after = i + 1;
+        if (b.value) |v| {
+            var u: LastUses = .{ .a = g.a, .last = &last, .at = -1 };
+            walk(v, &u);
         }
-        if (after == b.stmts.len and b.value == null) return null;
-        return .{ .id = l.local, .after = after };
+        for (b.stmts, 0..) |s, start| {
+            if (!f.isAliasCandidate(s)) continue;
+            const id = s.let_.local;
+            const at = last.get(id) orelse @as(i64, @intCast(start));
+            if (at < 0) continue;
+            const after: usize = @intCast(at + 1);
+            if (after == b.stmts.len and b.value == null) continue;
+            out.put(g.a, start, .{ .id = id, .after = after }) catch oom();
+        }
+        return out;
     }
 
     fn finishAliases(f: *Fun, pending: *std.ArrayList(AliasEnd), done: usize) void {
@@ -2002,14 +2208,15 @@ const Fun = struct {
         const g = f.g;
         const stmts = block.kind.block.stmts;
         var streams: std.AutoHashMapUnmanaged(usize, []const u8) = .empty;
+        const ends = f.aliasEnds(block);
         var pending: std.ArrayList(AliasEnd) = .empty;
         var until: usize = 0;
         outer: for (stmts, 0..) |s, i| {
             if (i < until) continue;
             f.finishAliases(&pending, i);
-            if (s == .let_) if (f.aliasEnd(block, i)) |end| {
+            if (ends.get(i)) |end| {
                 pending.append(g.a, end) catch oom();
-            };
+            }
             until = i + f.wordRun(stmts[i..]);
             if (until > i) continue;
             if (s == .let_) if (g.pieces(s.let_.value)) |next| {
@@ -2036,9 +2243,97 @@ const Fun = struct {
                     continue :outer;
                 }
             };
+            if (s == .let_) if (f.viewed(block, i)) |v| {
+                extendAliases(&pending, v, stmts.len, block.kind.block.value != null);
+                f.view(s.let_.local, s.let_.value, v.roots);
+                continue;
+            };
             f.statement(s, streams.get(i));
         }
         f.finishAliases(&pending, stmts.len);
+    }
+
+    const View = struct { roots: []const u32, last: usize, in_tail: bool };
+
+    fn extendAliases(pending: *std.ArrayList(AliasEnd), v: View, stmts_len: usize, has_value: bool) void {
+        const hold = v.in_tail or (v.last + 1 >= stmts_len and !has_value);
+        for (v.roots) |r| {
+            var k = pending.items.len;
+            while (k > 0) {
+                k -= 1;
+                if (pending.items[k].id != r) continue;
+                if (hold) {
+                    _ = pending.orderedRemove(k);
+                } else if (v.last + 1 > pending.items[k].after) {
+                    pending.items[k].after = v.last + 1;
+                }
+            }
+        }
+    }
+
+    /// The variables that hold the value of the `let` at `i`, if it can stay where it is: nobody changes the name or what it was taken from until the
+    /// last statement that reads it, or until the end of the block if it can keep something open. Else null, and it gets a copy.
+    fn viewed(f: *Fun, block: *const Node, i: usize) ?View {
+        const g = f.g;
+        const stmts = block.kind.block.stmts;
+        const id = stmts[i].let_.local;
+        const value = stmts[i].let_.value;
+        const local = f.body.locals[id];
+        if (local.kind != .let_ or !(g.managed(local.ty) or g.byPointer(local.ty))) return null;
+        var place = value;
+        while (g.sliced(place)) |x| place = x;
+        if (value.kind == .local or !isPlace(place)) return null;
+        const r = root(place) orelse return null;
+        var roots: std.ArrayList(u32) = .empty;
+        roots.appendSlice(g.a, f.views.get(r) orelse &.{}) catch oom();
+        roots.append(g.a, r) catch oom();
+        var last = i;
+        for (stmts[i + 1 ..], i + 1..) |s, j| {
+            var uses: Count = .{ .id = id };
+            tir.walkStmt(s, &uses);
+            if (uses.n == 0) continue;
+            last = j;
+            // That runs at the end.
+            if (s == .defer_) return null;
+        }
+        var open: std.ArrayList(Type) = .empty;
+        var uses: Count = .{ .id = id };
+        if (block.kind.block.value) |v| walk(v, &uses);
+        const in_tail = g.keeps(local.ty, &open) or uses.n > 0;
+        if (in_tail) last = stmts.len - 1;
+        const fixed = std.mem.concat(g.a, u32, &.{ roots.items, &.{id} }) catch oom();
+        for (fixed) |x| {
+            // What is given away is somebody else's from then on.
+            if (f.body.given == x or Mutates.check_(value, x)) return null;
+            for (stmts[i + 1 .. last + 1]) |s| {
+                var m: Mutates = .{ .id = x };
+                tir.walkStmt(s, &m);
+                if (m.found) return null;
+            }
+            if (in_tail) if (block.kind.block.value) |v| if (Mutates.check_(v, x)) return null;
+        }
+        return .{ .roots = roots.items, .last = last, .in_tail = in_tail };
+    }
+
+    /// A `let` without a copy: large values by where they are, small ones by their bits.
+    fn view(f: *Fun, id: u32, value: *const Node, roots: []const u32) void {
+        const g = f.g;
+        f.at = value.span;
+        const ty = f.body.locals[id].ty;
+        const name = f.cName(id);
+        const c = g.cType(ty);
+        const far = g.byPointer(ty) and isPlace(value);
+        if (far) f.line("const {s} *{s};", .{ c, name }) else f.line("{s} {s};", .{ c, name });
+        f.line("{{", .{});
+        f.pushFrame();
+        const v = f.expr(value);
+        std.debug.assert(!v.owned);
+        f.line("{s} = {s}{s};", .{ name, if (far) "&" else "", v.code });
+        f.popFrame(true);
+        f.line("}}", .{});
+        f.line("(void){s};", .{name});
+        if (far) f.text[id] = g.fmt("(*{s})", .{name});
+        f.views.put(g.a, id, roots) catch oom();
     }
 
     // The only write consumes the current element after its last read. No
@@ -2409,6 +2704,69 @@ const Fun = struct {
         }
     }
 
+    /// Whether the pattern fits whatever it is held against.
+    fn always(p: *const tir.Pattern) bool {
+        switch (p.kind) {
+            .wildcard, .bind => return true,
+            .struct_ => |fs| {
+                for (fs) |x| if (!always(x.pattern)) return false;
+                return true;
+            },
+            else => return false,
+        }
+    }
+
+    /// What a `switch` goes by to find this arm: the numbers of its variants, or its whole numbers. False if the pattern asks for more than that.
+    fn cases(f: *Fun, p: *const tir.Pattern, out: *std.ArrayList([]const u8)) bool {
+        switch (p.kind) {
+            .int => |v| {
+                if (p.ty.bits() > 64) return false;
+                out.append(f.g.a, f.g.intLit(v, p.ty)) catch oom();
+            },
+            .variant => |v| {
+                for (v.args) |a| if (!always(a)) return false;
+                out.append(f.g.a, f.g.fmt("{d}", .{v.index})) catch oom();
+            },
+            .or_ => |alts| for (alts) |a| if (!f.cases(a, out)) return false,
+            else => return false,
+        }
+        return true;
+    }
+
+    /// Goes to the label of the arm that fits, by a `switch`, if there are four or more and all but the last say just which variant or which number. Clang makes
+    /// a table of comparisons too, but of 64 at most, and it does not know that there are no other variants. The labels, one for each arm, or none if it is not so.
+    fn jumps(f: *Fun, arms: []const tir.Arm, at: []const u8) []const []const u8 {
+        const g = f.g;
+        if (arms.len < 4) return &.{};
+        var all: std.ArrayList([]const []const u8) = .empty;
+        for (arms[0 .. arms.len - 1]) |a| {
+            var some: std.ArrayList([]const u8) = .empty;
+            if (!f.cases(a.pattern, &some)) return &.{};
+            all.append(g.a, some.items) catch oom();
+        }
+        const labels = g.a.alloc([]const u8, arms.len) catch oom();
+        for (labels) |*l| l.* = f.temp();
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        const of = g.s.adtOf(arms[0].pattern.ty);
+        f.line("switch ({s}{s}) {{", .{ at, if (of != null) ".tag" else "" });
+        for (all.items, labels[0..all.items.len]) |some, l| {
+            var out: Buf = .empty;
+            for (some) |x| if (!(seen.getOrPut(g.a, x) catch oom()).found_existing) g.put(&out, "case {s}: ", .{x});
+            if (out.items.len > 0) f.line("{s}goto {s};", .{ out.items, l });
+        }
+        var rest: Buf = .empty;
+        if (of) |e| for (0..g.s.adts.items[e.id].variants.len) |v| {
+            const x = g.fmt("{d}", .{v});
+            if (!seen.contains(x)) g.put(&rest, "case {s}: ", .{x});
+        };
+        if (rest.items.len > 0) {
+            f.line("{s}goto {s};", .{ rest.items, labels[labels.len - 1] });
+            f.line("default: __builtin_unreachable();", .{});
+        } else f.line("default: goto {s};", .{labels[labels.len - 1]});
+        f.line("}}", .{});
+        return labels;
+    }
+
     fn payloadAt(f: *Fun, enum_: Type, variant: usize, i: usize, at: []const u8) []const u8 {
         const p = f.g.payload(enum_, variant)[i];
         _ = f.g.cType(enum_);
@@ -2748,12 +3106,14 @@ const Fun = struct {
                 }
                 const v = f.subject(m.subject, later.items);
                 const end = f.temp();
-                const chain = for (m.arms) |a| {
+                const unguarded = for (m.arms) |a| {
                     if (a.guard != null) break false;
                 } else true;
+                const labels: []const []const u8 = if (unguarded) f.jumps(m.arms, v.code) else &.{};
+                const chain = unguarded and labels.len == 0;
                 for (m.arms, 0..) |a, i| {
                     const last = i + 1 == m.arms.len;
-                    f.line("{s}if ({s}) {{", .{ if (chain and i > 0) "else " else "", if (last and chain) "true" else f.matches(a.pattern, v.code) });
+                    if (labels.len > 0) f.line("{{ {s}:;", .{labels[i]}) else f.line("{s}if ({s}) {{", .{ if (chain and i > 0) "else " else "", if (last and chain) "true" else f.matches(a.pattern, v.code) });
                     f.bind(a.pattern, v.code);
                     f.pushFrame();
                     if (a.guard) |x| {
@@ -3307,10 +3667,19 @@ const Fun = struct {
         }
         var fs: Buf = .empty;
         var drops: Buf = .empty;
-        for (b.captures) |k| {
+        const held = g.a.alloc(?[]const Piece, b.captures.len) catch oom();
+        for (b.captures, held) |k, *h| {
             const ty = b.locals[k.inner].ty;
-            g.put(&fs, " {s} c{d};", .{ g.cType(ty), k.inner });
-            g.put(&drops, " {s}", .{g.dropText(ty, g.fmt("env->c{d}", .{k.inner}))});
+            h.* = g.held(b, k.inner);
+            if (h.* == null) {
+                g.put(&fs, " {s} c{d};", .{ g.cType(ty), k.inner });
+            } else if (h.*.?.len > 0) {
+                const name = g.fmt("L{d}_{d}", .{ id, k.inner });
+                const inner = g.members(name, h.*.?, 0);
+                g.put(&g.decls, "struct {s} {{{s} }};\n", .{ name, inner });
+                g.put(&fs, " struct {s} c{d};", .{ name, k.inner });
+            }
+            for (h.* orelse &[_]Piece{.{ .path = &.{}, .ty = ty }}) |x| g.put(&drops, " {s}", .{g.dropText(x.ty, g.fmt("env->c{d}{s}", .{ k.inner, g.dotted(x.path) }))});
         }
         g.put(&g.decls, "struct L{d} {{ SqEnv e;{s} }};\n", .{ id, fs.items });
         g.put(&g.protos, "static void drop_L{d}(void *, const SqType *);\n", .{id});
@@ -3319,10 +3688,12 @@ const Fun = struct {
         const env = f.temp();
         f.line("struct L{d} *{s} = sq_block(sizeof *{s});", .{ id, env, env });
         f.line("{s}->e.h.rc = 1; {s}->e.drop = drop_L{d};", .{ env, env, id });
-        for (b.captures) |k| {
-            const at = g.fmt("{s}->c{d}", .{ env, k.inner });
-            f.line("{s} = {s};", .{ at, f.text[k.outer] });
-            f.line("{s}", .{g.retainText(b.locals[k.inner].ty, at)});
+        for (b.captures, held) |k, h| {
+            for (h orelse &[_]Piece{.{ .path = &.{}, .ty = b.locals[k.inner].ty }}) |x| {
+                const at = g.fmt("{s}->c{d}{s}", .{ env, k.inner, g.dotted(x.path) });
+                f.line("{s} = {s}{s};", .{ at, f.text[k.outer], g.dotted(x.path) });
+                f.line("{s}", .{g.retainText(x.ty, at)});
+            }
         }
         return f.owned(n.ty, g.fmt("(SqFn){{(void (*)(void))l{d}, (SqEnv *){s}}}", .{ id, env }));
     }

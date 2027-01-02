@@ -24,7 +24,7 @@ FAULTS = [
     ("closed", "the system refuses, and it counts as held", BOTH, [(RUNTIME, '{ sq_confine_why = "it already runs inside a sandbox"; return; }', "{ sq_confined = 2; return; }"), (RUNTIME, "sq_confined = folders ? 1 : 2;", "sq_confined = 2;")]),
     ("closed", "limits.files says yes when nothing holds", BOTH, [(RUNTIME, "    if (!(sq_may & SQ_NARROW_FILES)) return NULL;\n    if (sq_confined < 2) return sq_confine_why;", "    if (!(sq_may & SQ_NARROW_FILES) || sq_confined < 2) return NULL;")]),
     ("closed", "--confined and --sanitize go together", BOTH, [(MAIN, "if (app.confined and (app.unconfined or app.thread_sanitize or app.sanitize))", "if (app.confined and app.unconfined)")]),
-    ("closed", "a limit with a slip in its name is passed over", BOTH, [("compiler/manifest.zig", 'return r.fail("`[limits]` has no setting `{s}`; there are read, write, listen and connect", .{k});', "continue;")]),
+    ("closed", "a limit with a slip in its name is passed over", BOTH, [("compiler/manifest.zig", 'return r.fail("`[limits]` has no setting `{s}`; there are read, write, listen, connect and graphics", .{k});', "continue;")]),
 
     # A program that compiled does not any more, or does something else.
     ("kept", "a function has another name", BOTH, [(STD + "stats.sq", "pub fn min_max(", "pub fn extremes("), (STD + "stats.sq", "assert_eq(min_max(xs)?", "assert_eq(extremes(xs)?"), (STD + "stats.sq", "= min_max([])", "= extremes([])")]),
@@ -59,7 +59,7 @@ FAULTS = [
     ("memory", "`extend` does not count the elements that it copies", BOTH, [(SQUID_C, "    if (t->retain)\n        for (int64_t i = 0; i < n; i++) t->retain(at + i * t->size);\n    (*v)->len += n;\n}", "    (*v)->len += n;\n}")]),
     ("memory", "`truncate` lets go of the last element that it keeps", BOTH, [(SQUID_C, "        for (int64_t i = n; i < old; i++) t->drop((*v)->data + i * t->size);", "        for (int64_t i = n > 0 ? n - 1 : 0; i < old; i++) t->drop((*v)->data + i * t->size);")]),
     # a borrowed value kept past its owner,
-    ("memory", "a closure does not count what it takes along", BOTH, [(CODE, "            f.line(\"{s}\", .{g.retainText(b.locals[k.inner].ty, at)});\n", "")]),
+    ("memory", "a closure does not count what it takes along", BOTH, [(CODE, "                f.line(\"{s}\", .{g.retainText(x.ty, at)});\n", "")]),
     ("memory", "the names of a pattern stay borrowed although the body changes what they were taken from", BOTH, [(CODE, "            later.append(f.g.a, then) catch oom();\n            const v = f.subject(c.node, later.items);", "            const v = f.subject(c.node, later.items);")]),
     ("memory", "the key of `m[k] = ...` stays borrowed from the map that is written", BOTH, [(CODE, "const own_key = if (x.index.kind == .str) f.owned(m.key, i.code) else f.keep(i);", "const own_key = if (x.index.kind == .str) f.owned(m.key, i.code) else f.alias(i);")]),
     ("memory", "the length of a row is taken before the loop although its index changes the list (67eee35)", BOTH, [(CODE, "if (u.g.isLen(c.inst) and u.isRow(c.args[0].node) and !Mutates.check_(c.args[0].node.kind.index.index, root(c.args[0].node).?)) {", "if (u.g.isLen(c.inst) and u.isRow(c.args[0].node)) {")]),

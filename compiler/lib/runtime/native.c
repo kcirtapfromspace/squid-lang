@@ -833,7 +833,7 @@ static char *nb_build(NbBuild *b, const char *root, const char *code, bool whole
     }
     for (int i = 0; i < plan.count; i++)
         if (plan.part[i].n) all[n++] = nb_job(b, root, nb_hash(head, plan.part[i].s), &plan.head, &plan.part[i]);
-    if (release && plan.count > 1) {
+    if (!whole && release && plan.count > 1) {
         all[n] = program;
     } else {
         for (int i = 0; i < n; i++) h = nb_hash(h, all[i].output);

@@ -45,7 +45,7 @@ jobs:
           python3 -m pip install --break-system-packages markdown-it-py cryptography
       - run: zig build
       - if: matrix.part == 'all'
-        run: zig build test && python3 tests/all.py
+        run: zig build test && ./tools/ui test 100 && python3 tests/all.py
       - if: matrix.part == 'self'
         run: python3 tests/self.py all
   # Our own machine code, on each machine that it is for, with the C compiler forbidden.

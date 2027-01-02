@@ -1,0 +1,20 @@
+// A number comes out of `hash.hidden` as it went in, and masks made of it choose as they should.
+import "std/hash"
+
+fn choose(a: u64, b: u64, first: bool) -> u64 {
+    let keep = hash.hidden(0.to_u64().wrapping_sub(if first { 1 } else { 0 }))
+    (a & keep) | (b & ~keep)
+}
+
+fn main() !alloc !io {
+    for x in [0.to_u64(), 1, 4294967296, 9223372036854775808, 18446744073709551615] { print("${hash.hidden(x)}") }
+    print("${choose(7, 9, true)} ${choose(7, 9, false)}")
+    // Also where everything is known beforehand.
+    sum_of_known()
+}
+
+fn sum_of_known() !alloc !io {
+    let sum: u64 = 0
+    for i in 0..1000 { sum += hash.hidden(i.to_u64()) }
+    print("${sum}")
+}

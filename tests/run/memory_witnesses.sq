@@ -1,0 +1,48 @@
+fn mutate_vec(mut xs: Vec(str), keep: str) !alloc -> str {
+    xs.clear()
+    for i in 0..32 { xs.push("overwrite_${i}_long_heap_string") }
+    keep
+}
+
+fn replace_opt(mut o: Option(str)) -> bool {
+    o = .some("replaced_with_fresh_heap_allocated_string")
+    true
+}
+
+fn main() !alloc !io {
+    // Witness 1: mut argument through a function value must steady earlier reads of the same variable.
+    let xs = ["alpha_heap_allocated_string_value", "beta_heap_allocated_string_value"]
+    let f: fn(mut Vec(str), str) !alloc -> str = mutate_vec
+    let got = f(mut xs, xs[0])
+    print(got)
+
+    let ys = ["first_heap_allocated_string_value", "second_heap_allocated_string_value"]
+    let g: fn(mut Vec(str)) !alloc -> str = |mut v| {
+        v.clear()
+        for i in 0..32 { v.push("clobber_${i}_long_heap_string") }
+        "done"
+    }
+    print("${ys[0]}:${g(mut ys)}")
+
+    // Witness 2: if-let subject mutated in a later condition (not in the body) must be copied.
+    let o: Option(str) = .some("original_heap_allocated_string_subject")
+    if let .some(s) = o && replace_opt(mut o) {
+        print(s)
+    }
+    let o2: Option(Vec(str)) = .some(["item_one_heap_string", "item_two_heap_string"])
+    if let .some(vs) = o2 && {
+        o2 = .none
+        true
+    } {
+        print(vs[0])
+    }
+
+    // Witness 3: map key evaluated before RHS mutates the key variable.
+    let k = "key_allocated_on_heap_for_map_test"
+    let m: HashMap(str, str) = HashMap.new()
+    m[k] = {
+        k = "different_heap_allocated_key_value"
+        "val"
+    }
+    print("${m.contains("key_allocated_on_heap_for_map_test")} ${m.contains("different_heap_allocated_key_value")} ${k}")
+}

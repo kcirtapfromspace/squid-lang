@@ -1,0 +1,100 @@
+//! `HashMap.entry_with` runs its closure only when the key is missing, both as a value and as a mutable place.
+
+struct Team {
+    name: str
+    members: Vec(str)
+    pad: [i64; 8] = [0; 8]
+}
+
+fn default_list() !alloc -> Vec(i64) { [99] }
+
+fn inc(mut x: i64) { x += 10 }
+
+fn touch_unit(mut _u: unit) {}
+
+fn main() !io !alloc {
+    // Value form: computes once on miss, never calls closure on hit.
+    let cache: HashMap(str, str) = HashMap.new()
+    let a = cache.entry_with("k", || {
+        print("made value k")
+        "first" + "-val"
+    })
+    let b = cache.entry_with("k", || {
+        print("SHOULD NOT PRINT")
+        "second"
+    })
+    print("${a} ${b}")
+
+    // Place form: `.push` on Vec value.
+    let groups: HashMap(str, Vec(i64)) = HashMap.new()
+    for word in ["a", "b", "a", "a", "b"] {
+        groups.entry_with(word, || {
+            print("new group ${word}")
+            [0]
+        }).push(1)
+    }
+    print("a=${groups["a"]} b=${groups["b"]}")
+
+    // Place form: field mutation on a large struct value.
+    let teams: HashMap(str, Team) = HashMap.new()
+    teams.entry_with("red", || {
+        print("new team red")
+        Team { name: "red", members: [] }
+    }).members.push("alice")
+    teams.entry_with("red", || {
+        print("SHOULD NOT PRINT TEAM")
+        Team { name: "bad", members: [] }
+    }).members.push("bob")
+    print("${teams["red"].name}: ${teams["red"].members}")
+
+    // Place form: compound assignment `+=` and `mut` argument.
+    let counts: HashMap(str, i64) = HashMap.new()
+    counts.entry_with("x", || {
+        print("init x")
+        5
+    }) += 1
+    counts.entry_with("x", || {
+        print("SHOULD NOT INIT x")
+        100
+    }) += 2
+    inc(mut counts.entry_with("x", || {
+        print("SHOULD NOT INIT x2")
+        200
+    }))
+    inc(mut counts.entry_with("y", || {
+        print("init y")
+        3
+    }))
+    print("x=${counts["x"]} y=${counts["y"]}")
+
+    // Copy-on-write safety when the map is shared.
+    let snap = counts
+    counts.entry_with("x", || {
+        print("SHOULD NOT INIT snap")
+        999
+    }) += 1
+    counts.entry_with("z", || {
+        print("init z")
+        7
+    }) += 1
+    print("snap=${snap["x"]} has_z=${snap.contains("z")} counts_x=${counts["x"]} counts_z=${counts["z"]}")
+
+    // Nested maps and named function value.
+    let nested: HashMap(str, HashMap(str, Vec(i64))) = HashMap.new()
+    nested.entry_with("o", || HashMap.new()).entry_with("i", default_list).push(1)
+    nested.entry_with("o", || {
+        print("SHOULD NOT INIT OUTER")
+        HashMap.new()
+    }).entry_with("i", || {
+        print("SHOULD NOT INIT INNER")
+        [0]
+    }).push(2)
+    print("nested=${nested["o"]["i"]}")
+
+    // Unit-valued map (value and place forms).
+    let seen: HashMap(str, unit) = HashMap.new()
+    seen.entry_with("u", || print("init u"))
+    touch_unit(mut seen.entry_with("u", || print("SHOULD NOT INIT u")))
+    touch_unit(mut seen.entry_with("v", || print("init v")))
+    print("seen=${seen.contains("u")} has_v=${seen.contains("v")} len=${seen.len()}")
+}

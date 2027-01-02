@@ -59,7 +59,7 @@ below the program's functions
 memory asked for: 6867 MB in 29573 blocks
  100.0%  readings.sq:3            out.push(n)
 
-copied because a value was changed while something else held it: 3433 MB in 29738 copies
+copied because a value was changed while something else held it: 3433 MB in 29738 copies (sampled)
  100.0%  readings.sq:3            out.push(n)   [copying a Vec 100%]
 ```
 
@@ -73,6 +73,21 @@ a bit. The interesting number here is further down. A list of thirty thousand ei
 
 The memory figures too are estimates. They add up work over the run. A program can ask for a great deal of
 memory this way and never hold much at once.
+
+For a short run or many small copies, try `squidc profile readings.sq --exact-copies`. Here it counts
+29,999 copies at `out.push(n)`, a total of 3,599,880,000 bytes. The first push starts an empty list.
+Each later push copies one more number than the last. Look at the names and closures that still need
+the old value at the line shown. The profiler can point to the write, but cannot tell you who kept a share.
+
+This counts each time a write needs a new block because the old one is shared. It counts the bytes of
+the elements of a `Vec`, the UTF-8 bytes of a string, or the entries of a `HashMap` including their padding.
+It leaves out spare capacity, the map index and the contents of any blocks those values point to. Growing a
+block with one holder and explicitly slicing a list are outside this count. Recording each copy can slow
+the program down. Use the ordinary profile for timing.
+
+With `--json`, read `copy_totals` for `bytes`, `count` and whether the figures were `sampled`. The `copies`
+array breaks them down by file and line where a line was found. A nonzero `lost_records` means the profile
+is incomplete. The report follows the program's own output. `--folded` still records processor time alone.
 
 ## Who else holds the list
 
@@ -100,8 +115,8 @@ fn main() !io !alloc {
 ```
 
 On the same machine the second run finished before the profiler got a single sample of processor time.
-There is still work to do when the list runs out of room. But most calls can put the number straight into
-a spare place at the end.
+Run with `--exact-copies` again and the count is zero. There is still work to do when the list runs out
+of room. But most calls can put the number straight into a spare place at the end.
 
 The same question comes up in a `fold` that builds a map or a list. Start the closure with `let m = acc` and do not
 mention `acc` again. The total then belongs to `m` alone and grows in place.

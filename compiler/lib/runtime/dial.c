@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
 #define SQ_DIAL 1
@@ -62,6 +63,9 @@ static int sq_dial_here(const char *name, int *port, int ms, bool server, int *o
             }
         }
         if (!e) {
+            // What is written goes out at once. Otherwise the second of two small pieces waits until the other side has confirmed the first.
+            const int now = 1;
+            if (!server) setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &now, sizeof now);
             *out = fd;
             break;
         }

@@ -56,6 +56,14 @@ _Atomic int sq_net_turn;
 /// With `!net`, what these name can be read: it is how people tell every program about their own authority.
 static const char *const sq_certificates[] = {"SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE"};
 
+/// The right to the graphics card, where it takes one. On Linux a card is a file, so that nothing depends on this there.
+#ifdef __APPLE__
+enum { SQ_CARD = SQ_MAY_GRAPHICS };
+#else
+enum { SQ_CARD = 0 };
+#endif
+static bool sq_has_limits(void) { return sq_may & (SQ_LIMIT_FILES | SQ_LIMIT_NET | SQ_NARROW_FILES | SQ_NARROW_NET | SQ_CARD); }
+
 /// What the program is held to at its start. Whoever may start other programs is held to the limits alone, and so are those.
 static uint32_t sq_held(void) {
     return sq_may & SQ_MAY_PROGRAMS ? sq_may | SQ_MAY_FILES | SQ_MAY_NET | SQ_MAY_LOCAL | SQ_MAY_SIGNAL : sq_may;
@@ -485,6 +493,10 @@ static void sq_confine_now(uint32_t may, char **env) {
     sq_rule(&p, "(deny mach-lookup)(allow mach-lookup (global-name \"com.apple.logd\") (global-name \"com.apple.system.logger\")"
         "(global-name \"com.apple.system.notification_center\") (global-name \"com.apple.system.opendirectoryd.libinfo\") (global-name \"com.apple.system.opendirectoryd.membership\")"
         "(global-name \"com.apple.SecurityServer\") (global-name \"com.apple.securityd.xpc\") (global-name \"com.apple.cfprefsd.daemon\") (global-name \"com.apple.cfprefsd.agent\"))");
+    // Metal on Apple's own chips: the card, the memory that its pictures lie in, and the process that compiles shaders. No other device.
+    if (may & SQ_MAY_GRAPHICS)
+        sq_rule(&p, "(allow iokit-open-user-client (iokit-user-client-class \"AGXDeviceUserClient\") (iokit-user-client-class \"IOSurfaceRootUserClient\"))"
+            "(allow mach-lookup (xpc-service-name \"com.apple.MTLCompilerService\"))");
     // `trustd` fetches what a certificate names.
     static const char services[] = "(global-name \"com.apple.trustd\") (global-name \"com.apple.trustd.agent\") (global-name \"com.apple.dnssd.service\") (global-name \"com.apple.SystemConfiguration.configd\")"
         "(global-name \"com.apple.SystemConfiguration.DNSConfiguration\") (global-name \"com.apple.networkd\") (global-name \"com.apple.nehelper\")";
@@ -572,14 +584,14 @@ static void sq_confine_or_stop(char **env) {
         sq_confine_now(may, env);
 #ifndef SQ_UNCONFINED
     // What Landlock holds is the files. The rest is held without it.
-    if (sq_confined == 2 || !(sq_may & (SQ_LIMIT_FILES | SQ_LIMIT_NET)) || (sq_confined && !sq_limits_files(may))) return;
+    if (sq_confined == 2 || !(sq_may & (SQ_LIMIT_FILES | SQ_LIMIT_NET | SQ_CARD)) || (sq_confined && !sq_limits_files(may))) return;
     fprintf(stderr, "error: the program does not start, because it cannot be held to the limits in its squid.toml: %s\n", sq_confine_why);
     _exit(1);
 #endif
 }
 #if defined(__linux__) && !defined(SQ_RUNNER) && !defined(SQ_UNCONFINED)
 __attribute__((unused)) static void sq_confine_early_on(char **env) {
-    if (!(sq_may & SQ_MAY_PROGRAMS) || sq_may >= SQ_LIMIT_FILES) sq_confine_or_stop(env);
+    if (!(sq_may & SQ_MAY_PROGRAMS) || sq_has_limits()) sq_confine_or_stop(env);
 }
 #endif
 
@@ -599,7 +611,7 @@ static void sq_confine_tell(FILE *to, char first, char second) {
 __attribute__((noinline)) void sq_confine(void) {
     extern char **environ;
     const bool programs = sq_may & SQ_MAY_PROGRAMS;
-    if (!programs || sq_may >= SQ_LIMIT_FILES) { if (!sq_confined) sq_confine_or_stop(environ); }
+    if (!programs || sq_has_limits()) { if (!sq_confined) sq_confine_or_stop(environ); }
 #ifdef SQ_CONFINED
     if (sq_confined < 2 || programs) {
         fprintf(stderr, "error: this program was built to run confined only, and it cannot be: %s\n", programs ? "it may start other programs" : sq_confine_why);
@@ -608,12 +620,13 @@ __attribute__((noinline)) void sq_confine(void) {
 #endif
     const char *ask = getenv("SQUID_CONFINED");
     if (!ask || !*ask) return;
-    if (!sq_confined) { fprintf(stderr, "not confined: %s\n", programs && sq_may < SQ_LIMIT_FILES ? "it may start other programs" : sq_confine_why); return; }
+    if (!sq_confined) { fprintf(stderr, "not confined: %s\n", programs && !sq_has_limits() ? "it may start other programs" : sq_confine_why); return; }
     const uint32_t may = sq_held();
     fprintf(stderr, "confined: %s; %s", programs ? "other programs, held to the same" : "no other programs", may & SQ_MAY_NET ? "network" : "no network");
     if (sq_limits_net(may)) sq_confine_tell(stderr, 'l', 'c');
     fprintf(stderr, "; %s", may & SQ_MAY_FILES ? "files" : sq_confined == 2 ? "no files" : "no files to write, but it can read: the kernel has no Landlock");
     if (sq_limits_files(may)) sq_confine_tell(stderr, 'r', 'w');
+    if (may & SQ_CARD) fprintf(stderr, "; the graphics card");
     fprintf(stderr, "\n");
 }
 

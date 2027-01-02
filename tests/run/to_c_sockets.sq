@@ -1,0 +1,38 @@
+// What is written to a connection goes out at once. Else the second of two small pieces waits until the other side has confirmed the first, which
+// is how long a message takes there and back. That shows only between two computers, so this asks the system how the sockets are set.
+import "std/net"
+
+extern fn getsockopt(fd: i32, level: i32, name: i32, value: ptr, size: ptr) !ffi -> i32 from "c"
+extern fn calloc(count: i64, size: i64) !ffi -> ptr from "c"
+extern fn memset(to: ptr, byte: i32, count: i64) !ffi -> ptr from "c"
+extern fn free(p: ptr) !ffi from "c"
+extern fn memcmp(a: ptr, b: ptr, count: i64) !ffi -> i32 from "c"
+
+/// How many of the open TCP sockets hold small pieces back, and how many do not, without those that were there `before`: under the debugger there is one
+/// more.
+fn sockets(before: Vec(i64)) !alloc !ffi -> Vec(i64) {
+    let out = [-before[0], -before[1]]
+    let zero = calloc(1, 4)
+    for fd in 3..64 {
+        let on = calloc(1, 4)
+        let size = memset(calloc(1, 4), 4, 1)
+        // 6 is TCP and 1 is TCP_NODELAY, on a Mac and on Linux.
+        if getsockopt(fd.to_i32(), 6, 1, on, size) == 0 { out[if memcmp(on, zero, 4) == 0 { 0 } else { 1 }] += 1 }
+        free(on)
+        free(size)
+    }
+    free(zero)
+    out
+}
+
+fn main() !alloc !ffi !io !net -> Result(unit, net.NetError) {
+    let before = sockets([0, 0])
+    let l = net.listen("127.0.0.1", 0)?
+    print(sockets(before))
+    let c = net.connect("127.0.0.1", l.port(), 5.0)?
+    let s = l.accept()?
+    // The one that listens sends nothing.
+    print(sockets(before))
+    print(c.peer() == s.peer())
+    .ok
+}

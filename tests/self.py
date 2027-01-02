@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import random
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -29,6 +30,8 @@ WORK = Path("tmp/self")
 SELF = Path("self")
 MODES = {
     "doc": ["doc"],
+    "fmt": ["fmt"],
+    "guide": ["guide"],
     "lsp": ["lsp"],
     "json": ["check", "--json"],
     "text": ["check"],
@@ -36,8 +39,9 @@ MODES = {
     "c": ["build", "--emit-c"],
     "wasm": ["build", "--emit-c", "--target", "wasm"],
     "web": ["build", "--emit-c", "--target", "web"],
+    "web_js": ["build", "--target", "web"],
 }
-SUITES = ("run", "std", "cli", "docs", "regex", "fuzz", "flow", "shapes", "lengths", "alias", "threads", "output", "libs", "libs_numbers", "libs_services", "term", "libs_media", "libs_packing", "audit", "prove", "prove_fuzz", "http_stress", "ws", "tls", "postgres", "debug")
+SUITES = ("cache", "run", "std", "cli", "confine", "docs", "regex", "fuzz", "flow", "views", "shapes", "lengths", "alias", "threads", "output", "steady", "libs", "libs_numbers", "libs_services", "term", "libs_media", "libs_packing", "audit", "prove", "prove_fuzz", "http_stress", "ws", "tls", "profile", "wasm", "postgres", "debug")
 
 
 class Failure(Exception):
@@ -212,11 +216,133 @@ def doc_cases(match):
 
 def compare(ref, stage, options):
     modes = options.mode or list(MODES)
-    ok = "lsp" not in modes or compare_lsp(ref, stage)
+    ok = True
+    if "lsp" in modes:
+        ok &= compare_lsp(ref, stage)
+    if "guide" in modes:
+        ok &= compare_guide(ref, stage, options)
+    if "fmt" in modes:
+        ok &= compare_fmt(ref, stage, options)
+    if "web_js" in modes:
+        ok &= compare_web_js(ref, stage, options)
     if "doc" in modes:
         ok &= compare_modes(ref, stage, options, ["doc"])
-    other = [mode for mode in modes if mode not in ("doc", "lsp")]
+    other = [mode for mode in modes if mode not in ("doc", "fmt", "guide", "lsp", "web_js")]
     return (not other or compare_modes(ref, stage, options, other)) and ok
+
+
+def compare_guide(ref, stage, options):
+    topics = [()] + [(p.stem.split("-", 1)[1],) for p in sorted(Path("docs/book").glob("*.md"))] + [("nonexistent",)]
+    cases = [(" ".join(("guide", *args)), args) for args in topics if options.match in " ".join(("guide", *args))]
+    if not cases:
+        return True
+    same = 0
+    for label, args in cases:
+        r0 = run(ref, "guide", *args)
+        r1 = run(stage, "guide", *args)
+        a = (r0.stdout, r0.stderr, r0.returncode)
+        b = (r1.stdout, r1.stderr, r1.returncode)
+        if a == b:
+            same += 1
+        else:
+            for field, x, y in zip(("stdout", "stderr", "status"), a, b):
+                if x != y:
+                    detail = difference(x, y) if isinstance(x, bytes) else f"{x} != {y}"
+                    print(f"FAIL {label}: {field} {detail}", flush=True)
+                    break
+    print(f"guide: {same}/{len(cases)} equal", flush=True)
+    return same == len(cases)
+
+
+def compare_fmt(ref, stage, options):
+    files = sorted(
+        p for root in map(Path, ("examples", "tests", "self/src", "compiler/lib/std"))
+        for p in root.rglob("*.sq")
+        if p.as_posix() != "self/src/library.sq" and options.match in str(p)
+    )
+    if not files:
+        return True
+    with tempfile.TemporaryDirectory(dir=WORK) as temp:
+        folder = Path(temp)
+
+        def one(item):
+            number, path = item
+            raw = path.read_bytes()
+            target = folder / f"{number}.sq"
+            results = []
+            for compiler in (ref, stage):
+                target.write_bytes(raw)
+                p = run(compiler, "fmt", target)
+                results.append((p.stdout, p.stderr, p.returncode, target.read_bytes()))
+            target.unlink(missing_ok=True)
+            if results[0] != results[1]:
+                for field, x, y in zip(("stdout", "stderr", "status", "formatted"), *results):
+                    if x != y:
+                        detail = difference(x, y) if isinstance(x, bytes) else f"{x} != {y}"
+                        print(f"FAIL {path} fmt: {field} {detail}", flush=True)
+                        break
+                return False
+            return True
+
+        with ThreadPoolExecutor(options.jobs) as pool:
+            passed = sum(pool.map(one, enumerate(files)))
+    print(f"fmt: {passed}/{len(files)} equal", flush=True)
+    return passed == len(files)
+
+
+def compare_web_js(ref, stage, options):
+    if not (os.environ.get("SQUID_WASM_CC") or shutil.which("zig") or os.environ.get("WASI_SDK_PATH")):
+        print("web_js: skipped (no wasm C compiler)", flush=True)
+        return True
+    with tempfile.TemporaryDirectory(dir=WORK) as temp:
+        folder = Path(temp)
+        probe = folder / "exports.sq"
+        probe.write_text(
+            'pub struct Point { x: i64, y: i64 }\n'
+            'pub fn sum(a: i64, b: i64) -> i64 { a + b }\n'
+            'pub fn ratio(a: f64, b: f64) -> f64 { a / b }\n'
+            'pub fn flag(x: bool) -> bool { !x }\n'
+            'pub fn greet(name: str) !alloc -> str { "hi " + name }\n'
+            'pub fn bytes_len(bs: Vec(u8)) -> i64 { bs.len() }\n'
+            'pub fn maybe(x: i64) -> Option(i64) { if x > 0 { .some(x) } else { .none } }\n'
+            'pub fn checked(s: str) -> Result(str) { if s.is_empty() { .err(error("empty")) } else { .ok(s) } }\n'
+            'pub fn void_fn(x: i64) { let _ = x }\n'
+            'pub fn hidden(p: Point) -> i64 { p.x + p.y }\n'
+        )
+        cases = [("examples/web", Path("examples/web")), ("web/exports", probe)]
+        cases = [(label, src) for label, src in cases if options.match in label]
+        if not cases:
+            return True
+        passed = 0
+        for idx, (label, src) in enumerate(cases):
+            out = folder / f"mod{idx}.wasm"
+            js = out.with_suffix(".js")
+            dts = out.with_suffix(".d.ts")
+            results = []
+            for tag, compiler in (("ref", ref), ("stage", stage)):
+                for p in (out, js, dts):
+                    p.unlink(missing_ok=True)
+                env = dict(os.environ, SQUID_CACHE=str(folder / f"cache-{tag}"))
+                p = run(compiler, "build", "--target", "web", src, "-o", out, env=env)
+                results.append((
+                    p.stdout,
+                    p.stderr,
+                    p.returncode,
+                    js.read_bytes() if js.exists() else None,
+                    dts.read_bytes() if dts.exists() else None,
+                ))
+            if results[0] == results[1] and results[0][2] == 0 and results[0][3] is not None and results[0][4] is not None:
+                passed += 1
+            else:
+                for field, x, y in zip(("stdout", "stderr", "status", "js", "d.ts"), *results):
+                    if x != y:
+                        detail = difference(x, y) if isinstance(x, bytes) and isinstance(y, bytes) else f"{x!r} != {y!r}"
+                        print(f"FAIL {label} web_js: {field} {detail}", flush=True)
+                        break
+                else:
+                    print(f"FAIL {label} web_js: build failed (exit {results[0][2]}): {results[0][1][:400]!r}", flush=True)
+        print(f"web_js: {passed}/{len(cases)} equal", flush=True)
+        return passed == len(cases)
 
 
 def compare_lsp(ref, stage):

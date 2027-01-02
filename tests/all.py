@@ -6,7 +6,7 @@ import os, sys, time
 from suites import suites
 
 start = time.time()
-names = ["cache", "run", "kept", "std", "cli", "confine", "docs", "lsp", "regex", "libs", "libs_numbers", "libs_services", "term", "libs_media", "libs_packing", "fuzz", "flow", "shapes", "lengths", "alias", "threads", "output",
+names = ["cache", "run", "kept", "std", "cli", "confine", "docs", "lsp", "regex", "libs", "libs_numbers", "libs_services", "term", "libs_media", "libs_packing", "fuzz", "flow", "views", "shapes", "lengths", "alias", "threads", "output", "steady",
          "audit", "cfuzz", "prove", "prove_fuzz", "http_stress", "https", "http2", "http3", "ws", "tls", "profile", "wasm", "postgres", "debug"]
 # Not about the compiler: the Python around it.
 names += ["scripts"]

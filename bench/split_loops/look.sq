@@ -1,5 +1,5 @@
 // Four modes measure the cost of address calculation, reads and writes.
-// From Calamari 1fece23. Run with python3 bench/calamari/run.py.
+// Run with python3 bench/split_loops/run.py.
 import "std/bytes"
 import "std/env"
 

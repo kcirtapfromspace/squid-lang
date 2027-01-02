@@ -217,6 +217,17 @@ void *sq_block_new(SqPool *p, size_t k) {
 /// A small one goes back to where it came from, and the larger one comes from where it will go. With `realloc`, texts that grow
 /// would take from one size and give to another, until as many wait there as there is room for, in every thread.
 void *sq_block_grow(void *p, size_t had, size_t used SQ_UNUSED, size_t n) {
+#ifdef __wasm__
+    // `realloc` of the C library there copies one byte at a time.
+    if (had > SQ_SMALL && n > had) {
+        void *q = malloc(n);
+        // Where there is no room for both, it may still grow where it is.
+        if (!q) return sq_realloc(p, n);
+        memcpy(q, p, had);
+        free(p);
+        return q;
+    }
+#endif
 #ifdef SQ_MOVED
     void *moved = had >= SQ_MOVED && n > had ? sq_moved(p, used, n) : 0;
     if (moved) {

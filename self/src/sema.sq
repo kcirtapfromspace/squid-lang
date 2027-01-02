@@ -272,7 +272,7 @@ fn Sema.check_target(mut self) !alloc {
     let root = self.modules[self.root]
     if let .some(why) = self.why_not_wasm(self.root) { self.diags.err("TGT_UNSUPPORTED", tree.Span { file: root.file }, why) }
     let limits = self.packages[1].limits
-    if limits.files || limits.network { self.diags.err("TGT_UNSUPPORTED", tree.Span { file: root.file }, "nobody holds `[limits]` in squid.toml in WebAssembly; there the host decides") }
+    if limits.files || limits.network || limits.graphics { self.diags.err("TGT_UNSUPPORTED", tree.Span { file: root.file }, "nobody holds `[limits]` in squid.toml in WebAssembly; there the host decides") }
     for i, m in self.modules {
         if self.is_std(i) { continue }
         for key, im in m.imports {

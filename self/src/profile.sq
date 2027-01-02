@@ -80,6 +80,7 @@ pub struct Profile {
     outside: i64 = 0
     folded: HashMap(str, i64) = HashMap.new()
     want_folded: bool = false
+    exact_copies: bool = false
 }
 
 fn wrapping_sub(a: u64, b: u64) -> u64 { a.wrapping_add((~b).wrapping_add(1)) }
@@ -227,23 +228,12 @@ fn Profile.symbolize(mut self, own: Vec(u64), bin: str, tmp: str) !alloc !fs !pr
         }
     }
     let .some(out) = text else { return .err(.no_symbolizer) }
-    let here: Vec(Frame) = []
-    let i = 0
-    let ls = out.split("\n")
     if mac {
-        // "name (in program) (/path/file:12)", a line for each function, and an empty one after each address.
-        for l in ls {
-            if !l.is_empty() {
-                let cut = l.find(" (in ") ?? l.len()
-                let name = l[0..cut]
-                here.push(self.frame(name, trim_trailing(l[cut..l.len()], ')')))
-            } else if !here.is_empty() {
-                if i < own.len() { self.frames[own[i]] = here }
-                here = []
-                i += 1
-            }
-        }
+        self.mac_frames(own, out)
     } else {
+        let here: Vec(Frame) = []
+        let i = 0
+        let ls = out.split("\n")
         let k = 0
         while k < ls.len() {
             let l = ls[k]
@@ -267,6 +257,33 @@ fn Profile.symbolize(mut self, own: Vec(u64), bin: str, tmp: str) !alloc !fs !pr
         }
     }
     .ok
+}
+
+/// With inline frames, atos separates addresses with two newlines. An
+/// unresolved address can have no text at all. It still takes up a place.
+fn Profile.mac_frames(mut self, own: Vec(u64), text: str) !alloc {
+    for i, group in text.split("\n\n") {
+        if i >= own.len() { break }
+        if group.is_empty() { continue }
+        let frames: Vec(Frame) = []
+        for l in group.split("\n") {
+            if l.is_empty() { continue }
+            let cut = l.find(" (in ") ?? l.len()
+            frames.push(self.frame(l[0..cut], trim_trailing(l[cut..l.len()], ')')))
+        }
+        self.frames[own[i]] = frames
+    }
+}
+
+test "blank output for an address in atos does not shift the following frames" {
+    let p = Profile { names: HashMap.new(), header: 0 }
+    p.mac_frames([10, 20, 30, 40], "foo (in app) (/p.sq:7)\n\n\n\nbar (in app) (/p.sq:8)\nbaz (in app) (/p.sq:9)\n\n\n\n")
+    assert_eq(p.frames[10][0].line, 7)
+    assert(!p.frames.contains(20))
+    assert_eq(p.frames[30].len(), 2)
+    assert_eq(p.frames[30][0].text, "bar")
+    assert_eq(p.frames[30][1].line, 9)
+    assert(!p.frames.contains(40))
 }
 
 /// `at` ends in "/path/file:12".
@@ -434,6 +451,10 @@ fn part(x: i64, of: i64) -> f64 {
 
 fn seconds(ns: i64) -> f64 { ns.to_f64() / 1e9 }
 
+fn copy_size(size: i64, count: i64) !alloc -> str {
+    "   ${size} byte${if size == 1 { "" } else { "s" }} in ${count} ${if count == 1 { "copy" } else { "copies" }}"
+}
+
 fn pad_left(s: str, width: i64) !alloc -> str {
     if s.len() >= width { s } else { " ".repeat(width - s.len()) + s }
 }
@@ -478,7 +499,7 @@ pub fn Profile.report(mut self, ctx: ProfileText) !alloc -> str {
     let cpu = self.totals[0]
     out += "\n${self.head.cpu.to_fixed(2)} s of processor time in ${(self.head.end - self.head.start).to_fixed(2)} s, ${self.head.threads} thread${if self.head.threads == 1 { "" } else { "s" }}, ${self.counts[0]} samples\n"
     if self.head.lost > 0 {
-        out += "The profile is full: ${self.head.lost} later samples are missing.\n"
+        out += "The profile is incomplete. It lost ${self.head.lost} record${if self.head.lost == 1 { "" } else { "s" }}.\n"
     }
     if cpu > 0 {
         out += "\n   self   total  function\n"
@@ -512,8 +533,12 @@ pub fn Profile.report(mut self, ctx: ProfileText) !alloc -> str {
         out += "\nmemory asked for: ${(self.totals[1].to_f64() / 1048576.0).to_fixed(0)} MB in ${self.counts[1]} blocks\n"
         out += self.section(ctx, ALLOC, "", 5)
     }
-    if self.totals[2] > 1 << 20 {
-        out += "\ncopied because a value was changed while something else held it: ${(self.totals[2].to_f64() / 1048576.0).to_fixed(0)} MB in ${self.counts[2]} copies\n"
+    if self.exact_copies {
+        out += "\ncopy on write${copy_size(self.totals[COPY], self.counts[COPY])}\n"
+        out += self.section(ctx, COPY, "", 5)
+        if self.counts[COPY] > 0 { out += "Check which names or closures still hold the old value at these writes.\n" }
+    } else if self.totals[2] > 1 << 20 {
+        out += "\ncopied because a value was changed while something else held it: ${(self.totals[2].to_f64() / 1048576.0).to_fixed(0)} MB in ${self.counts[2]} copies (sampled)\n"
         out += self.section(ctx, COPY, "", 5)
     }
     if seconds(self.totals[3]) > 0.01 * (self.head.end - self.head.start) {
@@ -531,10 +556,12 @@ fn Profile.section(self, ctx: ProfileText, kind: i64, title: str, most: i64) !al
     for idx in 0..min(order.len(), most) {
         let x = vals[order[idx]]
         let share = part(x.weight, self.totals[kind])
-        if share < 1.0 { break }
+        let exact = kind == COPY && self.exact_copies
+        if share < 1.0 && !exact { break }
         let where = "${ctx.short(x.path)}:${x.line}"
         let b = top(x.below)
         out += " ${pad_left(share.to_fixed(1), 5)}%  ${pad_right(where, 24)} ${ctx.source(x.path, x.line)}"
+        if exact { out += copy_size(x.weight, x.count) }
         if b.value * 4 > x.weight && kind != WAIT && (kind == CPU || b.name != "malloc and free") {
             out += "   [${b.name} ${part(b.value, x.weight).to_fixed(0)}%]"
         }
@@ -563,6 +590,12 @@ pub fn Profile.json(self, ctx: ProfileText) !alloc -> str {
     out += " \"seconds\": ${json_num(self.head.end - self.head.start)},\n"
     out += " \"cpu_seconds\": ${json_num(self.head.cpu)},\n"
     out += " \"threads\": ${self.head.threads},\n"
+    out += " \"lost_records\": ${self.head.lost},\n"
+    out += " \"copy_totals\": {\n"
+    out += "  \"sampled\": ${!self.exact_copies},\n"
+    out += "  \"bytes\": ${self.totals[COPY]},\n"
+    out += "  \"count\": ${self.counts[COPY]}\n"
+    out += " },\n"
     out += " \"functions\": ["
     let fn_keys = self.fns.keys()
     let fn_vals = self.fns.values()
@@ -634,7 +667,7 @@ fn cannot_write(out: str, e: fs.FsError) !alloc !fs !io !proc -> never {
 }
 
 /// Runs a compiled profiled binary, symbolizes its output, and prints the report.
-pub fn run(bin: str, rest: Vec(str), names: HashMap(str, codegen.Name), folded: Option(str), as_json: bool, cwd: str, files: Vec(diag.File)) !alloc !fs !io !panic !proc -> never {
+pub fn run(bin: str, rest: Vec(str), names: HashMap(str, codegen.Name), folded: Option(str), as_json: bool, exact_copies: bool, cwd: str, files: Vec(diag.File)) !alloc !fs !io !panic !proc -> never {
     let file = "${bin}.${proc.pid()}"
     if let .err(e) = fs.write_text(file, "") { fatal(reason(e)) }
     let addresses = "${file}.at"
@@ -670,7 +703,7 @@ pub fn run(bin: str, rest: Vec(str), names: HashMap(str, codegen.Name), folded: 
     }
     let rt_h = library.runtime("squid.h").unwrap()
     let header = rt_h.split("\n").len() - 1
-    let p = Profile { names, header, want_folded: folded.is_some() }
+    let p = Profile { names, header, want_folded: folded.is_some(), exact_copies }
     let res = p.read(data, bin, addresses)
     let _ = fs.remove(addresses)
     if let .err(e) = res {

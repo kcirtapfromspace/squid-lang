@@ -42,8 +42,57 @@ fn names(n: i64) !alloc -> i64 {
 // Nobody else has what this gives back, though it is only a part of what was made.
 fn part() !alloc -> str { "a".repeat(3000000).slice(1, 3000000) }
 
+// The three values stay alive across changes to their copies. Each pass copies
+// 24 bytes of numbers, 8 UTF-8 bytes and a 16-byte map entry, even on a short run.
+fn copies(n: i64) !alloc -> i64 {
+    let numbers = [1, 2, 3]
+    let text = "é".repeat(4)
+    let ages: HashMap(i64, i64) = HashMap.new()
+    ages[1] = 17
+    let total = 0
+    for i in 0..n {
+        let v = numbers
+        let t = text
+        let m = ages
+        v[0] = i
+        t += "!"
+        m[1] = i
+        total += v[0] + t.len() + m[1]
+    }
+    total + numbers[0] + text.len() + ages[1]
+}
+
 fn main() !io !env !proc !alloc !thread !time !panic !ffi !rand -> i64 {
     match env.args() {
+        ["copies"] => print(copies(17))
+        ["copy-workers"] => {
+            let ts: Vec(task.Task(i64)) = []
+            for _ in 0..4 { ts.push(task.spawn(|| copies(10000))) }
+            let total = 0
+            for t in ts { total += t.join() }
+            print(total)
+        }
+        ["unique"] => {
+            let v: Vec(i64) = []
+            let t = ""
+            let m: HashMap(i64, i64) = HashMap.new()
+            for i in 0..1000 {
+                v.push(i)
+                t += "!"
+                m[i] = i
+            }
+            print(v.len() + t.len() + m.len())
+        }
+        ["small"] => {
+            let v: Vec(i64) = []
+            v.reserve(16)
+            let a = v
+            a.push(1)
+            let t = "a".repeat(2).slice(1, 2)
+            let e = t
+            e += "?"
+            print(v.len() + a.len() + t.len() + e.len())
+        }
         ["trap"] => {
             print(heavy(100000000))
             panic("on purpose")
@@ -138,6 +187,31 @@ def main():
         bytes_ = {x["line"]: x["bytes"] for x in p["allocations"]}
         assert max(bytes_, key=bytes_.get) == line("all.push"), p["allocations"]
         assert p["copies"][0]["line"] == line("copy.push") and p["copies"][0]["bytes"] > 5e6, p["copies"]
+        assert p["copy_totals"]["sampled"] and p["lost_records"] == 0, p
+
+        # Every detach contributes, even when the job takes less than one CPU sample.
+        exact = ["--exact-copies", "--json"]
+        for name, n in [("copies", 17), ("copy-workers", 40000)]:
+            p = json.loads(profile(source, name, before=exact).stdout.split("\n", 1)[1])
+            assert p["lost_records"] == 0, p
+            assert p["copy_totals"] == dict(sampled=False, bytes=48 * n, count=3 * n), p
+            expected = [(line(write), size * n, n) for write, size in [('v[0] = i', 24), ('m[1] = i', 16), ('t += "!"', 8)]]
+            assert [(x["line"], x["bytes"], x["count"]) for x in p["copies"]] == expected, p["copies"]
+            assert all(Path(x["file"]).name == source.name for x in p["copies"]), p["copies"]
+        p = json.loads(profile(source, "unique", before=exact).stdout.split("\n", 1)[1])
+        assert p["copy_totals"] == dict(sampled=False, bytes=0, count=0) and p["copies"] == [], p
+        p = json.loads(profile(source, "bytes", before=exact).stdout.split("\n", 1)[1])
+        assert p["copy_totals"] == dict(sampled=False, bytes=3000000, count=1), p
+        assert p["copies"][0]["line"] == line('both += "?"'), p["copies"]
+        r = profile(source, "copies", before=["--exact-copies", "--folded", folded])
+        assert r.stdout == "451\n" and "816 bytes in 51 copies" in r.stderr, r
+        assert any("v[0] = i" in s and "408 bytes in 17 copies" in s for s in r.stderr.splitlines()), r.stderr
+        assert "bytes in" not in folded.read_text()
+        # The reserved Vec shares storage but has no elements to copy.
+        r = profile(source, "small", before=["--exact-copies"])
+        assert "1 byte in 2 copies" in r.stderr and "1 byte in 1 copy" in r.stderr and "0 bytes in 1 copy" in r.stderr, r
+        r = subprocess.run([SQUIDC, "check", "--exact-copies", source], capture_output=True, text=True, timeout=120, env=ENV)
+        assert r.returncode == 2 and "--exact-copies requires" in r.stderr, r
 
         # Threads that wait use no time, but it is told what they wait for: 0.1 + 0.2 + 0.3 seconds.
         p = json.loads(profile(source, "wait", before=["--json"]).stdout)

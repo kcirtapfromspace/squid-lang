@@ -358,6 +358,14 @@ ROWS = [
         done: ; say(n);
         for (int64_t k = ((int64_t)-2LL); k < ((int64_t)3); k++) { switch (k) { case -2: { say(((int64_t)100)); } break; case 0: { say(((int64_t)200)); } break; case 1: { say(((int64_t)300)); } break; } }
         T6 z = (T6){ .tag = 0, .u.v0.p0 = (0x1.0p0) }; if (z.tag == 0) { double q = z.u.v0.p0; z = (T6){ .tag = 1, .u.v1.p0 = (int32_t)q, .u.v1.p1 = ((uint8_t)200ULL) }; } say((int64_t)z.tag); say((int64_t)z.u.v1.p0); say((int64_t)z.u.v1.p1);""", ""),
+    ("cases that go to labels", """
+        for (int64_t k = ((int64_t)-1LL); k < ((int64_t)7); k++) {
+            switch (k) { case ((int64_t)0): goto a; case ((int64_t)1): case ((int64_t)4): goto b; case ((int64_t)5): goto d; default: goto c; }
+            { a:; int64_t x = ((int64_t)10); say(x); goto e; } { b:; int64_t x = k; say(x + ((int64_t)20)); goto e; } { d:; continue; } { c:; say(((int64_t)30)); goto e; } __builtin_unreachable(); e:; say(k);
+        }
+        T6 z = (T6){ .tag = 1, .u.v1.p0 = ((int32_t)7), .u.v1.p1 = ((uint8_t)2ULL) };
+        switch (z.tag) { case 0: goto f; case 1: goto g; default: __builtin_unreachable(); }
+        { f:; say(((int64_t)1)); goto h; } { g:; say((int64_t)z.u.v1.p0); goto h; } __builtin_unreachable(); h:; say(((int64_t)9));""", ""),
     ("counts of what is shared", """
         SqStr s = sq_str_concat(((SqStr){0, "ab", 2}), ((SqStr){0, "cd", 2})); sq_str_retain(s); sq_str_retain(s); say((*s.buf).rc); sq_str_drop(s); say((*s.buf).rc); say((int64_t)sq_release(s.buf)); say((*s.buf).rc); say((int64_t)sq_str_eq(s, ((SqStr){0, "abcd", 4}))); say((int64_t)sq_str_eq(s, ((SqStr){0, "abcx", 4}))); say((int64_t)sq_str_eq(s, ((SqStr){0, "abc", 3}))); sq_str_drop(s);
         sq_retain(((SqHdr *)0)); say((int64_t)sq_release(((SqHdr *)0))); sq_vec_drop(((SqVec *)0), &sq_t_i64);
@@ -374,6 +382,10 @@ REFUSED = [
     ("a function that nobody knows", "say(sq_unheard_of(((int64_t)1)));"),
     ("inline assembly", '__asm__("nop");'),
     ("a case that falls through", "switch (((int64_t)1)) { case 1: say(((int64_t)1)); case 2: say(((int64_t)2)); break; }"),
+    ("two cases with one body", "switch (((int64_t)1)) { case 1: case 2: { say(((int64_t)1)); } break; }"),
+    ("a default with a body", "switch (((int64_t)1)) { case 1: goto a; default: { say(((int64_t)1)); } } a:; say(((int64_t)2));"),
+    ("a default beside a break", "switch (((int64_t)1)) { case 1: { say(((int64_t)1)); } break; default: goto a; } a:; say(((int64_t)2));"),
+    ("a case after a default", "switch (((int64_t)1)) { default: goto a; case 1: goto a; } a:; say(((int64_t)2));"),
     ("float", "float x = 1; say((int64_t)x);"),
     ("a comma between values", "int64_t x = (say(((int64_t)1)), ((int64_t)2)); say(x);"),
     ("a value that is set in a value", "int64_t x = ((int64_t)0); int64_t y = (x = ((int64_t)2)); say(y);"),
@@ -396,7 +408,7 @@ def frame(head, bodies, main):
     text = base.read_text()
     return text[: text.index("\n// types\n")] + head + bodies + "static void sq_init_constants(void) {\n}\n\n" + (
         "int main(int argc, char **argv) {\n    sq_confine();\n    sq_start(argc, argv);\n    sq_init_constants();\n    sq_leaks_from_here();\n" + main + "    return sq_finish(0);\n}\n"
-        "const uint32_t sq_may = 0;\nconst SqTraceName sq_trace_names[] = {\n    {0, 0}\n};\n")
+        "const uint32_t sq_may = 0;\nconst char sq_limits[] = \"\";\nconst SqTraceName sq_trace_names[] = {\n    {0, 0}\n};\n")
 
 
 def three_ways(name, text, folder):
@@ -622,6 +634,13 @@ class Mixed:
             jumps = " ".join(f"if ({self.known(vars_)}) {{ {step()} goto t{n}; }}" for _ in range(r.randint(1, 3)))
             sure = f"if (true) {{ {step()} goto t{n}; }} __builtin_unreachable();" if r.random() < 0.4 else step()
             return f"{{ {jumps} {sure} t{n}:; {step()} }}"
+        if k < 0.65:
+            # As a match over variants comes out.
+            many = r.randint(2, 5)
+            to = [r.randrange(3) for _ in range(many)]
+            cases = " ".join("".join(f"case {i}: " for i in range(many) if to[i] == j) + f"goto t{n}_{j};" for j in range(3) if j in to)
+            arms = " ".join(f"{{ t{n}_{j}:; {step()} goto t{n}; }}" for j in range(3) if j in to or j == 0)
+            return f"{{ switch ({r.choice(['((int64_t)1)', self.number('int64_t', vars_, 2)])}) {{ {cases} default: goto t{n}_0; }} {arms} __builtin_unreachable(); t{n}:; {step()} }}"
         if k < 0.7:
             arms = " ".join(f"case {i}: {{ {step()} }} break;" for i in range(r.randint(1, 4)))
             return f"switch ({r.choice(['((int64_t)1)', self.number('int64_t', vars_, 2)])}) {{ {arms} }}"

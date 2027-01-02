@@ -1,0 +1,13 @@
+a or e, a, 1
+b 7, b, 2
+text, text, 3
+d 3, rest d 3, 3
+a or e, rest a or e, 3
+f three, rest f three, 3
+f, rest f, 3
+4
+[0, 12, 12, 3, 4, -1]
+["least", "most", "zero", "minus one", "other"]
+[1, 2, 3, 4, 4, 5]
+.|01|-|
+0| left at c

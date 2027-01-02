@@ -989,6 +989,7 @@ fn Gen.may(self, tests: bool) !alloc !panic -> i64 {
     let limits = self.s.packages[1].limits
     let out = self.narrows
     for bit, on in [has("fs") || has("db"), net, started && self.spawns, local, started, c, limits.files, limits.network] { if on { out += 1 << bit } }
+    if limits.graphics { out += 1 << 10 }
     out
 }
 
@@ -1352,7 +1353,7 @@ fn root(n: tir.Node) -> Option(i64) {
         .local(i) => .some(i)
         .field(obj, _) => root(obj)
         .index(obj, _) => root(obj)
-        .entry(obj, _, _) => root(obj)
+        .entry(obj, _, _, _) => root(obj)
         .attempt(x, _) => root(x)
         _ => .none
     }
@@ -1392,7 +1393,7 @@ fn mutates(n: tir.Node, id: i64) -> bool {
         .attempt(x, _) => mutates(x, id)
         .index(a, b) => mutates(a, id) || mutates(b, id)
         // Taking its address may add to the map.
-        .entry(a, b, c) => root(a) == .some(id) || mutates(a, id) || mutates(b, id) || mutates(c, id)
+        .entry(a, b, c, _) => root(a) == .some(id) || mutates(a, id) || mutates(b, id) || mutates(c, id)
         .binary(_, a, b) => mutates(a, id) || mutates(b, id)
         .both(a, b) => mutates(a, id) || mutates(b, id)
         .either(a, b) => mutates(a, id) || mutates(b, id)
@@ -1512,7 +1513,7 @@ fn count_uses(n: tir.Node, id: i64) -> i64 {
         .convert(x, _) => count_uses(x, id)
         .attempt(x, _) => count_uses(x, id)
         .index(a, b) => count_uses(a, id) + count_uses(b, id)
-        .entry(a, b, c) => count_uses(a, id) + count_uses(b, id) + count_uses(c, id)
+        .entry(a, b, c, _) => count_uses(a, id) + count_uses(b, id) + count_uses(c, id)
         .binary(_, a, b) => count_uses(a, id) + count_uses(b, id)
         .both(a, b) => count_uses(a, id) + count_uses(b, id)
         .either(a, b) => count_uses(a, id) + count_uses(b, id)
@@ -1829,7 +1830,7 @@ fn Uses.assigned(mut self, g: Gen, target: tir.Node) !alloc {
         match n.kind {
             .field(x, _) => { n = x }
             .index(x, _) => { n = x }
-            .entry(x, _, _) => { n = x }
+            .entry(x, _, _, _) => { n = x }
             _ => return
         }
     }
@@ -1879,8 +1880,8 @@ enum Place {
     field(Place, i64)
     elem(Place, Val, i64, tree.Span, Option(Seen))
     entry(Place, Val, i64, i64, tree.Span)
-    /// `m.entry(key, start)`: the entry is made when the address is taken. Until then `start` is ours.
-    made(Place, Val, Val, i64, i64)
+    /// `m.entry(key, start)` or `m.entry_with(key, make)`: the entry is made when the address is taken.
+    made(Place, Val, Val, i64, i64, bool)
     /// An element of an array: what holds it, the index with its check, the array's type.
     slot(Place, str, i64)
     cell(str)
@@ -1901,6 +1902,8 @@ struct Fun {
     words: WordMode = .plain
     /// How each variable is read in C.
     text: Vec(str) = []
+    /// The variables that a `let` looks into instead of having a copy, see `viewed`.
+    views: HashMap(i64, Vec(i64)) = HashMap.new()
     n: i64 = 0
     is_test: bool = false
     /// What the code written now is for.
@@ -2414,14 +2417,14 @@ fn Fun.prepare(mut self, mut g: Gen, n: tir.Node) !alloc !panic -> Place {
                 _ => panic("unexpected index target")
             }
         }
-        .entry(obj, key, start) => {
+        .entry(obj, key, start, lazy) => {
             let p = self.prepare(mut g, obj)
             let .map(k, v) = g.s.types.kind(obj.ty) else { panic("unexpected entry target") }
             let kv = self.expr(mut g, key)
             let is_str = match key.kind { .text(_) => true, _ => false }
             let own_key = if is_str { self.owned(mut g, k, kv.code) } else { self.keep(mut g, kv) }
             let sv = self.expr(mut g, start)
-            .made(p, own_key, self.keep(mut g, sv), k, v)
+            .made(p, own_key, self.keep(mut g, sv), k, v, lazy)
         }
         .cell(x) => .cell(self.expr(mut g, x).code)
         _ => panic("unexpected place")
@@ -2489,15 +2492,36 @@ fn Fun.address(mut self, mut g: Gen, p: Place, ty: i64) !alloc !panic -> str {
             self.line(g, "${vc} *${t} = sq_map_mut(${mv}, &${key.code}, ${kd}, ${vd}, ${st});")
             t
         }
-        .made(obj, key, start, k, v) => {
+        .made(obj, key, start, k, v, lazy) => {
             let mv = self.address(mut g, obj, types.UNIT)
-            let t = self.temp()
             let vc = g.c_type(v)
-            // The map takes `start` over, or drops it.
-            let given = self.take(mut g, start)
             let kd = g.desc(k)
             let vd = g.desc(v)
-            self.line(g, "${vc} *${t} = sq_map_mut_or(${mv}, &${key.code}, &${given}, ${kd}, ${vd});")
+            if !lazy {
+                let t = self.temp()
+                // The map takes `start` over, or drops it.
+                let given = self.take(mut g, start)
+                self.line(g, "${vc} *${t} = sq_map_mut_or(${mv}, &${key.code}, &${given}, ${kd}, ${vd});")
+                return t
+            }
+            let idx = self.temp()
+            let t = self.temp()
+            self.line(g, "int64_t ${idx} = sq_map_find(*${mv}, &${key.code}, ${kd});")
+            self.line(g, "${vc} *${t};")
+            self.line(g, "if (${idx} >= 0) {")
+            self.line(g, "    sq_map_own(${mv}, ${kd}, ${vd});")
+            self.line(g, "    ${t} = sq_map_value(*${mv}, ${idx});")
+            self.line(g, "} else {")
+            let val = self.temp()
+            if v == types.UNIT || v == types.NEVER {
+                self.line(g, "    ((void (*)(SqEnv *))${start.code}.fn)(${start.code}.env);")
+                self.line(g, "    SqUnit ${val} = 0;")
+            } else {
+                let rt = g.ret_type(v)
+                self.line(g, "    ${vc} ${val} = ((${rt} (*)(SqEnv *))${start.code}.fn)(${start.code}.env);")
+            }
+            self.line(g, "    ${t} = sq_map_mut_or(${mv}, &${key.code}, &${val}, ${kd}, ${vd});")
+            self.line(g, "}")
             t
         }
         .slot(obj, at, array) => {
@@ -2627,21 +2651,58 @@ fn Fun.word_run(mut self, mut g: Gen, stmts: Vec(tir.Stmt), start: i64) !alloc !
 // still clean the frame normally, and escaped values have their own counts.
 struct AliasEnd { id: i64, after: i64 }
 
-fn alias_end(g: Gen, block: tir.Node, start: i64, id: i64, ty: i64) -> Option(AliasEnd) {
-    if ty != types.STR {
-        let .vec(e) = g.s.types.kind(ty) else { return .none }
-        if !types.is_int(e) && e != types.F64 { return .none }
+fn mark_local(mut last: HashMap(i64, i64), id: i64, at: i64) !alloc {
+    if let .some(old) = last.get(id) {
+        if old != -1 && (at < 0 || at > old) { last[id] = at }
+    } else {
+        last[id] = at
     }
-    let .block(stmts, value) = block.kind else { return .none }
-    if let .some(v) = value && count_uses(v, id) != 0 { return .none }
-    let after = start + 1
-    for i in (start + 1)..stmts.len() {
-        if count_uses_stmt(stmts[i], id) == 0 { continue }
-        if let .later(_) = stmts[i] { return .none }
-        after = i + 1
+}
+
+fn mark_uses(n: tir.Node, at: i64, mut last: HashMap(i64, i64)) !alloc {
+    match n.kind {
+        .local(id) => mark_local(mut last, id, at)
+        .lambda(b) => { for k in b.captures { mark_local(mut last, k.outer, at) } }
+        _ => { for x in n.parts() { mark_uses(x, at, mut last) } }
     }
-    if after == stmts.len() && let .none = value { return .none }
-    .some(AliasEnd { id, after })
+}
+
+fn Fun.is_alias_candidate(self, mut g: Gen, s: tir.Stmt) !alloc !panic -> bool {
+    let .bind(id, v) = s else { return false }
+    let .local(_) = v.kind else { return false }
+    let local = self.body.locals[id]
+    if local.kind != .bound_let || !g.managed(local.ty) { return false }
+    let seen: Vec(i64) = []
+    !g.keeps(local.ty, mut seen)
+}
+
+fn Fun.alias_ends(self, mut g: Gen, block: tir.Node) !alloc !panic -> HashMap(i64, AliasEnd) {
+    let out: HashMap(i64, AliasEnd) = HashMap.new()
+    let .block(stmts, value) = block.kind else { return out }
+    let any = false
+    for s in stmts {
+        if self.is_alias_candidate(mut g, s) {
+            any = true
+            break
+        }
+    }
+    if !any { return out }
+    let last: HashMap(i64, i64) = HashMap.new()
+    for i, s in stmts {
+        let at = if let .later(_) = s { -1 } else { i }
+        for x in s.parts() { mark_uses(x, at, mut last) }
+    }
+    if let .some(v) = value { mark_uses(v, -1, mut last) }
+    for start, s in stmts {
+        if !self.is_alias_candidate(mut g, s) { continue }
+        let .bind(id, _) = s else { continue }
+        let at = last.get(id) ?? start
+        if at < 0 { continue }
+        let after = at + 1
+        if after == stmts.len() && value.is_none() { continue }
+        out[start] = AliasEnd { id, after }
+    }
+    out
 }
 
 fn Fun.finish_aliases(mut self, mut g: Gen, mut pending: Vec(AliasEnd), done: i64) !alloc !panic {
@@ -2673,8 +2734,93 @@ fn replaces_current(mut g: Gen, iter: tir.Node, first: Option(i64), body: tir.No
     !g.managed(e) && count_uses(value, xs) == 0
 }
 
+/// Whether it only says where something lies.
+fn is_place(n: tir.Node) -> bool {
+    match n.kind {
+        .local(_) => true
+        .field(x, _) => is_place(x)
+        .index(x, _) => is_place(x)
+        _ => false
+    }
+}
+
+struct View { roots: Vec(i64), last: i64, in_tail: bool }
+
+fn extend_aliases(mut pending: Vec(AliasEnd), v: View, stmts_len: i64, has_value: bool) !alloc {
+    let keep = v.in_tail || (v.last + 1 >= stmts_len && !has_value)
+    for r in v.roots {
+        let k = pending.len()
+        while k > 0 {
+            k -= 1
+            if pending[k].id != r { continue }
+            if keep {
+                let _ = pending.remove(k)
+            } else if v.last + 1 > pending[k].after {
+                pending[k].after = v.last + 1
+            }
+        }
+    }
+}
+
+/// The variables that hold the value of the `let` at `i`, if it can stay where it is: nobody changes the name or what it was taken from until the
+/// last statement that reads it, or until the end of the block if it can keep something open. Else `.none`, and it gets a copy.
+fn Fun.viewed(self, mut g: Gen, block: tir.Node, stmts: Vec(tir.Stmt), i: i64) !alloc !panic -> Option(View) {
+    let .bind(id, value) = stmts[i] else { return .none }
+    let ty = self.body.locals[id].ty
+    // A debugger shows it also after that.
+    if self.watched || self.body.locals[id].kind != .bound_let || !(g.managed(ty) || g.by_pointer(ty)) { return .none }
+    let place = value
+    while let .some(x) = g.sliced(place) { place = x }
+    if let .local(_) = value.kind { return .none }
+    if !is_place(place) { return .none }
+    let .some(r) = root(place) else { return .none }
+    let roots = self.views.get(r) ?? []
+    roots.push(r)
+    let fixed = roots
+    fixed.push(id)
+    let last = i
+    for j in i + 1..stmts.len() {
+        if count_uses_stmt(stmts[j], id) == 0 { continue }
+        last = j
+        // That runs at the end.
+        if let .later(_) = stmts[j] { return .none }
+    }
+    let tail: Option(tir.Node) = if let .block(_, v) = block.kind { v } else { .none }
+    let open: Vec(i64) = []
+    let in_tail = g.keeps(ty, mut open) || if let .some(v) = tail { count_uses(v, id) > 0 } else { false }
+    if in_tail { last = stmts.len() - 1 }
+    for x in fixed {
+        // What is given away is somebody else's from then on.
+        if self.body.given == .some(x) || mutates(value, x) { return .none }
+        for j in i + 1..last + 1 { if mutates_stmt(stmts[j], x) { return .none } }
+        if let .some(v) = tail && in_tail && mutates(v, x) { return .none }
+    }
+    .some(View { roots, last, in_tail })
+}
+
+/// A `let` without a copy: large values by where they are, small ones by their bits.
+fn Fun.view(mut self, mut g: Gen, id: i64, value: tir.Node, roots: Vec(i64)) !alloc !panic {
+    self.at = value.span
+    let ty = self.body.locals[id].ty
+    let name = self.c_name(id)
+    let c = g.c_type(ty)
+    let far = g.by_pointer(ty) && is_place(value)
+    self.line(g, if far { "const ${c} *${name};" } else { "${c} ${name};" })
+    self.line(g, "{")
+    self.push_frame()
+    let v = self.expr(mut g, value)
+    if v.owned { panic("a view has a value of its own") }
+    self.line(g, if far { "${name} = &${v.code};" } else { "${name} = ${v.code};" })
+    self.pop_frame(mut g, true)
+    self.line(g, "}")
+    self.line(g, "(void)${name};")
+    if far { self.text[id] = "(*${name})" }
+    self.views[id] = roots
+}
+
 // Snapshot the arguments of a list used only by one loop in this block.
 fn Fun.statements(mut self, mut g: Gen, block: tir.Node, stmts: Vec(tir.Stmt)) !alloc !panic {
+    let ends: HashMap(i64, AliasEnd) = if self.watched { HashMap.new() } else { self.alias_ends(mut g, block) }
     let pending: Vec(AliasEnd) = []
     let streams: HashMap(i64, str) = HashMap.new()
     let until = 0
@@ -2682,10 +2828,7 @@ fn Fun.statements(mut self, mut g: Gen, block: tir.Node, stmts: Vec(tir.Stmt)) !
         if i < until { continue }
         if !self.watched {
             if !pending.is_empty() { self.finish_aliases(mut g, mut pending, i) }
-            if let .bind(id, v) = s && let .local(_) = v.kind &&
-                let .some(end) = alias_end(g, block, i, id, v.ty) {
-                pending.push(end)
-            }
+            if let .some(end) = ends.get(i) { pending.push(end) }
             until = self.word_run(mut g, stmts, i)
             if until > i { continue }
         }
@@ -2719,7 +2862,12 @@ fn Fun.statements(mut self, mut g: Gen, block: tir.Node, stmts: Vec(tir.Stmt)) !
                 }
             }
         }
-        if !saved { self.statement(mut g, s, streams.get(i) ?? "") }
+        if saved { continue }
+        if let .bind(id, value) = s && let .some(v) = self.viewed(mut g, block, stmts, i) {
+            let has_value = if let .block(_, tail) = block.kind { tail.is_some() } else { false }
+            extend_aliases(mut pending, v, stmts.len(), has_value)
+            self.view(mut g, id, value, v.roots)
+        } else { self.statement(mut g, s, streams.get(i) ?? "") }
     }
     if !pending.is_empty() { self.finish_aliases(mut g, mut pending, stmts.len()) }
 }
@@ -3118,6 +3266,67 @@ fn Fun.into(mut self, mut g: Gen, n: tir.Node, out: Option(str)) !alloc !panic {
 
 // ---- patterns
 
+/// Whether the pattern fits whatever it is held against.
+fn always(p: tir.Pattern) -> bool {
+    match p.kind {
+        .wildcard | .bind(_) => true
+        .record(fs) => fs.all(|x| always(x.pattern))
+        _ => false
+    }
+}
+
+/// What a `switch` goes by to find this arm: the numbers of its variants, or its whole numbers. False if the pattern asks for more than that.
+fn cases(mut g: Gen, p: tir.Pattern, mut out: Vec(str)) !alloc !panic -> bool {
+    match p.kind {
+        .int(v) => {
+            if types.bits(p.ty) > 64 { return false }
+            out.push(g.int_lit(v, p.ty))
+        }
+        .variant(index, args) => {
+            if !args.all(always) { return false }
+            out.push("${index}")
+        }
+        .any_of(alts) => { for a in alts { if !cases(mut g, a, mut out) { return false } } }
+        _ => return false
+    }
+    true
+}
+
+/// Goes to the label of the arm that fits, by a `switch`, if there are four or more and all but the last say just which variant or which number. Clang makes
+/// a table of comparisons too, but of 64 at most, and it does not know that there are no other variants. The labels, one for each arm, or none if it is not so.
+fn Fun.jumps(mut self, mut g: Gen, arms: Vec(tir.Arm), at: str) !alloc !panic -> Vec(str) {
+    if arms.len() < 4 { return [] }
+    let all: Vec(Vec(str)) = []
+    for a in arms[..arms.len() - 1] {
+        let some: Vec(str) = []
+        if !cases(mut g, a.pattern, mut some) { return [] }
+        all.push(some)
+    }
+    let labels: Vec(str) = []
+    for _ in arms { labels.push(self.temp()) }
+    let seen: HashSet(str) = HashSet.new()
+    let sum = g.s.adt_of(arms[0].pattern.ty)
+    let tag = if sum.is_some() { ".tag" } else { "" }
+    self.line(g, "switch (${at}${tag}) {")
+    for i, some in all {
+        let out = ""
+        for x in some { if !seen.contains(x) {
+            seen.insert(x)
+            out += "case ${x}: "
+        } }
+        if !out.is_empty() { self.line(g, "${out}goto ${labels[i]};") }
+    }
+    let rest = ""
+    if let .some(e) = sum { for v in 0..g.s.adts[e.id].variants.len() { if !seen.contains("${v}") { rest += "case ${v}: " } } }
+    let last = labels[labels.len() - 1]
+    if !rest.is_empty() {
+        self.line(g, "${rest}goto ${last};")
+        self.line(g, "default: __builtin_unreachable();")
+    } else { self.line(g, "default: goto ${last};") }
+    self.line(g, "}")
+    labels
+}
+
 fn Fun.matches(mut self, mut g: Gen, p: tir.Pattern, at: str) !alloc !panic -> str {
     match p.kind {
         .wildcard => "true"
@@ -3269,7 +3478,7 @@ fn Fun.expr_of(mut self, mut g: Gen, n: tir.Node) !alloc !panic -> Val {
             plain(n.ty, "(*(${c} *)((SqMutex *)${v.code}.f0)->value)")
         }
         // The checker makes it only where something is changed, and that goes by `prepare`. Read, it is what lies there.
-        .entry(_, _, _) => {
+        .entry(_, _, _, _) => {
             let p = self.prepare(mut g, n)
             let at = self.address(mut g, p, n.ty)
             plain(n.ty, "(*${at})")
@@ -3593,11 +3802,15 @@ fn Fun.expr_of(mut self, mut g: Gen, n: tir.Node) !alloc !panic -> Val {
                     break
                 }
             }
+            let labels = if chain { self.jumps(mut g, arms, v.code) } else { [] }
+            if !labels.is_empty() { chain = false }
             for i, a in arms {
                 let last = i + 1 == arms.len()
-                let prefix = if chain && i > 0 { "else " } else { "" }
-                let cond = if last && chain { "true" } else { self.matches(mut g, a.pattern, v.code) }
-                self.line(g, "${prefix}if (${cond}) {")
+                if labels.is_empty() {
+                    let prefix = if chain && i > 0 { "else " } else { "" }
+                    let cond = if last && chain { "true" } else { self.matches(mut g, a.pattern, v.code) }
+                    self.line(g, "${prefix}if (${cond}) {")
+                } else { self.line(g, "{ ${labels[i]}:;") }
                 self.bind(mut g, a.pattern, v.code)
                 self.push_frame()
                 self.reveal_all(mut g, a.pattern)
@@ -4267,6 +4480,118 @@ fn Fun.extern_args(mut self, mut g: Gen, args: Vec(tir.Arg), params: Vec(sema.Pa
     out
 }
 
+fn dotted(path: Vec(i64)) !alloc -> str { path.map(|i| ".f${i}").join("") }
+
+/// A part of a variable that a closure mentions: `[1, 3]` is the field 3 of its field 1.
+struct Piece { path: Vec(i64), ty: i64 }
+
+/// Adds the parts of local `id` that `n` mentions. False if it needs all of it.
+fn pieces(n: tir.Node, id: i64, mut out: Vec(Piece)) !alloc -> bool {
+    match n.kind {
+        .local(i) => i != id
+        .lambda(b) => {
+            for k in b.captures { if k.outer == id && !pieces(b.body, k.inner, mut out) { return false } }
+            true
+        }
+        .field(_, _) => {
+            let path: Vec(i64) = []
+            let at = n
+            while let .field(x, i) = at.kind {
+                path.push(i)
+                at = x
+            }
+            let .local(i) = at.kind else { return pieces(at, id, mut out) }
+            path.reverse()
+            if i == id { out.push(Piece { path, ty: n.ty }) }
+            true
+        }
+        _ => {
+            for x in n.parts() { if !pieces(x, id, mut out) { return false } }
+            true
+        }
+    }
+}
+
+/// Whether `x` comes before `y`: by the first field that differs, and a whole before its parts.
+fn goes_first(x: Vec(i64), y: Vec(i64)) -> bool {
+    for i in 0..min(x.len(), y.len()) { if x[i] != y[i] { return x[i] < y[i] } }
+    x.len() < y.len()
+}
+
+/// Whether one of them is the part at `path`, or has it inside.
+fn has_part(parts: Vec(Piece), path: Vec(i64)) !alloc -> bool {
+    for p in parts { if p.path.len() <= path.len() && path[..p.path.len()] == p.path { return true } }
+    false
+}
+
+/// Whether a value of this type can keep something open: a file, a connection, or a function that holds one.
+fn Gen.keeps(mut self, t: i64, mut seen: Vec(i64)) !alloc !panic -> bool {
+    match self.s.types.kind(t) {
+        .simple => t == types.HANDLE
+        .func(_) => true
+        .param(_, _, _) => false
+        .vec(e) => self.keeps(e, mut seen)
+        .map(k, v) => self.keeps(k, mut seen) || self.keeps(v, mut seen)
+        .array(e, _) => self.keeps(e, mut seen)
+        .adt(id, _) => {
+            if seen.contains(t) { return false }
+            seen.push(t)
+            let all = self.fields(t)
+            for v in 0..self.s.adts[id].variants.len() { all.extend(self.payload(t, v)) }
+            for x in all { if self.keeps(x, mut seen) { return true } }
+            false
+        }
+    }
+}
+
+/// Adds what is not asked for but can keep something open, which would else be closed sooner than without this.
+fn Gen.keep_open(mut self, t: i64, path: Vec(i64), mut out: Vec(Piece)) !alloc !panic {
+    let fs = self.fields(t)
+    for i, ty in fs {
+        let at = path
+        at.push(i)
+        let seen: Vec(i64) = []
+        if has_part(out, at) || !self.keeps(ty, mut seen) { continue }
+        if self.s.adt_of(ty).is_some() && !self.is_enum(ty) { self.keep_open(ty, at, mut out) } else { out.push(Piece { path: at, ty }) }
+    }
+}
+
+/// What a closure holds of a variable, `.none` for all of it. It looks the same either way, but whoever changes another part then need not copy
+/// what the closure does not ask for.
+fn Fun.held(self, mut g: Gen, b: tir.Body, id: i64) !alloc !panic -> Option(Vec(Piece)) {
+    let ty = b.locals[id].ty
+    // A debugger shows the whole variable.
+    if self.watched || !g.managed(ty) || g.s.adt_of(ty).is_none() || g.is_enum(ty) { return .none }
+    let all: Vec(Piece) = []
+    if !pieces(b.body, id, mut all) { return .none }
+    all.sort_by(|x, y| goes_first(x.path, y.path))
+    let out: Vec(Piece) = []
+    for x in all { if !has_part(out, x.path) { out.push(x) } }
+    g.keep_open(ty, [], mut out)
+    out.sort_by(|x, y| goes_first(x.path, y.path))
+    .some(out)
+}
+
+/// The members of a struct that has only these parts, each where the whole one has it.
+fn Gen.members(mut self, name: str, parts: Vec(Piece), depth: i64) !alloc !panic -> str {
+    let out = ""
+    let done: Vec(i64) = []
+    for p in parts {
+        let i = p.path[depth]
+        if done.contains(i) { continue }
+        done.push(i)
+        if p.path.len() == depth + 1 {
+            let c = self.c_type(p.ty)
+            out += " ${c} f${i};"
+            continue
+        }
+        let inner = self.members("${name}_${i}", parts.filter(|x| x.path[depth] == i), depth + 1)
+        self.decls += "struct ${name}_${i} {${inner} };\n"
+        out += " struct ${name}_${i} f${i};"
+    }
+    out
+}
+
 fn Fun.lambda(mut self, mut g: Gen, n: tir.Node, b: tir.Body) !alloc !panic -> Val {
     let id = g.n_lambdas
     g.n_lambdas += 1
@@ -4284,12 +4609,24 @@ fn Fun.lambda(mut self, mut g: Gen, n: tir.Node, b: tir.Body) !alloc !panic -> V
     }
     let fs = ""
     let drops = ""
+    let held: Vec(Option(Vec(Piece))) = []
     for k in b.captures {
         let ty = b.locals[k.inner].ty
-        let c = g.c_type(ty)
-        fs += " ${c} c${k.inner};"
-        let dt = g.drop_text(ty, "env->c${k.inner}")
-        drops += " ${dt}"
+        let found = self.held(mut g, b, k.inner)
+        held.push(found)
+        let parts = found ?? [Piece { path: [], ty }]
+        if found.is_none() {
+            let c = g.c_type(ty)
+            fs += " ${c} c${k.inner};"
+        } else if !parts.is_empty() {
+            let inner = g.members("L${id}_${k.inner}", parts, 0)
+            g.decls += "struct L${id}_${k.inner} {${inner} };\n"
+            fs += " struct L${id}_${k.inner} c${k.inner};"
+        }
+        for p in parts {
+            let dt = g.drop_text(p.ty, "env->c${k.inner}${dotted(p.path)}")
+            drops += " ${dt}"
+        }
     }
     g.decls += "struct L${id} { SqEnv e;${fs} };\n"
     g.protos += "static void drop_L${id}(void *, const SqType *);\n"
@@ -4298,11 +4635,14 @@ fn Fun.lambda(mut self, mut g: Gen, n: tir.Node, b: tir.Body) !alloc !panic -> V
     let env = self.temp()
     self.line(g, "struct L${id} *${env} = sq_block(sizeof *${env});")
     self.line(g, "${env}->e.h.rc = 1; ${env}->e.drop = drop_L${id};")
-    for k in b.captures {
-        let at = "${env}->c${k.inner}"
-        self.line(g, "${at} = ${self.text[k.outer]};")
-        let rt = g.retain_text(b.locals[k.inner].ty, at)
-        self.line(g, rt)
+    for i, k in b.captures {
+        let parts = held[i] ?? [Piece { path: [], ty: b.locals[k.inner].ty }]
+        for p in parts {
+            let at = "${env}->c${k.inner}${dotted(p.path)}"
+            self.line(g, "${at} = ${self.text[k.outer]}${dotted(p.path)};")
+            let rt = g.retain_text(p.ty, at)
+            self.line(g, rt)
+        }
     }
     self.owned(mut g, n.ty, "(SqFn){(void (*)(void))l${id}, (SqEnv *)${env}}")
 }

@@ -4,7 +4,9 @@
 /// X25519 (RFC 7748), Ed25519 (RFC 8032), HKDF-SHA256 (RFC 5869),
 /// PBKDF2-HMAC-SHA256 (RFC 8018) and Argon2id (RFC 9106).
 /// No branch or index in this source depends on secrets (Argon2id follows RFC 9106 indexing);
-/// what the C compiler makes of it is not checked. Digests compare in constant time; wrong
+/// its masks are hidden from the C compiler (`hash.hidden`). `tests/steady.py` counts the instructions
+/// for five secrets each on a Mac, and they may differ by half a percent: a sample, not a proof, and
+/// not for WebAssembly. Digests compare in constant time; wrong
 /// key/nonce lengths error. Keys stay in memory until it is used again: nothing wipes them.
 /// AES is omitted (table timing leaks); Ed25519ctx/ph, Argon2d/i, X448 and Ed448 are not supported.
 ///
@@ -109,7 +111,7 @@ fn poly1305(key: Vec(u8), iv: Vec(u8), aad: Vec(u8), ct: Vec(u8)) !alloc -> Vec(
     }
     let _ = pcar(mut h, 0)
     let g = h
-    let mask = (~pcar(mut g, 5)).wrapping_add(1)
+    let mask = hash.hidden((~pcar(mut g, 5)).wrapping_add(1))
     for i in 0..5 { h[i] = (h[i] & (~mask)) | (g[i] & mask) }
     let tag: Vec(u8) = []
     let carry: u64 = 0
@@ -180,8 +182,9 @@ fn fe_mul(a: Vec(i64), b: Vec(i64)) !alloc -> Vec(i64) requires a.len() == 16 &&
 }
 fn fe_sq(a: Vec(i64)) !alloc -> Vec(i64) requires a.len() == 16 { fe_mul(a, a) }
 fn fe_cswap(mut a: Vec(i64), mut b: Vec(i64), bit: i64) !alloc requires a.len() == 16 && b.len() == 16 {
+    let mask = hash.hidden(0.to_u64().wrapping_sub(bit.to_u64())).wrap_i64()
     for i in 0..16 {
-        let t = (0 - bit) & (a[i] ^ b[i])
+        let t = mask & (a[i] ^ b[i])
         a[i] = a[i] ^ t
         b[i] = b[i] ^ t
     }

@@ -361,9 +361,10 @@ def together(port):
                 else: todo[c.begin(what)] = what
                 while len(todo) > r.randrange(30):
                     id = next(iter(todo))
-                    body, want = c.end(id)[2], todo.pop(id)
-                    if want == "/pieces": assert body == PIECES
-                    elif isinstance(want, bytes): assert body == want
+                    (status, _, body), want = c.end(id), todo.pop(id)
+                    if want == "/pieces": assert body == PIECES, (status, len(body))
+                    # A server that has no time for us says 408 with nothing in it. That is another fault than wrong bytes.
+                    elif isinstance(want, bytes): assert body == want, (status, len(body), len(want))
             for id in todo: c.end(id)
 
     with concurrent.futures.ThreadPoolExecutor(12) as pool: list(pool.map(one, range(40)))

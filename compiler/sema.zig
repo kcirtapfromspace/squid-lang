@@ -249,7 +249,7 @@ pub const Sema = struct {
         const root_mod = s.modules[s.root];
         if (s.whyNotWasm(s.root)) |why| s.diags.err("TGT_UNSUPPORTED", .{ .file = root_mod.file }, "{s}", .{why});
         const limits = s.packages[1].limits;
-        if (limits.files or limits.network) s.diags.err("TGT_UNSUPPORTED", .{ .file = root_mod.file }, "nobody holds `[limits]` in squid.toml in WebAssembly; there the host decides", .{});
+        if (limits.files or limits.network or limits.graphics) s.diags.err("TGT_UNSUPPORTED", .{ .file = root_mod.file }, "nobody holds `[limits]` in squid.toml in WebAssembly; there the host decides", .{});
         for (s.modules, 0..) |*m, i| {
             if (s.isStd(@intCast(i))) continue;
             for (m.imports.values()) |*im| {

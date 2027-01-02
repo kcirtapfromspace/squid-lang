@@ -32,7 +32,7 @@ there can start another one, that stays forbidden. If something can, **nothing i
 program would inherit the limits, and nobody could tell from its signature why it fails. C code counts as able to start programs if its `extern fn` says `!proc`.
 
 Whatever `main` says, a program that is held cannot use `io_uring`, trace other processes or read their memory, mount, make new
-namespaces, load anything into the kernel, or type into the terminal it was started from. On a Mac it cannot reach the keyboard, the mouse and other devices either.
+namespaces, load anything into the kernel, or type into the terminal it was started from. On a Mac it cannot reach the keyboard, the mouse and other devices either, and [the graphics card](#the-graphics-card) only if its `squid.toml` says so.
 (In 0.2.0, C code on a Mac could still type, mount and reach the keyboard: the profile for the Mac begins with "everything" and did not take these away. That is mended since 0.2.1.)
 
 On Linux, the kernel can refuse signals to others from version 6.12 on.
@@ -90,12 +90,27 @@ Where both ways are used, what both allow is left. Nobody in the program can tak
 
 C code that runs before the call has until then everything that `main` says. It can also spoil the call. What has to hold in any case belongs into `squid.toml`.
 
+### The graphics card
+
+C code of the system can draw and calculate on the graphics card, and a card's driver is a large piece of the kernel. So on a Mac a program that is held gets no card, unless its `squid.toml` asks for it:
+
+```toml
+[limits]
+graphics = true
+```
+
+That opens the card of Apple's own chips to Metal, the memory that its pictures lie in, and the process of the system that compiles shaders. It opens no window, no other device and no file: compiled shaders are not kept from one
+start to the next, and Metal says so on stderr. If the kernel cannot hold the program to the rest, it does not start. Of a Mac with an Intel chip nothing is promised; its cards have other names.
+
+On Linux the setting changes nothing. There a card is a file in `/dev/dri`, and what `main` and `read` and `write` say about files counts for it too. That has not been tried with a card.
+
 ### Who holds what
 
 | | Linux | macOS | Held by |
 |---|---|---|---|
 | `read`, `write` | Landlock, and seccomp for modes, owners, times and attributes | the sandbox | the kernel |
 | No connection but those that the gate makes | seccomp | the sandbox | the kernel |
+| `graphics`: no card without it | as any other file | the sandbox | the kernel |
 | `listen`, `connect`: only the ports and hosts that are named | the gate | the gate | **our own code**, in another process |
 
 No kernel knows the names of hosts. So a program with a limited network has a second process beside it, its **gate**. The gate compares the name with the list, looks it up, connects, and hands the open connection over.

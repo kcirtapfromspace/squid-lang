@@ -2001,7 +2001,13 @@ fn Reader.repeat(mut self, mut out: Vec(Stmt)) !alloc !panic {
     if whole.len() == 1 { out.push(whole[0]) } else { out.push(.block(whole)) }
 }
 
-/// `(x) { case 1: ... break; case 2: return ...; }`. No case falls into the next.
+fn Reader.at_default(self) -> bool { self.kind() >= WORD && self.text(self.i) == "default" }
+
+/// Whether this is a `goto`, or what is never reached, and nothing else.
+fn goes(body: Vec(Stmt)) -> bool { body.len() == 1 && match body[0] { .goto(_) | .never => true, _ => false } }
+
+/// `(x) { case 1: ... break; case 2: return ...; }`. No case falls into the next. Several can go to one label: `case 3: case 4: goto a;`.
+/// `default`, if there is one, goes to a label as well, or is never reached; that stands behind all of it, where nobody else gets to then.
 fn Reader.cases(mut self, mut out: Vec(Stmt)) !alloc !panic {
     self.want('(')
     let x = self.expression()
@@ -2011,33 +2017,49 @@ fn Reader.cases(mut self, mut out: Vec(Stmt)) !alloc !panic {
     let arms: Vec(Arm) = []
     let in_case = self.in_case
     self.in_case = true
+    let breaks = false
     while self.skip(W_CASE) {
-        let y = self.expression()
-        let c = self.convert(y, self.ty_of(v))
-        let .int(value) = self.f.nodes[c].kind else {
-            let _ = self.refuse("a case that is no number")
-            return
+        let values: Vec(i64) = []
+        while true {
+            let y = self.expression()
+            let c = self.convert(y, self.ty_of(v))
+            let .int(value) = self.f.nodes[c].kind else {
+                let _ = self.refuse("a case that is no number")
+                return
+            }
+            self.forget(c)
+            self.want(':')
+            values.push(value.wrap_i64())
+            if !self.skip(W_CASE) { break }
         }
-        self.forget(c)
-        self.want(':')
         let body: Vec(Stmt) = []
         let depth = self.bound.len()
         let ended = false
-        while self.kind() != W_CASE && self.kind() != '}' && self.kind() != END {
+        while self.kind() != W_CASE && self.kind() != '}' && self.kind() != END && !self.at_default() {
             if ended { let _ = self.refuse("something after the end of a case") }
             if self.skip(W_BREAK) {
                 self.want(';')
                 ended = true
+                breaks = true
                 continue
             }
-            if self.kind() == W_RETURN { ended = true }
+            if self.kind() == W_RETURN || self.kind() == W_GOTO { ended = true }
             self.statement(mut body)
         }
         if !ended { let _ = self.refuse("a case that falls into the next") }
+        if values.len() > 1 && !goes(body) { let _ = self.refuse("several cases for more than a `goto`") }
         self.unbind(depth)
-        arms.push(Arm { value: value.wrap_i64(), body })
+        for value in values { arms.push(Arm { value, body }) }
+    }
+    let rest: Vec(Stmt) = []
+    if self.at_default() {
+        self.i += 1
+        self.want(':')
+        self.statement(mut rest)
+        if breaks || !goes(rest) { let _ = self.refuse("a `default` that does more than go on elsewhere") }
     }
     self.in_case = in_case
     self.want('}')
     out.push(.switch(v, arms))
+    out.extend(rest)
 }

@@ -542,6 +542,7 @@ pub const PROTOS = """
     SqVec *sqx_gzip_compress(SqVec *data);
     int64_t sqx_gzip__unpack(SqVec *data, int64_t limit, SqVec **result);
     bool sqx_hash_constant_time_eq(SqVec *a, SqVec *b);
+    uint64_t sqx_hash_hidden(uint64_t x);
     SqVec *sqx_hash_sha256(SqVec *data);
     SqVec *sqx_hash_sha1(SqVec *data);
     SqStr sqx_net__message(int64_t);
