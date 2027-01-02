@@ -456,11 +456,15 @@ def layouts(jobs):
         p = run(TOOL, "layouts", c, more)
         if p.returncode: return [f"{path.name}: {p.stdout[:300]}{p.stderr[:300]}"], set(), 0
         text, asserts = c.read_text(errors="surrogateescape"), more.read_text()
-        # What only `squidc debug` puts into a program.
-        text = text.replace("\n// types\n", "\n" + (ROOT / "compiler/lib/runtime/debug.c").read_text() + "\n// types\n", 1)
+        # What only `squidc debug` or a server certificate (`squid:ssl`) puts into a program.
+        extra = (ROOT / "compiler/lib/runtime/debug.c").read_text()
+        if path == ROOT / "compiler/lib/std/http.sq" and "sqx_http__certificate" not in text:
+            for rt in ("ssl.c", "quic.c"):
+                extra += "\n" + (ROOT / "compiler/lib/runtime" / rt).read_text().split('#include "squid.h"\n', 1)[-1]
+        text = text.replace("\n// types\n", "\n" + extra + "\n// types\n", 1)
         before = text[: text.index("\n// types\n")]
-        # Those of `SQ_ARITH` and its kind have no name of their own in the text.
-        here = [l for l in known if re.search(rf"\b{word(l)}\b", before) or re.match(r"sq_(add|sub|mul|div|rem|neg|shl|shr|to)_[iu]\d+|sqx_f64_|sq_t_\w+_(eq|hash)$", word(l))]
+        # Those of `SQ_ARITH`, `SQ_HEAP` and their kind have no name of their own in the text.
+        here = [l for l in known if re.search(rf"\b{word(l)}\b", before) or re.match(r"sq_(add|sub|mul|div|rem|neg|shl|shr|to)_[iu]\d+|sq_heap_(up|down|less)_|sqx_f64_|sq_t_\w+_(eq|hash)$", word(l))]
         tags = "".join(f"typedef struct {t} {t};\n" for t in re.findall(r"^struct (\w+) \{", text[len(before):], re.M))
         again = "".join((l if "(" in l else "extern " + l) + "\n" for l in here)
         c.write_text(text + "\n" + tags + again + asserts, errors="surrogateescape")

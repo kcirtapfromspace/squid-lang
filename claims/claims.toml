@@ -36,14 +36,28 @@ cases = { linux = 2297, macos = 2297 }
 
 # From here on: said in our documents, and not on the label. `waits` is what is missing.
 
-[held]
-says = "A finished program cannot do what its `main` does not say, not even through C."
-waits = "Too wide. C can still read the clock and the environment, a program that may start others is not held at all, and on a Mac only programs with foreign code are, unless `--confined` is given. To be cut into sentences by system, one for each thing that the kernel refuses."
+[held_linux]
+says = "On Linux (x86_64/aarch64 with Landlock and seccomp), a `squidc build` binary without `!proc` cannot use network sockets without `!net`, cannot read or write files outside the system allowlist without `!fs`/`!db`, cannot escape `[limits]` read/write folders or `std/limits` narrowing, cannot bypass the network gate when `[limits]` connect/listen or `limits.network` applies, and cannot execute other programs, use `io_uring`, `ptrace`, mounts, new namespaces, or terminal injection (`TIOCSTI`/`TIOCLINUX`) — even from C code or before `main` (with glibc)."
+under = "Programs of `squidc build` on Linux 5.13+ with Landlock enabled (glibc preinit or musl at `main`; signals to other processes require Linux 6.12+ / Landlock ABI 6; file truncation requires ABI 3+; Unix sockets under limits require ABI 9+; multi-thread `limits.files` requires ABI 8+). Tested by hostile C libraries in tests/confine.py (hostile.c, escape.c, reach.c) with positive unconfined controls. Not: programs with `!proc` (held only to `[limits]`/`std/limits`), `!time`/`!env`/`!rand`/`!io`/`!alloc` (compiler-checked only), inherited open fds, `squidc test`, `--sanitize`, `--unconfined`, WebAssembly, or 32-bit targets."
+refuted = "Any hostile C call in tests/confine.py (or any program under these conditions) that succeeds at a forbidden filesystem, network, process, or syscall operation while confined."
+way = "held"
+every = "change"
+on = ["linux"]
+waits = "Needs a JSON-lines claim check wrapping tests/confine.py (reporting unclear when the kernel lacks Landlock ABI or capabilities), planted faults in confine.c/gate.c, and recorded Linux runs."
+
+[held_macos]
+says = "On macOS, a confined `squidc build` binary (any binary with C/`trusted fn`/linked libraries, `[limits]`, or `--confined`) without `!proc` cannot open network connections without `!net`, cannot read or write files outside the system allowlist without `!fs`/`!db`, cannot escape `[limits]` read/write folders or `std/limits` narrowing, cannot bypass the network gate (except `localhost` TCP when `[limits]` names `localhost:PORT` without `limits.network`), cannot exec/fork, mount, inject terminal input (`TIOCSTI`), or reach IOKit/HID devices, and on Apple Silicon cannot access Metal GPU (`AGXDeviceUserClient`/`AppleParavirtDeviceUserClient`/`IOSurfaceRootUserClient`/`MTLCompilerService`) unless `[limits]` sets `graphics = true`."
+under = "Programs of `squidc build` on macOS running outside a pre-existing sandbox (Seatbelt `sandbox_init_with_parameters` at `main` entry; Apple Silicon for `graphics = true`). Tested by hostile C libraries in tests/confine.py (hostile.c, escape.c, reach.c, card.c) with positive unconfined controls. Not: pure-Squid binaries without `--confined` or `[limits]` (compiler-checked only), C library constructors running before `main`, programs with `!proc` (held only to `[limits]`/`std/limits`), `!time`/`!env`/`!rand`/`!io`/`!alloc`, inherited open fds, `squidc test`, `--sanitize`, `--unconfined`, Intel Mac GPUs, or WebAssembly."
+refuted = "Any hostile C call in tests/confine.py (or any program under these conditions) that escapes the Seatbelt profile, reaches Metal without `graphics = true`, or breaks out of `[limits]` while confined."
+way = "held"
+every = "change"
+on = ["macos"]
+waits = "Needs a JSON-lines claim check wrapping tests/confine.py (reporting unclear when already inside a sandbox or lacking Metal hardware for the graphics case), planted faults in confine.c/gate.c, and recorded macOS runs."
 broke = ["2026-12-31 0.2.0 on Macs: C code got out of the sandbox (0.2.1)"]
 
 [memory]
 says = "A program that calls no C of its own cannot touch memory that is not its own."
-under = "Random programs of three makers, each next to a model that copies every value, with new seeds on every run: tests/fuzz.py and tests/flow.py with their fixed types, and tests/shapes.py, where every program has types of its own (structs with default fields and closures in them, enums that contain themselves, maps of structs of lists, sets, arrays, constants, failures that hold text and lists) and is made of tables: the methods of lists, text, maps, sets and `Option` that its table names, patterns, `?` and `??`, `defer`, loops over what their body changes, traits and generic functions, closures that are kept and called later, threads, channels, a mutex and groups, JSON there and back; and everywhere a copy that is changed next to its original, a later part of a statement that changes what an earlier part has read, a call that empties what one of its own arguments is read from, and a pattern or a loop whose body changes what it looks into. Each program under the sanitizers for addresses, undefined behaviour and leaks (`squidc run --sanitize`), with threads in it also under the one for threads, and optimised by `squidc build`; every second as `squidc run` runs it and every fourth as tests. Then tests/alias.py and tests/lengths.py. macOS and Linux. Not: a program with C of its own or a package that is trusted with C; the C of the library that reads what comes from outside, which is the claim `input`; WebAssembly; floats, bits, conversions, `Error`, sorting by a rule of one's own, and every other shape that no maker makes."
+under = "Random programs of three makers, each next to a model that copies every value, with new seeds on every run: tests/fuzz.py and tests/flow.py with their fixed types, and tests/shapes.py, where every program has types of its own (structs with default fields and closures in them, enums that contain themselves, maps of structs of lists, sets, arrays with managed elements, constants, failures that hold text and lists) and is made of tables: the methods of lists, text, maps, sets and `Option` that its table names, patterns, `?` (including wrapping into an error enum and mid-array unwind) and `??`, `defer`, loops over what their body changes (including index-written loops with closures capturing the list), sliced strings grown in place, traits and generic functions, closures that are kept and called later, threads, channels, a mutex and groups, JSON there and back; and everywhere a copy that is changed next to its original, a later part of a statement that changes what an earlier part has read (including through a function value with a `mut` argument), a call that empties what one of its own arguments is read from (including string slices), and a pattern or a loop whose body or later condition changes what it looks into. Each program under the sanitizers for addresses, undefined behaviour and leaks (`squidc run --sanitize`), with threads in it also under the one for threads, and optimised by `squidc build`; every second as `squidc run` runs it and every fourth as tests. Then tests/alias.py and tests/lengths.py. macOS and Linux. Not: a program with C of its own or a package that is trusted with C; the C of the library that reads what comes from outside, which is the claim `input`; WebAssembly; floats, bits, conversions, `Error`, sorting by a rule of one's own, and every other shape that no maker makes."
 refuted = "A program of one of the makers that prints something else than its model, ends otherwise, or in which a sanitizer finds something. Or any program without C of its own, by anybody, that reads or writes memory that is not its own."
 way = "tested"
 every = "change"
@@ -60,18 +74,32 @@ broke = ["2026-12-30 a bound that held on one path only was called proved, found
 
 [input]
 says = "What comes from outside cannot stop a program that uses the library, or make it work or remember without end."
-waits = "evals/security.py has no cases for most of the library, and no planted faults. `Without end` needs numbers: so much time and memory for each byte."
+under = "364 crafted hostile and baseline inputs across 35 decoder entrypoints in 33 stdlib modules (evals/security/decoders.py: text, structured formats, archives, compression, media, fonts, Parquet), including truncation, garbage, invalid UTF-8/NUL, deep nesting, compression/dimension/length/expansion bombs, path traversal, and ReDoS/backtracking. Enforces explicit per-input bounds: wall time <= 2.0 s + 25 us/B optimised (5.0 s + 60 us/B under `--sanitize`), peak RSS delta <= 264 MiB + 4 B/B for stream decompressors (128 MiB + 4 B/B for others), no crashes/traps/panics, no ASan/UBSan/LSan findings, and refused path-traversal unpacks. macOS and Linux. Not: network protocol state machines (HTTP/TLS/QUIC/PostgreSQL, tested separately in evals/security.py), or inputs outside these 35 decoders."
+refuted = "Any hostile input that crashes, traps, hangs, triggers a sanitizer finding, escapes an archive unpack directory, or exceeds the wall-time or RSS delta bound; or any harmless baseline input that fails."
+way = "tested"
+every = "change"
+on = ["linux", "macos"]
+check = "claims/checks/input.py"
+cases = { linux = 350, macos = 350 }
+waits = "It has no record and no day to count from, has not been tried on Linux yet, and has no planted faults yet."
 broke = ["2026-12-30 keys chosen to collide made a HashMap slow", "2026-12-31 a client could end a server with HTTP/3, not released (8e312fa)"]
 
 [twins]
 says = "Two compilers, written in two languages, make the same C and the same messages of every program that we tried."
-waits = "New random programs each time; the command named for it left them out."
+under = "The Zig compiler and the self-hosted Squid compiler compared on every program of the corpus (examples, tests, site, self and every std module probe) across `guide`, `fmt`, `web_js` (when a WebAssembly C compiler is present), `build --emit-c`, `check`, `check --json`, `test --emit-c`, `--target wasm`, `--target web` and `doc`; plus fresh-seed random programs on every run (100 per change, 1,000 before a release: fuzz.py, flow.py, shapes.py, property tests and mutated corpus files); plus Stage 2 == Stage 3 bootstrap C identity. macOS and Linux. Not: LSP sessions (tested in tests/self.py), native machine code output, or environments that lack the Zig reference compiler."
+refuted = "Any program in the corpus or from a fresh seed where the two compilers differ in stdout, stderr, exit status or emitted C, or where Stage 2 and Stage 3 emit different C."
+way = "tested"
+every = "change"
+on = ["linux", "macos"]
+check = "claims/checks/twins.py"
+cases = { linux = 10000, macos = 10000 }
+waits = "It has no record and no day to count from, needs both compilers on the CI claims runner, and has no blind planted faults yet."
 broke = ["2027-01-01 `each(|x| { xs[0] = x })`: one explained the mistake, the other stopped with a trap of its own (0.2.1 has it)"]
 
 [fast]
 says = "On twelve programs that nobody had tuned for, Squid takes 1.10 times as long as Rust or less, and none takes more than 1.5 times."
-waits = "**It does not hold.** The mean was 1.08, and `prefixes` took 2.7 times as long. The next set of twelve decides. An old set can be run again, but nobody can be blind twice."
-broke = ["2026-12-30 `prefixes` took 2.7 times as long"]
+waits = "**It does not hold.** On heldout2 the mean was 1.08 and `prefixes` took 2.7 times as long; on blind heldout3 (2027-01-02) the geomean was 1.273x, with `segtree_range` at 2.034x and `dijkstra_grid` at 1.816x (8 of 12 within 1.03x–1.22x). A fresh blind set of twelve decides after those compiler gaps are closed; an old set can be run again, but nobody can be blind twice."
+broke = ["2026-12-30 `prefixes` took 2.7 times as long (heldout2)", "2027-01-02 blind heldout3 geomean 1.273x (`segtree_range` 2.034x, `dijkstra_grid` 1.816x)"]
 
 [small]
 says = "Release programs stay below a size that is written down."

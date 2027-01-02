@@ -1,0 +1,5 @@
+- `1.py` Parses `AND` and `OR` with equal left-to-right precedence instead of `AND` binding tighter than `OR`.
+- `2.py` Tokenizes ASCII letters/digits only, dropping non-ASCII Unicode terms.
+- `3.py` Matches quoted phrases if all words appear anywhere in the document rather than consecutively in order.
+- `4.py` Ranks by raw TF sum instead of BM25 IDF and document-length normalization.
+- `5.py` Counts repeated positive query terms multiple times instead of deduplicating positive leaves.

@@ -328,9 +328,9 @@ class Gen:
             self.named.append(("struct", name))
         if r.random() < 0.6: enum("E1")
         self.universe = []
-        # Some are always there: rows, a map that holds structs, a list of them, what may be missing of a type that contains itself, and two results
+        # Some are always there: rows, a map that holds structs, a list of them, managed small arrays, what may be missing of a type that contains itself, and two results
         # whose failure holds memory.
-        for t in [I, S, B, ("vec", I), ("vec", S)] + self.named + [("vec", ("vec", I)), ("map", S, ("struct", "R0")), ("vec", ("struct", "R0")), ("opt", ("enum", "E0")), ("res", I, FAIL), ("res", ("vec", S), S)] + [self.rtype(2, fn=True) for _ in range(7)]:
+        for t in [I, S, B, ("vec", I), ("vec", S)] + self.named + [("vec", ("vec", I)), ("map", S, ("struct", "R0")), ("vec", ("struct", "R0")), ("arr", ("vec", I), 3), ("arr", S, 3), ("opt", ("enum", "E0")), ("res", I, FAIL), ("res", ("vec", S), S)] + [self.rtype(2, fn=True) for _ in range(7)]:
             if t not in self.universe: self.universe.append(t)
         # What they are made of is there too, while there is room.
         for t in self.universe:
@@ -628,18 +628,18 @@ class Gen:
 
     def near(self, q, t, d):
         """An argument next to a place that the statement changes: sometimes read from the very variable."""
-        if isinstance(q, P) and self.r.random() < 0.3:
+        if isinstance(q, P) and self.r.random() < 0.35:
             v = next((v for v in self.vars if v.name == q.root), None)
             x = v and self.path(v, t, whole=True)
-            if x and t[0] == "vec" and self.r.random() < 0.35:
-                # A part of the list, read from it while the statement changes it: `xs.extend(xs[1..])`.
+            if x and (t[0] == "vec" and self.r.random() < 0.35 or t == S and self.r.random() < 0.5) and re.fullmatch(r'\w+(?:\.\w+|\[\d+\]|\["\w*"\])*', x.text):
+                # A part of the list or text, read from it while the statement changes it: `xs.extend(xs[1..])` or `f(mut s, s[1..])`.
                 form, f = self.r.choice(PARTS)
-                x = N(form.format(x.text), lambda e, x=x, f=f: f(x.ev(e)), x.reads)
+                x = self.counted("slice of text next to mut" if t == S else "slice of vec next to mut", N(form.format(x.text), lambda e, x=x, f=f: f(x.ev(e)), x.reads))
             if x: return self.counted("read from the variable that is changed", x)
         return self.expr(t, d)
 
     def took(self, d, must=False, on=None):
-        """`took(mut x, y, x.v?)`: what a call reads lies in what the same call empties, through fields, elements, entries, `?` and `??`.
+        """`took(mut x, y, x.v?)`: what a call reads lies in what the same call empties, through fields, elements, entries, `?`, `??` and string slices.
         That is the fault of 0.2.0: the function puts `y` into `x` and only then looks at what it was given, and gives it back as text.
         What is read stands last. Before another argument the compiler keeps it for another reason, and the fault would not show."""
         r = self.r
@@ -647,9 +647,13 @@ class Gen:
         for v in r.sample(vs, min(len(vs), 6)):
             # First what is counted by itself: a list, a text, a map, a set.
             for u in sorted(r.sample(self.universe, min(len(self.universe), 8)), key=lambda u: u[0] not in ("vec", "str", "map", "set")):
-                if u == v.t or u[0] == "bool" or not self.plain(u) or not self.reaches(v.t, u): continue
-                x = self.path(v, u, soft=True, must=must)
+                same_str = u == S and v.t == S and not must
+                if (u == v.t and not same_str) or u[0] == "bool" or not self.plain(u) or not self.reaches(v.t, u): continue
+                x = self.var(v) if same_str else self.path(v, u, soft=True, must=must)
                 if not x: continue
+                if u == S and (same_str or r.random() < 0.5) and re.fullmatch(r'\w+(?:\.\w+|\[\d+\]|\["\w*"\])*', x.text):
+                    form, f = r.choice(PARTS)
+                    x = self.counted("took: string slice next to mut", N(form.format(x.text), lambda e, x=x, f=f: f(x.ev(e)), x.reads))
                 if on:
                     # What was made for this call is made so that the call is reached: `?` finds something.
                     try: x.ev({on.name: dup(self.known[on.name])})
@@ -675,8 +679,9 @@ class Gen:
             ks = [k for k in ks if any(self.reaches(k, o) for o in fit)]
         if must or r.random() < 0.5:
             for k in r.sample(ks, min(len(ks), 6)):
-                if k[0] in ("fn", "bool", "i64", "str"): continue
-                made, new = self.lit(k, 2), Var(self.fresh(), k, True)
+                if k[0] in ("fn", "bool", "i64") or (k == S and must): continue
+                made = N('("ab" + "cde")', lambda e: "abcde") if k == S else self.lit(k, 2)
+                new = Var(self.fresh(), k, True)
                 self.vars.append(new)
                 self.known[new.name] = made.ev({})
                 try: c = self.took(d, must, new)
@@ -751,11 +756,18 @@ class Gen:
             for _ in range(4):
                 q = self.inside(v, d, along)
                 mine = [(entry, b) for entry in LIB if entry[1] for b in [unify(entry[0], q.t, {})] if b is not None]
-                how = self.r.choice(["assign", "assign"] + ["add", "add"] * (q.t in (S, I)) + ["lib"] * 4 * bool(mine) + ["grow"] * (q.t[0] == "struct") + ["put"] * (v.t[0] == "map") + ["user"])
+                how = self.r.choice(["assign", "assign"] + ["fnmut", "fnmut"] * (q.t[0] != "fn") + ["add", "add"] * (q.t in (S, I)) + ["lib"] * 4 * bool(mine) + ["grow"] * (q.t[0] == "struct") + ["put"] * (v.t[0] == "map") + ["user"])
                 if how == "lib":
                     entry, b = self.r.choice(mine)
                     s = self.method(entry, b, q.t, d, q)
                     if s and entry[4] is not None: s = N("let _ = " + s.text, s.ev, kids=[s])
+                elif how == "fnmut":
+                    y = self.expr(q.t, 0)
+                    if y.text == q.text: y = self.lit(q.t, 1)
+                    fnv, p1, p2 = self.fresh("fv"), self.fresh("a"), self.fresh("b")
+                    ty_s = spell(q.t)
+                    fmt = "{{\nlet " + fnv + ": fn(mut " + ty_s + ", " + ty_s + ") -> i64 = |mut " + p1 + ", " + p2 + "| {{\n" + p1 + " = " + p2 + "\n0\n}}\nlet _ = " + fnv + "(mut {0}, {1})\n}}"
+                    s = self.counted("mutated through a function value", self.call(fmt, [q, y], lambda x, val: x[0].__setitem__(x[1], val), d))
                 elif how == "grow": s = self.call("{0}.grow({1})", [q, self.near(q, S, d)], lambda x, by, u=q.t: self.grow(x[0][x[1]], u, by), d)
                 else: s = getattr(self, "s_" + how)(d, *([q] if how in ("assign", "add") else []))
                 if s: return s
@@ -1000,18 +1012,29 @@ class Gen:
     def x_try(self, t, d):
         """`?` where the function can give the failure back: among arguments, next to what the call changes."""
         if not self.ret: return
+        wrapped = False
         if self.ret[0] == "opt": u, bad = ("opt", t), lambda x: NONE
-        elif self.ret[2] == FAIL and self.r.random() < 0.5:
+        elif self.ret[2] == FAIL and self.r.random() < 0.75:
             # An error of another type goes into the one variant that holds it.
-            inner = self.r.choice([S, ("vec", S), I])
+            wrapped = True
+            inner = self.r.choice([S, ("vec", S), ("vec", S), I])
             u, bad = ("res", t, inner), lambda x: ("err", ({S: "text", I: "code"}.get(inner, "list"), x[1]))
         else: u, bad = ("res", t, self.ret[2]), lambda x: x
-        a = self.typed(u, d)
+        if wrapped and inner != I and self.r.random() < 0.6:
+            err_val = N('("e_" + "heap")', lambda e: "e_heap") if inner == S else N('[("e1_" + "h"), ("e2_" + "h")]', lambda e: ["e1_h", "e2_h"])
+            ok_val = self.lit(t, 1)
+            c = self.cond(0)
+            v = self.fresh()
+            a = N("{ let " + f"{v}: {spell(u)} = if {head(c.text)} {{ .ok({ok_val.text}) }} else {{ .err({err_val.text}) }}\n{v} " + "}", lambda e, c=c, ok_val=ok_val, err_val=err_val: ("ok", ok_val.ev(e)) if c.ev(e) else ("err", err_val.ev(e)), kids=[c, ok_val, err_val])
+        else:
+            a = self.typed(u, d)
 
         def ev(e):
             x = a.ev(e)
             if x[0] in ("none", "err"):
-                self.ran["`?` leaves with a failure" + (" that holds memory" if x[0] == "err" and (isinstance(x[1], str) and x[1] != "" or isinstance(x[1], tuple) and x[1][0] in ("text", "list")) else "")] += 1
+                holds = x[0] == "err" and (isinstance(x[1], str) and x[1] != "" or isinstance(x[1], list) or isinstance(x[1], tuple) and x[1][0] in ("text", "list"))
+                self.ran["`?` leaves with a failure" + (" that holds memory" if holds else "")] += 1
+                if wrapped and holds: self.ran["`?` wraps a failure that holds memory"] += 1
                 raise Leave("return", bad(x))
             return x[1]
 
@@ -1077,9 +1100,12 @@ class Gen:
             xs = [self.expr(t[1], d) for _ in range(r.randrange(1, 4))]
             return self.call("[" + ", ".join("{" + str(i) + "}" for i in range(len(xs))) + "]", xs, lambda *a: list(a), d, loose=True)
         if k == "arr":
-            if t[2] > 3 or r.random() < 0.3:
+            if t[2] > 3 or (not self.ret and r.random() < 0.3):
                 a = self.typed(t[1], d)
                 return N(f"[{a.text}; {t[2]}]", lambda e: (lambda x: [dup(x) for _ in range(t[2])])(a.ev(e)), kids=[a])
+            if self.ret and t[1] not in (I, B) and t[2] >= 2 and r.random() < 0.65:
+                xs = [self.expr(t[1], d), self.x_try(t[1], d)] + [self.expr(t[1], d) for _ in range(t[2] - 2)]
+                return self.counted("array literal with `?` in an element", self.call("[" + ", ".join("{" + str(i) + "}" for i in range(len(xs))) + "]", xs, lambda *a: list(a), d, loose=True))
             xs = [self.expr(t[1], d) for _ in range(t[2])]
             return self.call("[" + ", ".join("{" + str(i) + "}" for i in range(len(xs))) + "]", xs, lambda *a: list(a), d, loose=True)
         if k in ("struct", "pair"):
@@ -1321,8 +1347,12 @@ class Gen:
         return N("let _ = 0", lambda e: None)
 
     def s_let(self, d):
-        t, v = self.r.choice(self.universe), self.fresh()
-        a = self.expr(t, d)
+        if self.ret and self.r.random() < 0.35:
+            t, v = self.r.choice([("arr", ("vec", I), 3), ("arr", S, 3)]), self.fresh()
+            a = self.x_new(t, max(d, 1))
+        else:
+            t, v = self.r.choice(self.universe), self.fresh()
+            a = self.expr(t, d)
         self.vars.append(Var(v, t, True))
         return N(f"let {v}: {spell(t)} = {a.text}\nlet _ = {v}", lambda e: e.__setitem__(v, a.ev(e)), [v], kids=[a])
 
@@ -1469,12 +1499,31 @@ class Gen:
         return None
 
     def s_iflet(self, d):
-        got = self.refutable(d)
-        if not got: return
-        u, text, fit, names = got
-        a, change = self.subject(u, d)
-        c = self.scoped(lambda: (self.vars.extend(names), self.cond(0))[1]) if self.r.random() < 0.4 else None
-        yes, no = self.body(self.r.randrange(1, 3), d, names=names, change=change), self.body(1, d)
+        live_opt = [v for v in self.vars if v.w and v.t[0] in ("opt", "res") and v.name not in self.locked and self.only in (None, v.name) and isinstance(self.now(v.name), tuple) and self.now(v.name)[0] in ("some", "ok")]
+        if live_opt and self.r.random() < 0.55:
+            v = self.r.choice(live_opt)
+            m, tag = self.fresh("m"), self.now(v.name)[0]
+            u, text, names = v.t, f".{tag}({m})", [Var(m, v.t[1], False)]
+            fit = lambda val, e, tag=tag, m=m: val[0] == tag and (e.__setitem__(m, val[1]), True)[1]
+            a, change = self.var(v), self.change(v.name, 1, v.name)
+        else:
+            got = self.refutable(d)
+            if not got: return
+            u, text, fit, names = got
+            a, change = self.subject(u, d)
+        in_cond = bool(change and names and self.r.random() < 0.6)
+        if in_cond:
+            base = self.scoped(lambda: (self.vars.extend(names), self.cond(0))[1]) if self.r.random() < 0.4 else N("true", lambda e: True)
+            c = self.counted("if let subject changed in later condition", N("{\n" + change.text + "\n" + base.text + "\n}", lambda e, m=change, b=base: (m.ev(e), b.ev(e))[1], kids=[change, base]))
+            roots = sorted(a.reads)
+            self.locked.extend(roots)
+            try: yes = self.body(self.r.randrange(1, 3), d, first=self.uses(names), names=names)
+            finally:
+                for _ in roots: self.locked.pop()
+            no = self.body(1, d)
+        else:
+            c = self.scoped(lambda: (self.vars.extend(names), self.cond(0))[1]) if self.r.random() < 0.4 else None
+            yes, no = self.body(self.r.randrange(1, 3), d, names=names, change=change), self.body(1, d)
         return N(f"if let {text} = {head(a.text)}{' && ' + head(c.text) if c else ''} {yes.text} else {no.text}", lambda e: yes.ev(e) if fit(a.ev(e), e) and (c is None or c.ev(e)) else no.ev(e), kids=[a, yes, no, *([c] if c else [])])
 
     def leaving(self, d):
@@ -1594,7 +1643,9 @@ class Gen:
         if not q or not simple(q.text): return
         i, n, of, p = self.fresh("i"), r.randrange(1, 5), u[1], q.text
         fixed = u[2] if u[0] == "arr" else None
-        by = r.randrange(3)
+        snap = self.fresh("snap") if not fixed and r.random() < 0.45 and self.plain(u) and not self.pure and self.say() else ""
+        if snap: n = max(n, 2)
+        by = r.randrange(1, 3) if snap else r.randrange(3)
 
         def it(e):
             box, key = q.at(e, q.prep(e))
@@ -1613,6 +1664,12 @@ class Gen:
         def make():
             self.loop = True
             self.vars.append(Var(i, I, False))
+            if snap:
+                steps.append(N(change, turn, [q.root, i]))
+                if of not in (I, S):
+                    a = self.lit(of, 1)
+                    steps.append(N(f"{p}[{i}] = {a.text}", lambda e, a=a: (lambda y: it(e).__setitem__(within(e[i], len(it(e))), y))(a.ev(e)), [q.root, i], kids=[a]))
+                return
             for _ in range(r.randrange(1, 4)):
                 w = r.randrange(9)
                 if w < 3: steps.append(N(change, turn, [q.root, i]))
@@ -1630,10 +1687,11 @@ class Gen:
 
         self.scoped(make)
         guard = "" if fixed else f"if {i} >= {p}.len() {{ break }}\n"
-        copy = self.fresh() if r.random() < 0.4 and self.plain(u) and not self.pure and self.say() else ""
+        copy = "" if snap else (self.fresh() if r.random() < 0.4 and self.plain(u) and not self.pure and self.say() else "")
 
         def ev(e):
             if copy: e[copy] = dup(it(e))
+            held = []
             for k in range(n if not fixed else min(n, fixed)):
                 step(3)
                 e[i] = k
@@ -1641,12 +1699,20 @@ class Gen:
                     for s in steps:
                         if not fixed and k >= len(it(e)): raise Leave("break")
                         s.ev(e)
+                    if snap and k == 0:
+                        self.ran["walk: closure captures list written by index"] += 1
+                        held = dup(it(e))
                 except Leave as l:
                     if l.kind == "return": raise
                     if l.kind == "break": break
             if copy: self.out.append(self.show(e[copy], u, False))
+            if snap: self.out.append(self.show(held, u, False))
 
         body = "".join(guard + s.text + "\n" for s in steps)
+        if snap:
+            z = self.fresh("z")
+            body += f"if {i} == 0 {{ {snap} = || {p} }}\n"
+            return N(f"if true {{\nlet {snap}: fn() -> {spell(u)} = || {{\nlet {z}: {spell(u)} = []\n{z}\n}}\nfor {i} in 0..{n} {{\n{body}}}\nprint({snap}())\n}}", ev, [q.root, *q.reads], kids=steps)
         return N("if true {\n" + (f"let {copy} = {p}\n" if copy else "") + f"for {i} in 0..{min(n, fixed) if fixed else n} {{\n{body}}}" + (f"\nprint({copy})" if copy else "") + "\n}", ev, [q.root, *q.reads], kids=steps)
 
     def s_rows(self, d):
@@ -1772,10 +1838,25 @@ class Gen:
         return N(b.text, b.ev, kids=[b])
 
     def s_build(self, d):
-        """Text that grows in a loop."""
+        """Text that grows in a loop, and sliced text that grows in place."""
         q = self.place(S, 0)
+        if not q: return
+        if self.r.random() < 0.5:
+            sv = self.pick(S, True)
+            p = self.whole(sv) if sv else (q if simple(q.text) else None)
+            if p:
+                def ev(e):
+                    for _ in range(5):
+                        step(2)
+                        box, key = p.at(e, p.prep(e))
+                        s = box[key]
+                        if len(s) >= 6: s = s[len(s) // 2:]
+                        if len(s) + 7 > 60: raise Trap
+                        box[key] = s + "abcdefg"
+
+                return self.counted("sliced string grown in place", N(f'for _ in 0..5 {{\nif {p.text}.len() >= 6 {{ {p.text} = {p.text}[{p.text}.len() / 2..] }}\n{p.text} += "abcdefg"\n}}', ev, p.reads))
         vs = [v for v in self.vars if v.t[0] == "vec" and self.plain(v.t)]
-        if not q or not vs: return
+        if not vs: return
         v, x = self.r.choice(vs), self.fresh("x")
         return N(f'for {x} in {v.name} {{\nif {q.text}.len() < 40 {{ {q.text} += "${{{x}}}," }}\n}}', lambda e: [(lambda ref: ref[0].__setitem__(ref[1], ref[0][ref[1]] + self.show(y, v.t[1], False) + ",") if len(ref[0][ref[1]]) < 40 else None)(q.at(e, q.prep(e))) for y in dup(e[v.name])] and None, [v.name, *q.reads])
 
@@ -1848,7 +1929,7 @@ class Gen:
         r = self.r
         owner = r.choice([u for u in self.universe if u[0] == "struct"]) if r.random() < 0.4 else None
         for _ in range(6):
-            ret = r.choice([None] + [u for u in self.universe if u[0] != "fn"] + [u for u in self.universe if u[0] in ("opt", "res")] * 6)
+            ret = ("res", I, FAIL) if i == 0 and not owner else r.choice([None] + [u for u in self.universe if u[0] != "fn"] + [u for u in self.universe if u[0] in ("opt", "res")] * 6)
             if ret is None and not owner and r.random() < 0.7: continue
             params = [(self.fresh("p"), r.choice(self.universe), r.random() < 0.4) for _ in range(r.randrange(1, 4))]
             if owner: params[0] = ("self", owner, r.random() < 0.6)

@@ -1,0 +1,405 @@
+// Adversarial decoder harness covering Squid's pure-Squid stdlib decoders.
+// Usage:
+//   decoders decode <kind> <file> [extra]   -> exit 0 (accepted) or exit 3 (refused)
+//   decoders make_samples <dir>             -> writes valid harmless samples for every kind
+import "std/brotli"
+import "std/bytes"
+import "std/cbor"
+import "std/cron"
+import "std/csv"
+import "std/env"
+import "std/font"
+import "std/fs"
+import "std/gif"
+import "std/glob"
+import "std/gzip"
+import "std/html"
+import "std/jpeg"
+import "std/json"
+import "std/jwt"
+import "std/lz4"
+import "std/markdown"
+import "std/msgpack"
+import "std/parquet"
+import "std/pdf"
+import "std/png"
+import "std/proto"
+import "std/regex"
+import "std/semver"
+import "std/snappy"
+import "std/svg"
+import "std/tar"
+import "std/time"
+import "std/toml"
+import "std/url"
+import "std/wav"
+import "std/webp"
+import "std/xml"
+import "std/xz"
+import "std/yaml"
+import "std/zip"
+import "std/zstd"
+
+const JWT_KEY = "0123456789abcdef0123456789abcdef"
+const SAMPLE_GIF_B64 = "R0lGODlhBQALAPIAAJ4HYNICNRkE6lsJ3VcLrp0En3QAfwAAACH5BAAAAAAALAAAAAAFAAsAQAMXGKoyNALIKQt4hBjB+VJUIRLFNkBQwyUAOw=="
+const SAMPLE_WEBP_B64 = "UklGRr4AAABXRUJQVlA4WAoAAAAQAAAAEwAAEAAAQUxQSBkAAAABD/Cz/4iIoJBtBGjnL3wCH0JE/yeAbG1/AFZQOCB+AAAA0AQAnQEqFAARAD8RfLRTrCekoqgKqYAiCWwAnSCpwWSlTLZdKtGesZujLceYgcgA/rngXqTaypCYB/gZEpfLQXtqD+goX1Yqdc8/f2rAXsUdQK+PtjCnZUhEebp4ZH9OT8Cle+nQx7O0xLoBXyHSfe6gGb86s/NBlQ3tKAAA"
+const SAMPLE_FONT_B64 = "AAEAAAAMAIAAAwBAYXZhcjAHIAUAAAKsAAAAKGNtYXAAXR65AAABWAAAAERmdmFy9VDe/wAAAtQAAAA4Z2x5ZrCSt3wAAAGoAAAAZmd2YXKrZE4SAAADDAAAAL5oZWFkL1zJXgAAAMwAAAA2aGhlYQUMAUUAAAEEAAAAJGhtdHgF3AAyAAABSAAAABBsb2NhAE8AJwAAAZwAAAAKbWF4cAAOACEAAAEoAAAAIG5hbWWW9JcMAAACEAAAAHtwb3N0AAMAAAAAAowAAAAgAAEAAAABAAAe+5QEXw889QABA+gAAAAA51xCoAAAAADnXEKgAAAAAAGQAz4AAAADAAIAAAAAAAAAAQAAAyD/OABaAfQAAAAUAZAAAQAAAAAAAAAAAAAAAAAAAAQAAQAAAAQADQADABEABAACAAAAAAAAAAAAAAAAAAIAAQH0AAABwgAyAGQAAAHCAAAAAAACAAAAAwAAABQAAwABAAAAFAAEADAAAAAIAAgAAgAAAC4ASB4i//8AAAAuAEgeIv///9T/ueHhAAEAAAAAAAAAAAAAAAAAHAAnADMAAAADADIAAAGQArwAAwAHAAwAADMRMxEzETMRARY2NycyZJZk/tRkZDKWArz9RAK8/UQBLDIyMjIAAAEAAAAAAFAAUAADAAAxNTMVUFBQAP//ADIAAAGQAz4AJgABAAAABwACAMgC7gAAAAAABgBOAAEAAAAAAAEABAAAAAEAAAAAAQAABgAEAAEAAAAAAQEABQAKAAMAAQQJAAEACAAPAAMAAQQJAQAADAAXAAMAAQQJAQEACgAjVGVzdFdlaWdodFdpZHRoAFQAZQBzAHQAVwBlAGkAZwBoAHQAVwBpAGQAdABoAAADAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAIABMAAwAAAAAAAIAAwAEAAQAAAA8AAwAAAAAAAQABAAAABAAAAEAACAAIAFAAAAAx3Z2h0AGQAAAGQAAADhAAAAAABAHdkdGgAMgAAAGQAAABkAAAAAAEBAAEAAAACAAEAAAAeAAQAAAAAACIAAAAAADYAQgBOQAAAAIADACAAGCAAABKAAMAAAAAAIMAAIADAAAAAwABAAAAAAAkIAAICAgMEAQEBA+w84kaBAFCBgwDngw4PDw8PDw8PDw8PDw8PANiBkA4DAwMDAwMDAwMDAwMDAM6BDAcHBwcHBwcHBwcHBweDAIABAAgADgAAAAX29h4eABSBA/YeHvaDAIABAAgACAAABQQBAQEBAQIhAFCBACyDAAAA"
+
+fn utf8_text(raw: Vec(u8)) !alloc -> Result(str) {
+    str.from_utf8(raw).ok_or(error("invalid utf-8"))
+}
+
+fn split_first_line(text: str) -> [str; 2] {
+    match text.find("\n") {
+        .some(pos) => [text[..pos], text[pos + 1..]]
+        .none => [text, ""]
+    }
+}
+
+fn walk_proto(data: Vec(u8)) !alloc -> Result(i64) {
+    let stack: Vec(proto.Reader) = [proto.Reader.new(data)]
+    let depths: Vec(i64) = [0]
+    let total = 0
+    while stack.len() > 0 {
+        let .some(reader) = stack.pop() else { break }
+        let .some(depth) = depths.pop() else { break }
+        while true {
+            let next_field = match reader.next() {
+                .ok(.some(f)) => f
+                .ok(.none) => break
+                .err(e) => {
+                    if depth == 0 { return .err(e) }
+                    break
+                }
+            }
+            total += 1
+            if total > 200000 { return .err(error("proto field count limit")) }
+            let _ = next_field.uint()
+            let _ = next_field.int()
+            let _ = next_field.sint()
+            let _ = next_field.bool()
+            let _ = next_field.fixed32()
+            let _ = next_field.fixed64()
+            let _ = next_field.float()
+            let _ = next_field.double()
+            let _ = next_field.bytes()
+            let _ = next_field.text()
+            let _ = next_field.packed_uint()
+            let _ = next_field.packed_int()
+            let _ = next_field.packed_sint()
+            let _ = next_field.packed_bool()
+            let _ = next_field.packed_fixed32()
+            let _ = next_field.packed_fixed64()
+            let _ = next_field.packed_float()
+            let _ = next_field.packed_double()
+            if depth < 64 {
+                if let .ok(sub) = next_field.message() {
+                    stack.push(sub)
+                    depths.push(depth + 1)
+                }
+            }
+        }
+    }
+    .ok(total)
+}
+
+fn decode_one(kind: str, file: str, extra: str) !alloc !fs -> Result(str) {
+    let raw = fs.read(file)?
+    match kind {
+        "json" => {
+            let text = utf8_text(raw)?
+            let _ = json.parse(text).map_err(|e| error(e.show()))?
+            .ok("ok")
+        }
+        "yaml" => {
+            let text = utf8_text(raw)?
+            let docs = yaml.documents(text).map_err(|e| error(e.show()))?
+            .ok("ok ${docs.len()}")
+        }
+        "toml" => {
+            let text = utf8_text(raw)?
+            let _ = toml.parse(text).map_err(|e| error(e.show()))?
+            .ok("ok")
+        }
+        "xml" => {
+            let text = utf8_text(raw)?
+            let _ = xml.parse_with(text, xml.Options { comments: true }).map_err(|e| error(e.show()))?
+            .ok("ok")
+        }
+        "csv" => {
+            let text = utf8_text(raw)?
+            let recs = csv.records(text).map_err(|e| error(e.show()))?
+            .ok("ok ${recs.len()}")
+        }
+        "cbor" => {
+            let v = cbor.decode_value(raw).map_err(|e| error(e.show()))?
+            let _ = cbor.to_json(v)
+            .ok("ok")
+        }
+        "msgpack" => {
+            let v = msgpack.decode_value(raw).map_err(|e| error(e.show()))?
+            let _ = msgpack.to_json(v)
+            .ok("ok")
+        }
+        "markdown" => {
+            let text = utf8_text(raw)?
+            let rendered = markdown.render(text).map_err(|e| error(e.show()))?
+            .ok("ok ${rendered.len()}")
+        }
+        "html" => {
+            let text = utf8_text(raw)?
+            let u = html.unescape(text)
+            let e = html.escape(u)
+            .ok("ok ${u.len()} ${e.len()}")
+        }
+        "url" => {
+            let text = utf8_text(raw)?
+            let u = url.parse(text)?
+            let _ = u.join("../a?b=1")
+            let _ = u.show()
+            let _ = url.parse_query(text)
+            let _ = url.decode(text)
+            .ok("ok ${u.host}")
+        }
+        "semver" => {
+            let text = utf8_text(raw)?
+            match text.find("\n") {
+                .some(pos) => {
+                    let v = semver.parse(text[..pos]).map_err(|e| error(e.show()))?
+                    let ok = v.matches(text[pos + 1..]).map_err(|e| error(e.show()))?
+                    .ok("ok ${ok}")
+                }
+                .none => {
+                    let v = semver.parse(text).map_err(|e| error(e.show()))?
+                    .ok("ok ${v.show()}")
+                }
+            }
+        }
+        "glob" => {
+            let text = utf8_text(raw)?
+            let parts = split_first_line(text)
+            let pat = glob.compile(parts[0]).map_err(|e| error(e.show()))?
+            let matched = pat.matches(parts[1])
+            .ok("ok ${matched}")
+        }
+        "cron" => {
+            let text = utf8_text(raw)?
+            let sched = cron.parse(text).map_err(|e| error(e.show()))?
+            let next = sched.next(1700000000, time.Zone.utc()).map_err(|e| error(e.show()))?
+            .ok("ok ${next}")
+        }
+        "jwt" => {
+            let text = utf8_text(raw)?
+            let claims = jwt.verify(text, JWT_KEY.bytes(), jwt.Options { now: 1700000000 }).map_err(|e| error(e.show()))?
+            .ok("ok ${claims.to_text().len()}")
+        }
+        "proto" => {
+            let n = walk_proto(raw)?
+            .ok("ok ${n}")
+        }
+        "regex" => {
+            let text = utf8_text(raw)?
+            let parts = split_first_line(text)
+            let re = regex.compile(parts[0])?
+            let m = re.find(parts[1]).is_some()
+            let _ = re.matches(parts[1])
+            .ok("ok ${m}")
+        }
+        "png" => {
+            let img = png.read(raw).map_err(|e| error(e.show()))?
+            .ok("ok ${img.width}x${img.height} ${img.pixels.len()}")
+        }
+        "jpeg" => {
+            let _ = jpeg.size(raw, true)
+            let frame = jpeg.read(raw).map_err(|e| error(e.show()))?
+            .ok("ok ${frame.width}x${frame.height} ${frame.rgb.len()}")
+        }
+        "gif" => {
+            let img = gif.read(raw).map_err(|e| error(e.show()))?
+            .ok("ok ${img.width}x${img.height} ${img.pixels.len()}")
+        }
+        "webp" => {
+            let _ = webp.size(raw)
+            let img = webp.read(raw).map_err(|e| error(e.show()))?
+            .ok("ok ${img.width}x${img.height} ${img.pixels.len()}")
+        }
+        "svg" => {
+            let text = utf8_text(raw)?
+            if text.starts_with("PATH:") {
+                let cmds = svg.parse(text[5..]).map_err(|e| error(e.show()))?
+                let polys = svg.flatten(cmds, svg.Matrix {}).map_err(|e| error(e.show()))?
+                .ok("ok ${polys.len()}")
+            } else {
+                let img = svg.paint(text, 64, 64).map_err(|e| error(e.show()))?
+                .ok("ok ${img.width}x${img.height}")
+            }
+        }
+        "pdf" => {
+            let s = pdf.read(raw).map_err(|e| error(e.show()))?
+            .ok("ok ${s.pages} ${s.text.len()}")
+        }
+        "zip" => {
+            let entries = zip.read(raw).map_err(|e| error(e.show()))?
+            if extra.len() > 0 {
+                zip.unpack(entries, extra)?
+            }
+            .ok("ok ${entries.len()}")
+        }
+        "tar" => {
+            let entries = tar.read(raw).map_err(|e| error(e.show()))?
+            if extra.len() > 0 {
+                tar.unpack(entries, extra)?
+            }
+            .ok("ok ${entries.len()}")
+        }
+        "gzip" => {
+            let out = gzip.decompress(raw, 134217728)?
+            .ok("ok ${out.len()}")
+        }
+        "lz4" => {
+            let out = lz4.decompress(raw).map_err(|e| error(e.show()))?
+            .ok("ok ${out.len()}")
+        }
+        "lz4_block" => {
+            let out = lz4.decompress_block(raw, 16777216).map_err(|e| error(e.show()))?
+            .ok("ok ${out.len()}")
+        }
+        "zstd" => {
+            let out = zstd.decompress(raw).map_err(|e| error(e.show()))?
+            .ok("ok ${out.len()}")
+        }
+        "brotli" => {
+            let out = brotli.decompress(raw).map_err(|e| error(e.show()))?
+            .ok("ok ${out.len()}")
+        }
+        "xz" => {
+            let out = xz.decompress(raw).map_err(|e| error(e.show()))?
+            .ok("ok ${out.len()}")
+        }
+        "snappy" => {
+            let out = snappy.decompress(raw).map_err(|e| error(e.show()))?
+            .ok("ok ${out.len()}")
+        }
+        "snappy_block" => {
+            let out = snappy.decompress_block(raw, 16777216).map_err(|e| error(e.show()))?
+            .ok("ok ${out.len()}")
+        }
+        "wav" => {
+            let clip = wav.read(raw).map_err(|e| error(e.show()))?
+            .ok("ok ${clip.rate} ${clip.channels} ${clip.samples.len()}")
+        }
+        "font" => {
+            let face = font.read(raw).map_err(|e| error(e.show()))?
+            let _ = face.axes()
+            let _ = face.name(1)
+            let _ = face.measure("Hello 123", 16.0)
+            let _ = face.outline("H.", 16.0, svg.Point { x: 0.0, y: 0.0 })
+            let _ = font.subset(raw, [0, 1])
+            .ok("ok ${face.units}")
+        }
+        "parquet" => {
+            let t = parquet.read(raw).map_err(|e| error(e.show()))?
+            .ok("ok ${t.columns.len()}")
+        }
+        _ => .err(error("unknown decoder: ${kind}"))
+    }
+}
+
+fn make_samples(dir: str) !alloc !fs -> Result(unit) {
+    fs.make_dir(dir)?
+    fs.write_text("${dir}/json", "{\"a\":[1,true,null,\"hi\"]}")?
+    fs.write_text("${dir}/yaml", "ports:\n  - 80\n  - 443\n")?
+    fs.write_text("${dir}/toml", "[pkg]\nname = \"squid\"\nver = 1\n")?
+    fs.write_text("${dir}/xml", "<doc xmlns=\"urn:x\"><a k=\"1\">hi</a></doc>")?
+    fs.write_text("${dir}/csv", "id,name\n1,\"alpha, beta\"\n2,gamma\n")?
+    let cbor_bytes = cbor.encode_value(.list([.int(1), .str("hi"), .bool(true)])).map_err(|e| error(e.show()))?
+    fs.write("${dir}/cbor", cbor_bytes)?
+    let mp_bytes = msgpack.encode_value(.list([.int(1), .str("hi"), .bool(true)])).map_err(|e| error(e.show()))?
+    fs.write("${dir}/msgpack", mp_bytes)?
+    fs.write_text("${dir}/markdown", "# Title\n\nSome *bold* [link](https://example.com).\n")?
+    fs.write_text("${dir}/html", "&lt;div title=&quot;a&amp;b&quot;&gt;&#65;&#x42;&lt;/div&gt;")?
+    fs.write_text("${dir}/url", "https://example.com:8443/a/b?k=v%201&k=2#frag")?
+    fs.write_text("${dir}/semver", "1.4.2+build.7\n^1.0.0 || >=2.0.0")?
+    fs.write_text("${dir}/glob", "src/**/*.{sq,zig}\nsrc/a/b/main.sq")?
+    fs.write_text("${dir}/cron", "*/15 9-17 * * mon-fri")?
+    let claims = json.parse("{\"sub\":\"u1\",\"exp\":1800000000,\"nbf\":1600000000}").map_err(|e| error(e.show()))?
+    let tok = jwt.sign(claims, JWT_KEY.bytes()).map_err(|e| error(e.show()))?
+    fs.write_text("${dir}/jwt", tok)?
+    let pw = proto.Writer.new()
+    pw.uint(1, 42)?
+    pw.text(2, "hello")?
+    pw.packed_sint(3, [-1, 0, 1, 2])?
+    fs.write("${dir}/proto", pw.data)?
+    fs.write_text("${dir}/regex", "^([a-z]+)-([0-9]+)$\nabc-123")?
+    let png_bytes = png.write(png.Image { width: 2, height: 2, channels: 3, pixels: [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255] }).map_err(|e| error(e.show()))?
+    fs.write("${dir}/png", png_bytes)?
+    let jpg_bytes = jpeg.write(jpeg.Frame { width: 2, height: 2, rgb: [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255] }).map_err(|e| error(e.show()))?
+    fs.write("${dir}/jpeg", jpg_bytes)?
+    fs.write("${dir}/gif", bytes.from_base64(SAMPLE_GIF_B64)?)?
+    fs.write("${dir}/webp", bytes.from_base64(SAMPLE_WEBP_B64)?)?
+    fs.write_text("${dir}/svg", "<svg viewBox=\"0 0 16 16\"><circle cx=\"8\" cy=\"8\" r=\"6\" fill=\"red\"/></svg>")?
+    let pdf_bytes = pdf.write(pdf.Document {
+        pages: [pdf.Page { items: [.text(pdf.Text { at: pdf.Point { x: 72.0, y: 720.0 }, value: "Hello PDF" })] }],
+        info: pdf.Info { title: "Sample" }
+    }).map_err(|e| error(e.show()))?
+    fs.write("${dir}/pdf", pdf_bytes)?
+    let zip_bytes = zip.write([zip.Entry { name: "hello.txt", data: "hello world".bytes() }]).map_err(|e| error(e.show()))?
+    fs.write("${dir}/zip", zip_bytes)?
+    let tar_bytes = tar.write([tar.Entry { name: "hello.txt", data: "hello world".bytes() }]).map_err(|e| error(e.show()))?
+    fs.write("${dir}/tar", tar_bytes)?
+    let sample_payload = "hello world hello world hello world 0123456789".bytes()
+    fs.write("${dir}/gzip", gzip.compress(sample_payload))?
+    fs.write("${dir}/lz4", lz4.compress(sample_payload))?
+    fs.write("${dir}/lz4_block", lz4.compress_block(sample_payload))?
+    fs.write("${dir}/zstd", zstd.compress(sample_payload))?
+    fs.write("${dir}/brotli", brotli.compress(sample_payload))?
+    fs.write("${dir}/xz", xz.compress(sample_payload))?
+    fs.write("${dir}/snappy", snappy.compress(sample_payload))?
+    fs.write("${dir}/snappy_block", snappy.compress_block(sample_payload))?
+    let wav_bytes = wav.write(wav.Clip { rate: 8000, channels: 1, samples: [0.0, 0.25, -0.25, 0.5] }, .pcm16).map_err(|e| error(e.show()))?
+    fs.write("${dir}/wav", wav_bytes)?
+    fs.write("${dir}/font", bytes.from_base64(SAMPLE_FONT_B64)?)?
+    let pq_bytes = parquet.write(parquet.Table {
+        columns: [
+            parquet.Column { name: "id", values: .int64([.some(1), .none, .some(3)]) },
+            parquet.Column { name: "name", values: .text([.some("a"), .some("b"), .none]) }
+        ]
+    }).map_err(|e| error(e.show()))?
+    fs.write("${dir}/parquet", pq_bytes)?
+    .ok
+}
+
+fn main() !alloc !env !fs !io -> i64 {
+    let args = env.args()
+    if args.len() >= 1 && args[0] == "noop" {
+        print("ok")
+        return 0
+    }
+    if args.len() >= 2 && args[0] == "make_samples" {
+        match make_samples(args[1]) {
+            .ok(_) => {
+                print("ok")
+                return 0
+            }
+            .err(e) => {
+                print("error: ${e}")
+                return 2
+            }
+        }
+    }
+    if args.len() < 3 || args[0] != "decode" {
+        print("usage: decoders decode <kind> <file> [extra] | decoders make_samples <dir>")
+        return 2
+    }
+    let extra = if args.len() >= 4 { args[3] } else { "" }
+    match decode_one(args[1], args[2], extra) {
+        .ok(msg) => {
+            print(msg)
+            0
+        }
+        .err(e) => {
+            print("refused: ${e}")
+            3
+        }
+    }
+}

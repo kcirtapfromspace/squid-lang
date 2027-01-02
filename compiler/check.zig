@@ -2053,6 +2053,7 @@ const Ctx = struct {
         if (s.adtOf(want)) |w| if (w.id == id) @memcpy(slots[0..n], w.args);
         const out = c.list(tir.FieldInit, d.fields.len);
         var count: usize = 0;
+        var whole = true;
         for (inits, 0..) |f, k| {
             const i = d.field(f.name.text) orelse {
                 _ = c.expr(f.value, .hole);
@@ -2061,6 +2062,7 @@ const Ctx = struct {
             };
             for (inits[0..k]) |g| if (std.mem.eql(u8, g.name.text, f.name.text)) {
                 _ = c.fail("NAM_DUPLICATE", f.name.span, "`{s}` is given twice", .{f.name.text});
+                whole = false;
             };
             if (f.name.text[0] == '_' and d.module != c.module) _ = c.fail("NAM_PRIVATE", f.name.span, "`{s}` is private: a name that starts with `_` stays in its file", .{f.name.text});
             s.use(.{ .span = f.name.span, .def = d.fields[i].span, .what = .{ .value = .{ .name = f.name.text, .ty = d.fields[i].ty } } });
@@ -2098,7 +2100,7 @@ const Ctx = struct {
             lacking.appendSlice(s.arena, f.name) catch @panic("out of memory");
         }
         if (lacking.items.len > 0) return c.fail("TYP_MISSING_FIELDS", span, "`{s}` also needs: {s}", .{ d.name, lacking.items });
-        if (count < out.len) return c.bad(span);
+        if (!whole or count < out.len) return c.bad(span);
         const ty = s.types.get(.{ .adt = .{ .id = id, .args = slots[0..n] } });
         if (n > 0) s.widen(ty, span);
         for (out) |*o| o.node = c.settle(o.node, s.types.subst(d.fields[o.index].ty, slots[0..n]));

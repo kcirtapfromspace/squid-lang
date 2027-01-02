@@ -386,7 +386,7 @@ fn gradient(t: xml.Tag, nodes: Vec(xml.Node)) !alloc -> Result(Brush, SvgError) 
 }
 
 struct Hit { x: f64, dir: i64 }
-struct Draw { refs: HashMap(str, xml.Node), layers: i64 = 0, im: image.Image, defs: HashMap(str, Brush), budget: i64 = 50000000 }
+struct Draw { refs: HashMap(str, xml.Node), layers: i64 = 0, im: image.Image, defs: HashMap(str, Brush), budget: i64 = 50000000, uses: i64 = 0 }
 fn Draw.spend(mut self: Draw, n: i64) -> Result(unit, SvgError) {
     if n > self.budget { return .err(bad()) }
     self.budget -= n
@@ -611,7 +611,7 @@ fn Draw.visit(mut self: Draw, nodes: Vec(xml.Node), parent: Matrix, style: xml.T
     for node in nodes {
         if let .element(tag, kids) = node {
             if ["defs", "linearGradient", "radialGradient", "title", "desc"].contains(tag.name) { continue }
-            self.spend(50 + tag.attributes.len() + attr(tag, "style", "").len() + attr(tag, "d", "").len() + attr(tag, "points", "").len())?
+            self.spend(250 + tag.attributes.len() + attr(tag, "style", "").len() + attr(tag, "d", "").len() + attr(tag, "points", "").len())?
             let t = styled(tag, style)
             let m = mul(parent, transform(attr(t, "transform", ""))?)
             let opacity = max(0.0, min(1.0, val(t, "opacity", 1.0)?))
@@ -628,6 +628,8 @@ fn Draw.visit(mut self: Draw, nodes: Vec(xml.Node), parent: Matrix, style: xml.T
             match t.name {
                 "g" => { self.visit(kids, m, t, depth + 1)? }
                 "use" => {
+                    self.uses += 1
+                    if self.uses > 4096 { return .err(bad()) }
                     let href = attr(t, "href", attr(t, "xlink:href", ""))
                     let ref = self.refs.get(href).ok_or(bad())?
                     let shift = Matrix { e: val(t, "x", 0.0)?, f: val(t, "y", 0.0)? }

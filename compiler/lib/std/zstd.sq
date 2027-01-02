@@ -412,7 +412,10 @@ pub fn decompress_with(data: Vec(u8), options: Options) !alloc -> Result(Vec(u8)
     if options.max_size < 0 || options.max_window < 0 || data.is_empty() { return .err(bad("invalid input")) }
     let max_sz = min(options.max_size, 4611686018427387903)
     let out: Vec(u8) = []
-    out.reserve(min(max_sz, min(data.len(), 4194304) * 3))
+    let init_cap = 65536
+    let want_cap = min(max_sz, min(data.len(), 4194304) * 2)
+    while init_cap < want_cap && init_cap <= max_sz / 2 { init_cap *= 2 }
+    out.reserve(min(max_sz, init_cap))
     let p = 0
     let n = data.len()
     while p < n {

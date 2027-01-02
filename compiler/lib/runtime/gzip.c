@@ -30,6 +30,11 @@ static SqVec *sqx_gzip_compress(SqVec *data) {
     return r;
 }
 
+typedef struct {
+    char *buf;
+    int64_t len;
+} SqGzChunk;
+
 /// 0 done, 1 more than `limit`, 2 cut short, 3 damaged.
 static int64_t sqx_gzip__unpack(SqVec *data, int64_t limit, SqVec **result) {
     int64_t n = sq_vec_len(data), in = 0, len = 0;
@@ -37,9 +42,13 @@ static int64_t sqx_gzip__unpack(SqVec *data, int64_t limit, SqVec **result) {
     if (!n) return 2;
     z_stream z = {0};
     if (inflateInit2(&z, 15 + 16) != Z_OK) sq_trap(0, "out of memory");
-    // One byte of room past the limit shows that there is more.
-    int64_t cap = limit < 65536 ? limit + 1 : 65536;
-    char *out = sq_alloc((size_t)cap);
+    // Inflate into bounded chunks (64 KiB up to 4 MiB) so oversized inputs are rejected at ~limit bytes without realloc doubling.
+    int64_t chunk_cap = 65536;
+    size_t parts_cap = 16, parts_len = 0;
+    SqGzChunk *parts = sq_alloc(parts_cap * sizeof(SqGzChunk));
+    int64_t cur_cap = limit < chunk_cap ? limit + 1 : chunk_cap;
+    char *cur = sq_alloc((size_t)cur_cap);
+    int64_t cur_len = 0;
     int64_t why = 0;
     bool whole = false;
     while (in < n || !whole) {
@@ -47,18 +56,29 @@ static int64_t sqx_gzip__unpack(SqVec *data, int64_t limit, SqVec **result) {
             inflateReset(&z);
             whole = false;
         }
-        if (len == cap) {
-            cap = cap > limit / 2 ? limit + 1 : cap * 2;
-            out = sq_realloc(out, (size_t)cap);
+        if (cur_len == cur_cap) {
+            if (parts_len == parts_cap) {
+                parts_cap *= 2;
+                parts = sq_realloc(parts, parts_cap * sizeof(SqGzChunk));
+            }
+            parts[parts_len++] = (SqGzChunk){cur, cur_len};
+            if (chunk_cap < (4 << 20)) chunk_cap *= 2;
+            int64_t left = limit - len;
+            cur_cap = left >= chunk_cap ? chunk_cap : left + 1;
+            cur = sq_alloc((size_t)cur_cap);
+            cur_len = 0;
         }
-        uInt give = n - in > 1 << 30 ? 1 << 30 : (uInt)(n - in), room = cap - len > 1 << 30 ? 1 << 30 : (uInt)(cap - len);
+        uInt give = n - in > 1 << 30 ? 1 << 30 : (uInt)(n - in);
+        uInt room = cur_cap - cur_len > 1 << 30 ? 1 << 30 : (uInt)(cur_cap - cur_len);
         z.next_in = (Bytef *)data->data + in;
         z.avail_in = give;
-        z.next_out = (Bytef *)out + len;
+        z.next_out = (Bytef *)cur + cur_len;
         z.avail_out = room;
         int rc = inflate(&z, Z_NO_FLUSH);
         in += give - z.avail_in;
-        len += room - z.avail_out;
+        int64_t got = (int64_t)(room - z.avail_out);
+        cur_len += got;
+        len += got;
         if (len > limit) {
             why = 1;
             break;
@@ -77,9 +97,23 @@ static int64_t sqx_gzip__unpack(SqVec *data, int64_t limit, SqVec **result) {
     inflateEnd(&z);
     if (!why) {
         SqVec *old = *result;
-        *result = len ? sq_bytes_new(out, len) : 0;
+        if (!len) {
+            *result = 0;
+        } else {
+            SqVec *v = sq_vec_with(len, &sq_t_u8);
+            int64_t at = 0;
+            for (size_t i = 0; i < parts_len; i++) {
+                memcpy(v->data + at, parts[i].buf, (size_t)parts[i].len);
+                at += parts[i].len;
+            }
+            if (cur_len) memcpy(v->data + at, cur, (size_t)cur_len);
+            v->len = len;
+            *result = v;
+        }
         sq_vec_drop(old, &sq_t_u8);
     }
-    free(out);
+    for (size_t i = 0; i < parts_len; i++) free(parts[i].buf);
+    free(parts);
+    free(cur);
     return why;
 }

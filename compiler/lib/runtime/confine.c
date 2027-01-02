@@ -493,9 +493,9 @@ static void sq_confine_now(uint32_t may, char **env) {
     sq_rule(&p, "(deny mach-lookup)(allow mach-lookup (global-name \"com.apple.logd\") (global-name \"com.apple.system.logger\")"
         "(global-name \"com.apple.system.notification_center\") (global-name \"com.apple.system.opendirectoryd.libinfo\") (global-name \"com.apple.system.opendirectoryd.membership\")"
         "(global-name \"com.apple.SecurityServer\") (global-name \"com.apple.securityd.xpc\") (global-name \"com.apple.cfprefsd.daemon\") (global-name \"com.apple.cfprefsd.agent\"))");
-    // Metal on Apple's own chips: the card, the memory that its pictures lie in, and the process that compiles shaders. No other device.
+    // Metal on Apple's own chips (bare metal or virtualised): the card, the memory that its pictures lie in, and the process that compiles shaders. No other device.
     if (may & SQ_MAY_GRAPHICS)
-        sq_rule(&p, "(allow iokit-open-user-client (iokit-user-client-class \"AGXDeviceUserClient\") (iokit-user-client-class \"IOSurfaceRootUserClient\"))"
+        sq_rule(&p, "(allow iokit-open-user-client (iokit-user-client-class \"AGXDeviceUserClient\") (iokit-user-client-class \"AppleParavirtDeviceUserClient\") (iokit-user-client-class \"IOSurfaceRootUserClient\"))"
             "(allow mach-lookup (xpc-service-name \"com.apple.MTLCompilerService\"))");
     // `trustd` fetches what a certificate names.
     static const char services[] = "(global-name \"com.apple.trustd\") (global-name \"com.apple.trustd.agent\") (global-name \"com.apple.dnssd.service\") (global-name \"com.apple.SystemConfiguration.configd\")"

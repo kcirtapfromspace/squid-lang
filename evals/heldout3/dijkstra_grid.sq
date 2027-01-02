@@ -1,0 +1,190 @@
+import "std/env"
+
+const INF: i64 = 1000000000000000000
+
+struct Rng {
+    state: u64
+}
+
+fn Rng.next_u64(mut self: Rng) -> u64 {
+    self.state = self.state.wrapping_add(0x9e3779b97f4a7c15)
+    let z = self.state
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb)
+    z ^ (z >> 31)
+}
+
+fn Rng.next_range(mut self: Rng, bound: i64) -> i64 {
+    (self.next_u64() % bound.to_u64()).to_i64()
+}
+
+struct HeapItem {
+    dist: i64
+    node: i64
+}
+
+fn heap_less(a: HeapItem, b: HeapItem) -> bool {
+    a.dist < b.dist || (a.dist == b.dist && a.node < b.node)
+}
+
+struct MinHeap {
+    data: Vec(HeapItem)
+}
+
+fn MinHeap.new() -> MinHeap {
+    MinHeap { data: [] }
+}
+
+fn MinHeap.push(mut self: MinHeap, item: HeapItem) !alloc {
+    self.data.push(item)
+    let i = self.data.len() - 1
+    while i > 0 {
+        let p = (i - 1) / 2
+        if heap_less(self.data[i], self.data[p]) {
+            self.data.swap(i, p)
+            i = p
+        } else {
+            break
+        }
+    }
+}
+
+fn MinHeap.pop(mut self: MinHeap) !alloc -> Option(HeapItem) {
+    let n = self.data.len()
+    if n == 0 {
+        return .none
+    }
+    let top = self.data[0]
+    let .some(last) = self.data.pop() else { return .some(top) }
+    if self.data.len() > 0 {
+        self.data[0] = last
+        let len = self.data.len()
+        let i = 0
+        while true {
+            let left = i * 2 + 1
+            if left >= len {
+                break
+            }
+            let right = left + 1
+            let smallest = left
+            if right < len && heap_less(self.data[right], self.data[left]) {
+                smallest = right
+            }
+            if heap_less(self.data[smallest], self.data[i]) {
+                self.data.swap(i, smallest)
+                i = smallest
+            } else {
+                break
+            }
+        }
+    }
+    .some(top)
+}
+
+struct Graph {
+    n: i64
+    row_ptr: Vec(i64)
+    edge_to: Vec(i64)
+    edge_w: Vec(i64)
+}
+
+fn build_graph(side: i64) !alloc -> Graph {
+    let n = side * side
+    let rng = Rng { state: 0x123456789abcdef0 ^ side.to_u64() }
+    let row_ptr: Vec(i64) = []
+    row_ptr.reserve(n + 1)
+    let edge_to: Vec(i64) = []
+    edge_to.reserve(n * 5)
+    let edge_w: Vec(i64) = []
+    edge_w.reserve(n * 5)
+
+    for r in 0..side {
+        for c in 0..side {
+            let u = r * side + c
+            row_ptr.push(edge_to.len())
+            if r > 0 {
+                edge_to.push((r - 1) * side + c)
+                edge_w.push(1 + rng.next_range(50))
+            }
+            if r + 1 < side {
+                edge_to.push((r + 1) * side + c)
+                edge_w.push(1 + rng.next_range(50))
+            }
+            if c > 0 {
+                edge_to.push(r * side + (c - 1))
+                edge_w.push(1 + rng.next_range(50))
+            }
+            if c + 1 < side {
+                edge_to.push(r * side + (c + 1))
+                edge_w.push(1 + rng.next_range(50))
+            }
+            if (r + c) % 3 == 0 {
+                let stride = 1 + rng.next_range(n - 1)
+                let target = (u + stride) % n
+                edge_to.push(target)
+                edge_w.push(20 + rng.next_range(80))
+            }
+        }
+    }
+    row_ptr.push(edge_to.len())
+    Graph { n, row_ptr, edge_to, edge_w }
+}
+
+fn dijkstra(g: Graph, src: i64) !alloc -> Vec(i64) {
+    let dist = Vec.filled(g.n, INF)
+    dist[src] = 0
+    let heap = MinHeap.new()
+    heap.data.reserve(g.n)
+    heap.push(HeapItem { dist: 0, node: src })
+
+    while let .some(cur) = heap.pop() {
+        if cur.dist > dist[cur.node] {
+            continue
+        }
+        let start = g.row_ptr[cur.node]
+        let end = g.row_ptr[cur.node + 1]
+        for e in start..end {
+            let v = g.edge_to[e]
+            let nd = cur.dist + g.edge_w[e]
+            if nd < dist[v] {
+                dist[v] = nd
+                heap.push(HeapItem { dist: nd, node: v })
+            }
+        }
+    }
+    dist
+}
+
+fn parse_size(default_val: i64) !alloc !env -> i64 {
+    match env.args().first() {
+        .some(s) => s.to_i64() ?? default_val
+        .none => default_val
+    }
+}
+
+fn main() !alloc !env !io {
+    let side = parse_size(320)
+    if side < 4 {
+        side = 4
+    }
+    let g = build_graph(side)
+    let sources = [0, (side / 2) * side + (side / 2)]
+    let reachable = 0
+    let max_d = 0
+    let hash: u64 = 0xcbf29ce484222325
+
+    for src in sources {
+        let dist = dijkstra(g, src)
+        for i in 0..g.n {
+            let d = dist[i]
+            if d < INF {
+                reachable += 1
+                if d > max_d {
+                    max_d = d
+                }
+                hash = (hash ^ (d.to_u64() ^ i.to_u64())).wrapping_mul(0x100000001b3)
+            }
+        }
+    }
+    print("dijkstra_grid side=${side} edges=${g.edge_to.len()} reachable=${reachable} max=${max_d} hash=${hash}")
+}

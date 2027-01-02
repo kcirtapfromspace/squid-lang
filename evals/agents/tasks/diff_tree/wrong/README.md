@@ -1,0 +1,5 @@
+- `1.py` Follows symlinks (`stat` instead of `lstat`), breaking on dangling links and dir links.
+- `2.py` Emits changes in recursive DFS order instead of sorting globally by UTF-8 path bytes.
+- `3.py` Ignores executable-bit-only (`mode`) changes when file bytes are unchanged.
+- `4.py` Treats NUL-containing UTF-8 files as `"text"` instead of `"binary"`.
+- `5.py` Emits descendant `"del"` entries when a directory changes kind (`type`).

@@ -1,0 +1,432 @@
+import "std/env"
+
+struct Rng {
+    state: u64
+}
+
+fn Rng.next_u64(mut self: Rng) -> u64 {
+    self.state = self.state.wrapping_add(0x9e3779b97f4a7c15)
+    let z = self.state
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb)
+    z ^ (z >> 31)
+}
+
+fn Rng.next_range(mut self: Rng, bound: i64) -> i64 {
+    (self.next_u64() % bound.to_u64()).to_i64()
+}
+
+fn push_ascii(mut buf: Vec(u8), s: str) !alloc {
+    for i in 0..s.len() {
+        buf.push(s.byte(i))
+    }
+}
+
+fn push_int(mut buf: Vec(u8), n: i64) !alloc {
+    if n == 0 {
+        buf.push('0')
+        return
+    }
+    let tmp: [u8; 20] = [0; 20]
+    let len = 0
+    let v = n
+    if v < 0 {
+        buf.push('-')
+        v = -v
+    }
+    while v > 0 {
+        tmp[len] = (48 + (v % 10)).to_u8()
+        len += 1
+        v = v / 10
+    }
+    while len > 0 {
+        len -= 1
+        buf.push(tmp[len])
+    }
+}
+
+fn gen_expr(mut buf: Vec(u8), mut rng: Rng, depth: i64) !alloc {
+    if depth <= 0 {
+        let kind = rng.next_range(3)
+        if kind == 0 {
+            push_int(mut buf, rng.next_range(997) + 1)
+        } else if kind == 1 {
+            buf.push('x')
+            buf.push((48 + rng.next_range(8)).to_u8())
+        } else {
+            push_ascii(mut buf, "abs(")
+            buf.push('-')
+            buf.push('x')
+            buf.push((48 + rng.next_range(8)).to_u8())
+            buf.push(')')
+        }
+        return
+    }
+
+    let form = rng.next_range(10)
+    if form == 0 {
+        push_ascii(mut buf, "min(")
+        gen_expr(mut buf, mut rng, depth - 1)
+        push_ascii(mut buf, ", ")
+        gen_expr(mut buf, mut rng, depth - 1)
+        buf.push(')')
+    } else if form == 1 {
+        push_ascii(mut buf, "max(")
+        gen_expr(mut buf, mut rng, depth - 1)
+        push_ascii(mut buf, ", ")
+        gen_expr(mut buf, mut rng, depth - 1)
+        buf.push(')')
+    } else if form == 2 {
+        push_ascii(mut buf, "abs(")
+        gen_expr(mut buf, mut rng, depth - 1)
+        buf.push(')')
+    } else if form == 3 {
+        buf.push('-')
+        buf.push('(')
+        gen_expr(mut buf, mut rng, depth - 1)
+        buf.push(')')
+    } else {
+        let paren = rng.next_range(2) == 0
+        if paren {
+            buf.push('(')
+        }
+        gen_expr(mut buf, mut rng, depth - 1)
+        let op = rng.next_range(5)
+        if op == 0 {
+            push_ascii(mut buf, " + ")
+        } else if op == 1 {
+            push_ascii(mut buf, " - ")
+        } else if op == 2 {
+            push_ascii(mut buf, " * ")
+        } else if op == 3 {
+            push_ascii(mut buf, " / ")
+        } else {
+            push_ascii(mut buf, " % ")
+        }
+        gen_expr(mut buf, mut rng, depth - 1)
+        if paren {
+            buf.push(')')
+        }
+    }
+}
+
+fn generate_program(count: i64) !alloc -> str {
+    let rng = Rng { state: 0x517cc1b727220a95 ^ count.to_u64() }
+    let buf: Vec(u8) = []
+    buf.reserve(count * 72)
+    for i in 0..count {
+        if i > 0 {
+            buf.push('\n')
+        }
+        let depth = 2 + rng.next_range(2)
+        gen_expr(mut buf, mut rng, depth)
+    }
+    str.from_utf8(buf) ?? ""
+}
+
+enum Token {
+    num(i64)
+    ident(str)
+    plus
+    minus
+    star
+    slash
+    percent
+    lparen
+    rparen
+    comma
+    eof
+}
+
+fn tokenize(line: str) !alloc -> Vec(Token) {
+    let tokens: Vec(Token) = []
+    tokens.reserve(32)
+    let n = line.len()
+    let i = 0
+    while i < n {
+        let b = line.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' {
+            i += 1
+        } else if b >= '0' && b <= '9' {
+            let val: i64 = 0
+            while i < n {
+                let c = line.byte(i)
+                if c >= '0' && c <= '9' {
+                    val = val * 10 + (c - '0').to_i64()
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            tokens.push(.num(val))
+        } else if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' {
+            let start = i
+            i += 1
+            while i < n {
+                let c = line.byte(i)
+                if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' {
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            tokens.push(.ident(line[start..i]))
+        } else if b == '+' {
+            tokens.push(.plus)
+            i += 1
+        } else if b == '-' {
+            tokens.push(.minus)
+            i += 1
+        } else if b == '*' {
+            tokens.push(.star)
+            i += 1
+        } else if b == '/' {
+            tokens.push(.slash)
+            i += 1
+        } else if b == '%' {
+            tokens.push(.percent)
+            i += 1
+        } else if b == '(' {
+            tokens.push(.lparen)
+            i += 1
+        } else if b == ')' {
+            tokens.push(.rparen)
+            i += 1
+        } else if b == ',' {
+            tokens.push(.comma)
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    tokens.push(.eof)
+    tokens
+}
+
+enum Expr {
+    num(i64)
+    var(i64)
+    neg(Expr)
+    abs_call(Expr)
+    add(Expr, Expr)
+    sub(Expr, Expr)
+    mul(Expr, Expr)
+    div(Expr, Expr)
+    rem(Expr, Expr)
+    min_call(Expr, Expr)
+    max_call(Expr, Expr)
+}
+
+struct Parser {
+    tokens: Vec(Token)
+    pos: i64
+}
+
+fn Parser.peek(self: Parser) -> Token {
+    if self.pos < self.tokens.len() {
+        self.tokens[self.pos]
+    } else {
+        .eof
+    }
+}
+
+fn Parser.advance(mut self: Parser) -> Token {
+    let tok = self.peek()
+    if self.pos < self.tokens.len() {
+        self.pos += 1
+    }
+    tok
+}
+
+fn Parser.parse_expr(mut self: Parser) !alloc -> Expr {
+    let left = self.parse_term()
+    while true {
+        match self.peek() {
+            .plus => {
+                let _ = self.advance()
+                let right = self.parse_term()
+                left = .add(left, right)
+            }
+            .minus => {
+                let _ = self.advance()
+                let right = self.parse_term()
+                left = .sub(left, right)
+            }
+            _ => break
+        }
+    }
+    left
+}
+
+fn Parser.parse_term(mut self: Parser) !alloc -> Expr {
+    let left = self.parse_unary()
+    while true {
+        match self.peek() {
+            .star => {
+                let _ = self.advance()
+                let right = self.parse_unary()
+                left = .mul(left, right)
+            }
+            .slash => {
+                let _ = self.advance()
+                let right = self.parse_unary()
+                left = .div(left, right)
+            }
+            .percent => {
+                let _ = self.advance()
+                let right = self.parse_unary()
+                left = .rem(left, right)
+            }
+            _ => break
+        }
+    }
+    left
+}
+
+fn Parser.parse_unary(mut self: Parser) !alloc -> Expr {
+    match self.peek() {
+        .minus => {
+            let _ = self.advance()
+            .neg(self.parse_unary())
+        }
+        _ => self.parse_primary()
+    }
+}
+
+fn Parser.parse_primary(mut self: Parser) !alloc -> Expr {
+    match self.advance() {
+        .num(v) => .num(v)
+        .lparen => {
+            let inner = self.parse_expr()
+            if let .rparen = self.peek() {
+                let _ = self.advance()
+            }
+            inner
+        }
+        .ident(name) => {
+            if let .lparen = self.peek() {
+                let _ = self.advance()
+                let first = self.parse_expr()
+                if name == "abs" {
+                    if let .rparen = self.peek() {
+                        let _ = self.advance()
+                    }
+                    .abs_call(first)
+                } else {
+                    if let .comma = self.peek() {
+                        let _ = self.advance()
+                    }
+                    let second = self.parse_expr()
+                    if let .rparen = self.peek() {
+                        let _ = self.advance()
+                    }
+                    if name == "min" {
+                        .min_call(first, second)
+                    } else {
+                        .max_call(first, second)
+                    }
+                }
+            } else if name.len() == 2 && name.byte(0) == 'x' {
+                let idx = (name.byte(1) - '0').to_i64()
+                if idx >= 0 && idx < 8 {
+                    .var(idx)
+                } else {
+                    .num(0)
+                }
+            } else {
+                .num(0)
+            }
+        }
+        _ => .num(0)
+    }
+}
+
+fn eval_expr(e: Expr, vars: [i64; 8]) -> i64 {
+    match e {
+        .num(v) => v
+        .var(i) => vars[i]
+        .neg(inner) => 0.wrapping_sub(eval_expr(inner, vars))
+        .abs_call(inner) => {
+            let v = eval_expr(inner, vars)
+            if v < 0 { 0.wrapping_sub(v) } else { v }
+        }
+        .add(a, b) => eval_expr(a, vars).wrapping_add(eval_expr(b, vars))
+        .sub(a, b) => eval_expr(a, vars).wrapping_sub(eval_expr(b, vars))
+        .mul(a, b) => eval_expr(a, vars).wrapping_mul(eval_expr(b, vars))
+        .div(a, b) => {
+            let lhs = eval_expr(a, vars)
+            let rhs = eval_expr(b, vars)
+            lhs.checked_div(rhs) ?? lhs
+        }
+        .rem(a, b) => {
+            let lhs = eval_expr(a, vars)
+            let rhs = eval_expr(b, vars)
+            if rhs == 0 {
+                lhs
+            } else if rhs == -1 {
+                0
+            } else {
+                lhs % rhs
+            }
+        }
+        .min_call(a, b) => {
+            let lhs = eval_expr(a, vars)
+            let rhs = eval_expr(b, vars)
+            if lhs < rhs { lhs } else { rhs }
+        }
+        .max_call(a, b) => {
+            let lhs = eval_expr(a, vars)
+            let rhs = eval_expr(b, vars)
+            if lhs > rhs { lhs } else { rhs }
+        }
+    }
+}
+
+fn count_nodes(e: Expr) -> i64 {
+    match e {
+        .num(_) | .var(_) => 1
+        .neg(a) => 1 + count_nodes(a)
+        .abs_call(a) => 1 + count_nodes(a)
+        .add(a, b) => 1 + count_nodes(a) + count_nodes(b)
+        .sub(a, b) => 1 + count_nodes(a) + count_nodes(b)
+        .mul(a, b) => 1 + count_nodes(a) + count_nodes(b)
+        .div(a, b) => 1 + count_nodes(a) + count_nodes(b)
+        .rem(a, b) => 1 + count_nodes(a) + count_nodes(b)
+        .min_call(a, b) => 1 + count_nodes(a) + count_nodes(b)
+        .max_call(a, b) => 1 + count_nodes(a) + count_nodes(b)
+    }
+}
+
+fn parse_size(default_val: i64) !alloc !env -> i64 {
+    match env.args().first() {
+        .some(s) => s.to_i64() ?? default_val
+        .none => default_val
+    }
+}
+
+fn main() !alloc !env !io {
+    let count = parse_size(20000)
+    if count < 1 {
+        count = 1
+    }
+    let source = generate_program(count)
+    let lines = source.lines()
+    let vars: [i64; 8] = [13, -7, 42, 101, -29, 88, 5, -63]
+    let total_nodes = 0
+    let acc: u64 = 0xcbf29ce484222325
+    let idx = 0
+
+    for line in lines {
+        let tokens = tokenize(line)
+        let parser = Parser { tokens, pos: 0 }
+        let ast = parser.parse_expr()
+        let val = eval_expr(ast, vars)
+        let nodes = count_nodes(ast)
+        total_nodes += nodes
+        acc = (acc ^ val.wrap_u64()).wrapping_mul(0x100000001b3)
+        vars[idx % 8] = (val % 1000) + 17
+        idx += 1
+    }
+
+    print("expr_eval count=${lines.len()} bytes=${source.len()} nodes=${total_nodes} hash=${acc}")
+}
